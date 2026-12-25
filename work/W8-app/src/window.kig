@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! window.kig — THE GLASS. `kpoke --window` hands the cabinet to the presenter.
+//!
+//! This file is the whole of the app's window story: map keys onto the CONTROLS.md events, advance
+//! the machine by the elapsed time, and paint `render.draw` into whatever pixels the presenter
+//! offers. The design box is fixed at 1920x1080 and letterboxed into the window, so the same layout
+//! law holds on a 1280x800 seat and on the television.
+//!
+//! Input is CONTROLS.md and nothing else:
+//!
+//!     SPACE / RETURN   spin          UP / +             bet up
+//!     DOWN / -         bet down      LEFT / RIGHT       the bar's CFC walk (chrome)
+//!     I                info          M                  mute
+//!     ESC / Q          close
+//!
+//! No cheat keys, no debug verbs, no "cash out". A key that is not on that list does nothing and
+//! says nothing, which is the same law the stdin parser keeps.
+
+const std = @import("std");
+const L = @import("vendor/layout.kig");
+const loop = @import("loop.kig");
+const render = @import("render.kig");
+const present = @import("present");
+const c = @import("c").c;
+const rails = @import("rails.kig");
+const scores = @import("scores.kig");
+
+/// The cabinet's design box. The window may be any size; the design is letterboxed into it.
+pub const design_w: i32 = 1920;
+pub const design_h: i32 = 1080;
+
+/// Wall-clock seconds since the epoch, through the 0.17 Io clock (the same call main makes).
+fn wallSeconds(io: std.Io) i64 {
+    const ts: std.Io.Timestamp = std.Io.Clock.real.now(io);
+    return @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_s));
+}
+
+pub const Glass = struct {
+    m: loop.Machine,
+    /// The glass's own clock: the rails read it for the moon's lunation and the 24-hour window.
+    io: std.Io,
+    frames: u64 = 0,
+    stop_after: u64 = 0,
+    quitting: bool = false,
+    /// When set, the LAST frame the presenter commits is also written here — the pixels the
+    /// compositor was handed, not a screenshot of somebody's desktop.
+    png_path: ?[:0]const u8 = null,
+};
+
+/// Open the glass and run until the window closes (or `stop_after` frames, for the proof).
+pub fn run(alloc: std.mem.Allocator, m: loop.Machine, stop_after: u64, png_path: ?[:0]const u8, io: std.Io) !void {
+    const g = try alloc.create(Glass);
+    defer alloc.destroy(g);
+    g.* = .{ .m = m, .io = io, .stop_after = stop_after, .png_path = png_path };
+    // the cabinet remembers a person's best spins between boots
+    scores.loadFile(io, scores.cabinetPath());
+
+    const p = try present.Presenter.open(alloc, .{
+        .ctx = @ptrCast(g),
+        .draw = paint,
+        .key = onKey,
+        .tick = onTick,
+        .done = isDone,
+        .title = "KidulGames - THE REEF",
+        .app_id = "com.kidulworks.kgames",
+        .width = 1280,
+        .height = 800,
+    });
+    defer p.destroy();
+    try p.run();
+    std.debug.print("glass: closed after {d} frames, phase {s}, credits {d}\n", .{
+        p.frames, g.m.phase.label(), g.m.wallet.credits,
+    });
+}
+
+fn paint(ctx: *anyopaque, data: [*]u8, stride: i32, w: i32, h: i32) void {
+    const g: *Glass = @ptrCast(@alignCast(ctx));
+
+    const surf = c.cairo_image_surface_create_for_data(@ptrCast(data), c.FORMAT_ARGB32, w, h, stride);
+    defer c.cairo_surface_destroy(surf);
+    const cr = c.cairo_create(surf);
+    defer c.cairo_destroy(cr);
+
+    // The matte around the letterbox. The cabinet paints its own glass at 1920x1080.
+    c.cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    c.cairo_paint(cr);
+
+    const sw = @as(f64, @floatFromInt(w));
+    const sh = @as(f64, @floatFromInt(h));
+    const dw = @as(f64, @floatFromInt(design_w));
+    const dh = @as(f64, @floatFromInt(design_h));
+    var k = @min(sw / dw, sh / dh);
+    if (k <= 0) k = 1;
+    c.cairo_translate(cr, (sw - dw * k) / 2.0, (sh - dh * k) / 2.0);
+    c.cairo_scale(cr, k, k);
+
+    render.draw(cr, L.init(1.0), g.m.view());
+    c.cairo_surface_flush(surf);
+    g.frames += 1;
+    if (g.png_path) |path| {
+        if (g.stop_after > 0 and g.frames >= g.stop_after) _ = c.cairo_surface_write_to_png(surf, path.ptr);
+    }
+}
+
+fn onKey(ctx: *anyopaque, keysym: u32) bool {
+    const g: *Glass = @ptrCast(@alignCast(ctx));
+    switch (keysym) {
+        0x20, 0xff0d => g.m.apply(.{ .verb = .spin }), // SPACE, RETURN
+        0xff52, 0x2b, 0x3d => g.m.apply(.{ .verb = .bet_up }), // UP, +, =
+        0xff54, 0x2d => g.m.apply(.{ .verb = .bet_down }), // DOWN, -
+        0xff51 => g.m.apply(.{ .walk = .left }), // LEFT: chrome, no money
+        0xff53 => g.m.apply(.{ .walk = .right }), // RIGHT: chrome, no money
+        0x69, 0x49 => g.m.apply(.{ .verb = .info }), // I
+        0x6d, 0x4d => g.m.apply(.{ .verb = .mute }), // M
+        0xff1b, 0x71 => g.quitting = true, // ESC, Q
+        else => return false,
+    }
+    return true;
+}
+
+/// TIME MOVES THE MACHINE ALWAYS (Barticus, 2026-12-16: "it needs to not be dependant on anything to
+/// start the movement - just entering the game & it should start moving & not stop the whole time ...
+/// starts when you enter the game & stops when You leave"). The old loop stepped only while the machine
+/// had somewhere to go and idled at rest, so the border's walk froze the moment the reels went quiet and
+/// froze again after every ceremony - the stopping and starting he called out. The cabinet has somewhere
+/// to go for as long as the window is open: the border never rests.
+fn onTick(ctx: *anyopaque, dt_ms: u32) bool {
+    const g: *Glass = @ptrCast(@alignCast(ctx));
+    // the proof runs a fixed number of frames: keep asking until they are on the glass
+    if (g.stop_after > 0 and g.frames < g.stop_after) return true;
+    g.m.step(null, dt_ms);
+    // THE SCORES SEE EVERY SETTLED SPIN: the rails' three records come off this line, and a record that
+    // falls is written once, here, never from a painter.
+    rails.now_s = wallSeconds(g.io);
+    if (scores.consider(g.m.view().win, rails.now_s)) {
+        scores.saveFile(g.io, scores.cabinetPath()) catch {};
+    }
+    return true;
+}
+
+fn isDone(ctx: *anyopaque) bool {
+    const g: *Glass = @ptrCast(@alignCast(ctx));
+    if (g.quitting) return true;
+    return g.stop_after > 0 and g.frames >= g.stop_after;
+}

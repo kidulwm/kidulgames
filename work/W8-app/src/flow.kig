@@ -1,0 +1,478 @@
+//! flow.zig — THE WALK, AND WHO OWNS THE KEYS (law: docs/law/FLOW.md).
+//!
+//! Barticus, 2026-12-10: "infoPage holds the keypresses all the way till the 'full screen' & then the
+//! media controls take over ... this way the left back to infoPage is law & cant get buggy". He asked
+//! whether naming it kills a whole class of bugs. It does, and this module is the reason: exactly ONE
+//! OWNER of the keyboard at any instant, derived from the stage, and the handoff happens at exactly
+//! one event (fullscreen reached), never on a timer and never by two listeners agreeing.
+//!
+//! The class it kills: two layers both think they own a press. A left arrow that both cancels an
+//! expansion and walks the library, a scroll that moves under a reveal, a game that eats Esc while the
+//! info page is still on the glass. Every one of those is "two owners"; there is now one.
+//!
+//! PURE. No cairo, no layout, no clock: `zig test src/w8/flow.zig` proves the whole ruling.
+
+const std = @import("std");
+
+/// The stages of the walk, in the order a player meets them. The media player has the same four with
+/// `player` instead of `machine` — the names differ, the shape does not.
+pub const Stage = enum {
+    library, // the wall of tiles
+    info, // the pack's info page: the tile sits where it sat on the wall
+    expanding, // the tile growing to full screen (1-3 s)
+    playing, // full screen: the machine has the glass
+
+    /// WHO OWNS THE KEYBOARD IN THIS STAGE. The expanding stage belongs to the INFO PAGE, not the
+    /// game: the page holds the keys right up until fullscreen, so a left press during the growth is
+    /// a cancel and can never be handled by a machine that has not been given the glass yet.
+    pub fn owner(self: Stage) Owner {
+        return switch (self) {
+            .library => .library,
+            .info, .expanding => .info,
+            .playing => .machine,
+        };
+    }
+};
+
+pub const Owner = enum { library, info, machine };
+
+/// The library ladder: UP walks back out through the libraries to the top of the app.
+pub const Ladder = enum {
+    library, // the games wall
+    app, // the app's own landing
+    users_home, // the user's home
+    kidul_home, // the top: the empty deck
+
+    /// UP goes one rung out and HARD STOPS at the top (no wrap: input law).
+    pub fn up(self: Ladder) Ladder {
+        return switch (self) {
+            .library => .app,
+            .app => .users_home,
+            .users_home, .kidul_home => .kidul_home,
+        };
+    }
+};
+
+/// What a press MEANS. One key, one action, decided by the stage's owner and nothing else.
+pub const Action = union(enum) {
+    none,
+    open, // the info page, or the game (second press on the same focused tile)
+    expand_tick, // the growth advanced; nothing else may consume the frame
+    cancel_expand, // left during the growth: stop it and be back on the info page at once
+    back_to_info, // from full screen: give the keys back to the page
+    back_to_library, // from the info page, on the landing-focus tile
+    ladder_up, // out through the libraries
+};
+
+pub const Key = enum { left, right, up, down, enter, escape };
+
+/// The whole arbitration of a press, as one function. There is no second place that decides.
+pub fn press(stage: Stage, key: Key, fullscreen_reached: bool) Action {
+    return switch (stage) {
+        .library => switch (key) {
+            .enter => .open,
+            .up => .ladder_up,
+            .escape => .ladder_up,
+            else => .none,
+        },
+        // the page owns the glass, and it owns it during the growth too
+        .info, .expanding => switch (key) {
+            .enter => .open,
+            .left, .escape => if (stage == .expanding) .cancel_expand else .back_to_library,
+            .up => .ladder_up,
+            else => .none,
+        },
+        // full screen: the machine owns the glass, and exit is the only thing that hands it back
+        .playing => switch (key) {
+            .escape => .back_to_info,
+            else => if (fullscreen_reached) .none else .none,
+        },
+    };
+}
+
+/// The ONE handoff event. Reaching full screen hands the keys to the machine; leaving hands them back.
+pub fn afterFullscreen(stage: Stage) Stage {
+    return switch (stage) {
+        .expanding => .playing,
+        else => stage,
+    };
+}
+
+pub fn afterExit(stage: Stage) Stage {
+    return switch (stage) {
+        .playing => .info,
+        else => stage,
+    };
+}
+
+// ————————————————————————————————————————————————————————————————————————————————
+// THE LANDSCAPED CFC TILE — one function, because the tile must not move
+// ————————————————————————————————————————————————————————————————————————————————
+
+pub const Rect = struct { x: f64, y: f64, w: f64, h: f64 };
+
+/// The games' tiles are LANDSCAPED, but not brutally: 16:9 read as a letterbox slab. Barticus,
+/// 2026-12-10: "we dont need to be so brutal with the landscape ... we could put a banner on top & that
+/// would allow us to scale down the landscape just a little". 16:10 is that little.
+pub const TILE_ASPECT: f64 = 16.0 / 10.0;
+
+/// The focused CFC'd tile is the ONLY one with a banner above it, and the banner's height comes out of
+/// the tile's — which is what "scale down the landscape just a little" buys: a shorter tile is a
+/// proportionally shorter-run tile, so the neighbours at the sides can show about half of themselves
+/// instead of being cropped to a sliver. That is the difference between a comfortable push and a harsh
+/// "get out of here" at the row's ends.
+pub const TILE_BANNER: f64 = 0.20; // the banner's height, as a fraction of the tile's own height
+pub const SIDE_SLIVER: f64 = 0.50; // at least half a neighbour stays on the glass each side
+
+/// WHOSE TEXT SHOWS, IN PRIORITY ORDER — Barticus, 2026-12-10: "the only thing that goes over it is a
+/// nicer text pack OR the banners ... so get title retrieval correct EVERY time". Three rungs, top
+/// first: a shipped banner (the item's own lettering), then a text pack (the item's own words in the
+/// house type), then the house title drawing the item's plain name. NOTHING else may draw a title, so
+/// there is exactly one fallback in the whole house and it is the nice one.
+pub const TitleSource = enum { banner, pack_text, house };
+
+pub fn titleSource(has_banner: bool, has_pack_text: bool) TitleSource {
+    if (has_banner) return .banner;
+    if (has_pack_text) return .pack_text;
+    return .house;
+}
+
+/// THE TILE AT ITS SEAT — one function, called by the wall, the info page and the growth's starting
+/// rect, so stages one and two are the same rect by construction ("the tile doesnt need to move at all
+/// between the first 2 stages") and the growth begins from it rather than re-deriving its own.
+pub fn tileSeat(band: Rect) Rect {
+    const gap: f64 = 56.0; // GOLDILOCKS GAP: one gap everywhere in the house
+    // the banner and the gap above the tile come OUT of the band, so the tile shrinks by exactly what
+    // the banner costs: shorter tile, shorter run, kinder push
+    const tile_h_guess = (band.h - gap) / (1.0 + TILE_BANNER);
+    var w = tile_h_guess * TILE_ASPECT;
+    const max_w = band.w / (1.0 + 2.0 * SIDE_SLIVER); // never so wide the neighbours vanish
+    if (w > max_w) w = max_w;
+    const h = w / TILE_ASPECT;
+    const banner_h = TILE_BANNER * h;
+    const group_h = banner_h + gap + h;
+    return .{ .x = band.x + (band.w - w) / 2.0, .y = band.y + (band.h - group_h) / 2.0 + banner_h + gap, .w = w, .h = h };
+}
+
+/// The banner's seat: ABOVE the focused tile, its own width, one house gap clear of it. Called only for
+/// the CFC'd tile — the others have no banner at all.
+pub fn bannerSeat(tile: Rect) Rect {
+    const gap: f64 = 56.0;
+    const banner_h = TILE_BANNER * tile.h;
+    return .{ .x = tile.x, .y = tile.y - gap - banner_h, .w = tile.w, .h = banner_h };
+}
+
+/// THE HOUSE TITLE — the fallback a pack wears when it ships no fanArt, and the recipe the media
+/// player's slot-0 title adopts too (Barticus, 2026-12-10: "get the basic 'fallback' title in our nice
+/// font ... & we can wire the banners to have a priority when they are there ... that way the fallback
+/// even looks good"). The numbers are kmedia's own banner recipe, carried over rather than invented:
+/// a size taken from the band, clamped so it never leaves the band, and the tracking that makes caps
+/// read as a TITLE instead of a caption.
+pub const TitleType = struct {
+    size_frac: f64 = 0.62, // of the band's height — the media player's own number
+    fit: f64 = 0.92, // never wider than this share of the band
+    min_px: f64 = 18.0, // below this it is legal print, not a title
+    track_em: f64 = 0.10, // caps tracking, as a fraction of the size
+};
+pub var title_type: TitleType = .{};
+
+/// The size a title is drawn at, given the band it must live in and the width it measures at the
+/// natural size. One function, so the fit rule cannot drift between the banner and the media player.
+pub fn titleSize(band_h: f64, band_w: f64, measured_w: f64) f64 {
+    const natural = band_h * title_type.size_frac;
+    if (measured_w <= 1.0) return natural;
+    const room = band_w * title_type.fit;
+    if (measured_w <= room) return natural;
+    return @max(title_type.min_px, natural * room / measured_w);
+}
+
+/// THE CAGE — Barticus, 2026-12-10: "the balls/light can go around both the title & the tile with the
+/// same motion as now ... just filling the whole empty space 'keeping the same gaps between tiles
+/// always'". So the CFC frame is not the tile's outline: it encloses banner + gap + tile as ONE object,
+/// its perimeter walks the whole cage, and the run between neighbours is still measured tile-to-tile so
+/// the gaps on the wall never change with the banner.
+pub fn frameRect(tile: Rect) Rect {
+    const ban = bannerSeat(tile);
+    const top = ban.y;
+    return .{ .x = tile.x, .y = top, .w = tile.w, .h = (tile.y + tile.h) - top };
+}
+
+/// A neighbour's seat, `offset` tiles left (negative) or right (positive) of the focused one. Same size
+/// as the focus, one house gap away — the row slides under a still focus (styles law: the focus does
+/// not travel, the content comes to it).
+pub fn neighbourSeat(tile: Rect, offset: i32) Rect {
+    const gap: f64 = 56.0;
+    const n: f64 = @floatFromInt(offset);
+    return .{ .x = tile.x + (tile.w + gap) * n, .y = tile.y, .w = tile.w, .h = tile.h };
+}
+
+/// How much of a neighbour is actually ON the glass, as a fraction of its own width — the reading that
+/// "the far side tiles could show a little more, maybe 1/2" is checked against.
+pub fn visibleShare(band: Rect, tile: Rect) f64 {
+    const lo = @max(band.x, tile.x);
+    const hi = @min(band.x + band.w, tile.x + tile.w);
+    const vis = hi - lo;
+    if (vis <= 0.0 or tile.w <= 0.0) return 0.0;
+    return vis / tile.w;
+}
+
+/// THE FRAME'S MOTION IS LOCKED (styles law, 2026-12-04): two heads half a lap apart on ONE perimeter
+/// walk, a lap measured in SECONDS — five is the house number — heads visibly larger than the idle
+/// studs, and the frame never fades to nothing (it brightens from a floor so it is visible at every
+/// instant of a move). Numbers, so the painter cannot invent them.
+pub const frame = struct {
+    pub const lap_ms: u32 = 5_000;
+    pub const heads: u8 = 2;
+    pub const head_span: f64 = 0.20; // < 0.25 so the two never meet
+    pub const idle_stud_alpha: f64 = 0.34;
+    pub const backing_line_alpha: f64 = 0.30;
+    pub const floor_alpha: f64 = 0.55; // the frame is always at least this visible
+};
+
+/// The two heads' positions on the perimeter, as 0..1 each, `t` in ms. Opposite by construction.
+pub fn headsAt(t_ms: u32) [2]f64 {
+    const lap = @as(f64, @floatFromInt(t_ms % frame.lap_ms)) / @as(f64, @floatFromInt(frame.lap_ms));
+    return .{ lap, @mod(lap + 0.5, 1.0) };
+}
+
+// ————————————————————————————————————————————————————————————————————————————————
+// tests — the ruling, proven without a display
+// ————————————————————————————————————————————————————————————————————————————————
+
+test "exactly one owner at every stage, and the growth belongs to the page" {
+    try std.testing.expectEqual(Owner.library, Stage.library.owner());
+    try std.testing.expectEqual(Owner.info, Stage.info.owner());
+    // THE LOCKED ONE: during the growth the info page still holds the keys
+    try std.testing.expectEqual(Owner.info, Stage.expanding.owner());
+    try std.testing.expectEqual(Owner.machine, Stage.playing.owner());
+}
+
+test "left during the growth cancels it, and only the growth" {
+    try std.testing.expectEqual(Action.cancel_expand, press(.expanding, .left, false));
+    try std.testing.expectEqual(Action.cancel_expand, press(.expanding, .escape, false));
+    // on the page itself, outside a growth, left is a step back to the library
+    try std.testing.expectEqual(Action.back_to_library, press(.info, .left, false));
+    // and the machine never sees either press
+    try std.testing.expectEqual(Action.none, press(.playing, .left, true));
+}
+
+test "full screen is the handoff, both ways, and it is one event" {
+    try std.testing.expectEqual(Stage.playing, afterFullscreen(.expanding));
+    try std.testing.expectEqual(Stage.info, afterExit(.playing));
+    // idempotent: a second fullscreen event cannot invent a stage
+    try std.testing.expectEqual(Stage.playing, afterFullscreen(.playing));
+    try std.testing.expectEqual(Stage.info, afterExit(.info));
+    // the page owns the keys until the handoff, the machine after it — one press, one handler
+    try std.testing.expectEqual(Owner.info, Stage.info.owner());
+    try std.testing.expectEqual(Owner.machine, afterFullscreen(.expanding).owner());
+}
+
+test "up walks the ladder out and hard stops at the top, no wrap" {
+    var l: Ladder = .library;
+    l = l.up();
+    try std.testing.expectEqual(Ladder.app, l);
+    l = l.up();
+    try std.testing.expectEqual(Ladder.users_home, l);
+    l = l.up();
+    try std.testing.expectEqual(Ladder.kidul_home, l);
+    // the hard stop: a second up from the top is still the top
+    try std.testing.expectEqual(Ladder.kidul_home, l.up());
+    try std.testing.expectEqual(Action.ladder_up, press(.library, .up, false));
+    try std.testing.expectEqual(Action.ladder_up, press(.info, .up, false));
+}
+
+test "one press, one action: no key resolves to two handlers on any stage" {
+    const keys = [_]Key{ .left, .right, .up, .down, .enter, .escape };
+    const stages = [_]Stage{ .library, .info, .expanding, .playing };
+    for (stages) |s| {
+        for (keys) |k| {
+            // an Action is a union: it cannot hold two at once. The check is that the result is
+            // DETERMINISTIC and belongs to the stage's owner — nothing else may claim the press.
+            const a = press(s, k, true);
+            try std.testing.expectEqual(a, press(s, k, true));
+            if (k == .left and s == .expanding) try std.testing.expectEqual(Action.cancel_expand, a);
+            if (k == .left and s == .playing) try std.testing.expectEqual(Action.none, a);
+        }
+    }
+}
+
+test "the tile is the same rect on the library and on the info page" {
+    const band = Rect{ .x = 260, .y = 300, .w = 1400, .h = 470 };
+    const on_wall = tileSeat(band);
+    const on_info = tileSeat(band);
+    try std.testing.expectEqual(on_wall.x, on_info.x);
+    try std.testing.expectEqual(on_wall.y, on_info.y);
+    try std.testing.expectEqual(on_wall.w, on_info.w);
+    try std.testing.expectEqual(on_wall.h, on_info.h);
+    // landscaped but not brutal, dead centre, and inside its band
+    try std.testing.expectApproxEqAbs(TILE_ASPECT, on_wall.w / on_wall.h, 1e-9);
+    try std.testing.expect(TILE_ASPECT < 16.0 / 9.0);
+    try std.testing.expectApproxEqAbs(band.x + band.w / 2.0, on_wall.x + on_wall.w / 2.0, 1e-9);
+    try std.testing.expect(on_wall.x >= band.x and on_wall.y >= band.y);
+    try std.testing.expect(on_wall.y + on_wall.h <= band.y + band.h + 1e-9);
+}
+
+test "the banner pays for the kinder push: it is above the focus only, and it is why the tile is shorter" {
+    const band = Rect{ .x = 260, .y = 300, .w = 1400, .h = 470 };
+    const tile = tileSeat(band);
+    const ban = bannerSeat(tile);
+    // the banner sits ABOVE the tile, its own width, one house gap clear, inside the band
+    try std.testing.expectApproxEqAbs(tile.w, ban.w, 1e-9);
+    try std.testing.expectApproxEqAbs(56.0, tile.y - (ban.y + ban.h), 1e-9);
+    try std.testing.expect(ban.y >= band.y);
+    try std.testing.expectApproxEqAbs(TILE_BANNER * tile.h, ban.h, 1e-9);
+    // THE ARGUMENT: the banner's height coming out of the band is what shortens the tile, which is what
+    // lets the neighbours stay half on the glass. A tile sized with no banner would be longer-run.
+    const no_banner_h = band.h - 56.0;
+    try std.testing.expect(tile.h < no_banner_h);
+    // neighbours show at least half of themselves each side
+    const r = visibleShare(band, neighbourSeat(tile, 1));
+    const l = visibleShare(band, neighbourSeat(tile, -1));
+    try std.testing.expect(r >= SIDE_SLIVER - 1e-9);
+    try std.testing.expect(l >= SIDE_SLIVER - 1e-9);
+    // and the neighbour beyond them is gone — one half-tile, not a row of crumbs
+    try std.testing.expect(visibleShare(band, neighbourSeat(tile, 2)) <= 0.02);
+}
+
+test "the frame goes round the whole cage, and the wall's gaps stay tile-to-tile" {
+    const band = Rect{ .x = 260, .y = 300, .w = 1400, .h = 470 };
+    const tile = tileSeat(band);
+    const cage = frameRect(tile);
+    const ban = bannerSeat(tile);
+    // the cage holds the banner AND the tile, with the gap between them INSIDE it
+    try std.testing.expectApproxEqAbs(ban.y, cage.y, 1e-9);
+    try std.testing.expectApproxEqAbs(tile.y + tile.h, cage.y + cage.h, 1e-9);
+    try std.testing.expectApproxEqAbs(tile.x, cage.x, 1e-9);
+    try std.testing.expectApproxEqAbs(tile.w, cage.w, 1e-9);
+    // the empty space between the banner and the tile is inside the frame, not a hole beside it
+    try std.testing.expect(cage.h > ban.h + tile.h);
+    // gaps never move with the banner: neighbours are laid out from the TILE, one house gap away
+    try std.testing.expectApproxEqAbs(56.0, neighbourSeat(tile, 1).x - (tile.x + tile.w), 1e-9);
+    try std.testing.expectApproxEqAbs(56.0, tile.x - (neighbourSeat(tile, -1).x + tile.w), 1e-9);
+    // and the cage is above the neighbours' tops by exactly the banner (they have none)
+    try std.testing.expect(cage.y < neighbourSeat(tile, 1).y);
+}
+
+test "the fallback title fits its band and never shrinks into legal print" {
+    // kmedia's own case: a 69 px banner at 552 wide
+    const natural = titleSize(69.0, 552.0, 100.0);
+    try std.testing.expectApproxEqAbs(69.0 * 0.62, natural, 1e-9);
+    // a long title shrinks to the band's fit, proportionally
+    const shrunk = titleSize(69.0, 552.0, 1000.0);
+    try std.testing.expect(shrunk < natural);
+    try std.testing.expectApproxEqAbs(552.0 * 0.92 / 1000.0 * natural, shrunk, 1e-9);
+    // an absurdly long one still stops at the floor rather than vanishing
+    try std.testing.expectApproxEqAbs(title_type.min_px, titleSize(69.0, 552.0, 1e6), 1e-9);
+    // and the ladder is a function, not a habit: banner > text pack > house, nothing lower
+    try std.testing.expectEqual(TitleSource.banner, titleSource(true, true));
+    try std.testing.expectEqual(TitleSource.banner, titleSource(true, false));
+    try std.testing.expectEqual(TitleSource.pack_text, titleSource(false, true));
+    try std.testing.expectEqual(TitleSource.house, titleSource(false, false));
+}
+
+test "a blank tile says what it is: title in the halo, never an empty frame" {
+    try std.testing.expectEqual(TitleSource.house, titleSource(false, false));
+}
+
+test "the frame's heads are two, opposite, and never meet" {
+    for ([_]u32{ 0, 250, 1_250, 2_500, 4_999 }) |t| {
+        const h = headsAt(t);
+        var d = h[1] - h[0];
+        if (d < 0) d += 1.0;
+        try std.testing.expectApproxEqAbs(0.5, d, 1e-9);
+    }
+    // the span is under a quarter of the perimeter, so the two heads keep a gap
+    try std.testing.expect(frame.head_span < 0.25);
+    // and the frame is never invisible
+    try std.testing.expect(frame.floor_alpha > 0.0 and frame.floor_alpha <= 1.0);
+}
+
+// ── THE BAR AND ITS PILLS ────────────────────────────────────────────────────────────────────────────
+// The wall is not a bare band: it sits under the app's bar, and the bar's pills are how a person changes
+// shelves. The mockup draws the SAME seat the app does — one bar at the top, pills sized by their own
+// words, a gap between them, the active one candy and the rest dim. Nothing here is measured from a
+// picture; a pill is as wide as its label plus two insets, and that is the only rule.
+pub const bar = struct {
+    pub const h_frac: f64 = 0.086; // the bar's height, as a fraction of the canvas
+    pub const side_frac: f64 = 0.030; // the wall's own side inset, fraction of the canvas width
+    pub const pill_h_frac: f64 = 0.54; // a pill's height inside the bar
+    pub const pill_pad_em: f64 = 0.86; // horizontal padding, as a fraction of the pill's height
+    pub const gap_em: f64 = 0.34; // the gap between two pills, same unit
+    pub const title_gap_em: f64 = 1.20; // the section title's distance from the first pill
+};
+
+/// The bar strip across the top of the canvas.
+pub fn barSeat(canvas: Rect) Rect {
+    return .{ .x = 0, .y = 0, .w = canvas.w, .h = canvas.h * bar.h_frac };
+}
+
+/// Pill seats, left to right, each as wide as its measured label plus the house padding. Returns the
+/// count actually written — 0 when the bar cannot hold them, because a clipped pill is a wrong pill.
+pub fn pillSeats(out: []Rect, b: Rect, label_widths: []const f64, x0: f64) usize {
+    const h = b.h * bar.pill_h_frac;
+    const pad = h * bar.pill_pad_em;
+    const gap = h * bar.gap_em;
+    var x = x0;
+    var n: usize = 0;
+    for (label_widths) |lw| {
+        if (n == out.len) break;
+        const w = lw + 2.0 * pad;
+        if (x + w > b.x + b.w - b.w * bar.side_frac) break;
+        out[n] = .{ .x = x, .y = b.y + (b.h - h) / 2.0, .w = w, .h = h };
+        n += 1;
+        x += w + gap;
+    }
+    return n;
+}
+
+test "the bar holds its pills: inside the canvas, never overlapping, in one row" {
+    const canvas = Rect{ .x = 0, .y = 0, .w = 1920, .h = 1080 };
+    const b = barSeat(canvas);
+    try std.testing.expectEqual(@as(f64, 0), b.y);
+    try std.testing.expectApproxEqAbs(1080.0 * bar.h_frac, b.h, 1e-9);
+
+    const labels = [_]f64{ 74.0, 82.0, 48.0 }; // Shows, Movies, Kids at 16px
+    var seats: [8]Rect = undefined;
+    const n = pillSeats(&seats, b, &labels, b.w * bar.side_frac);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    for (seats[0..n], 0..) |p, i| {
+        try std.testing.expect(p.x >= b.x + b.w * bar.side_frac - 1e-9);
+        try std.testing.expect(p.x + p.w <= b.x + b.w - b.w * bar.side_frac + 1e-9);
+        try std.testing.expect(p.y >= b.y and p.y + p.h <= b.y + b.h);
+        if (i > 0) try std.testing.expect(p.x >= seats[i - 1].x + seats[i - 1].w); // no overlap
+    }
+}
+
+test "a pill is as wide as its words: longer label, wider pill, same height" {
+    const b = barSeat(.{ .x = 0, .y = 0, .w = 1920, .h = 1080 });
+    var seats: [2]Rect = undefined;
+    _ = pillSeats(&seats, b, &[_]f64{ 40.0, 90.0 }, 40.0);
+    try std.testing.expectApproxEqAbs(50.0, seats[1].w - seats[0].w, 1e-9);
+    try std.testing.expectApproxEqAbs(seats[0].h, seats[1].h, 1e-9);
+}
+
+// ── THE WALK ACROSS A SHELF ──────────────────────────────────────────────────────────────────────────
+// Hard stops, never a wrap: the wall's last item must not sit beside its first one, because a wrap tells
+// the eye the shelf is a loop and the item at the far end is next to the one at the near end.
+pub fn walk(count: usize, from: usize, dir: i32) usize {
+    if (count == 0) return 0;
+    if (dir < 0) return if (from == 0) 0 else from - 1;
+    if (dir > 0) return if (from + 1 >= count) count - 1 else from + 1;
+    return from;
+}
+
+test "the walk steps one at a time and stops dead at both ends" {
+    // a four-item shelf, walked to each end
+    try std.testing.expectEqual(@as(usize, 1), walk(4, 0, 1));
+    try std.testing.expectEqual(@as(usize, 3), walk(4, 2, 1));
+    try std.testing.expectEqual(@as(usize, 3), walk(4, 3, 1)); // hard stop, no wrap
+    try std.testing.expectEqual(@as(usize, 0), walk(4, 0, -1)); // hard stop, no wrap
+    try std.testing.expectEqual(@as(usize, 1), walk(4, 2, -1));
+    try std.testing.expectEqual(@as(usize, 0), walk(4, 0, 0)); // no direction, no move
+    try std.testing.expectEqual(@as(usize, 0), walk(0, 0, 1)); // an empty shelf is a no-op
+    // a full walk from the left end reaches the right end in exactly count-1 presses, never overshoots
+    var i: usize = 0;
+    var presses: usize = 0;
+    while (walk(4, i, 1) != i) : (i = walk(4, i, 1)) presses += 1;
+    try std.testing.expectEqual(@as(usize, 3), presses);
+}

@@ -1,0 +1,915 @@
+//! main.zig — kpoke, the headless cabinet.
+//!
+//!   kpoke                      read named verbs from stdin (one per line)
+//!   kpoke --shots[=DIR]        render the seven proof frames through the loop
+//!   kpoke --credits N --bet N --seed N
+//!   kpoke --theme PATH           a pack's theme.json (law GAMES-TEMPLATE §4.1)
+//!   kpoke --scene PATH           the L1 plate directly, for proofs
+//!
+//! The input map is CONTROLS.md: SPIN, BET UP, BET DOWN, INFO, MUTE, plus the
+//! direct pill shortcut `bet_index N`. The stdin parser is a thin adapter over
+//! the same named Events a keyboard handler would push.
+//!
+//!   kpoke --window [--frames N]   THE GLASS: the same machine on a Wayland surface
+//!                                 (lib/present.kig). --frames N closes after N frames.
+//!
+//! The headless paths allocate nothing on the frame path; the windowed path allocates the shm
+//! buffer once and repaints into it.
+
+const std = @import("std");
+const L = @import("vendor/layout.kig");
+const loop = @import("loop.kig");
+const render = @import("render.kig");
+const kwidgets = @import("kwidgets");
+const scores = @import("scores.kig");
+const rails = @import("rails.kig");
+const balls = @import("balls.kig");
+const input = @import("input.kig");
+const strips = @import("w7/strips.kig");
+const evaluator = @import("w7/evaluator.kig");
+const rng_mod = @import("w7/rng.kig");
+const window = @import("window.kig");
+
+const UNIMPLEMENTED = [_][]const u8{
+    "sound pack       - clips are house tones through the loudness governor (ksound `play`); there is no per-cabinet sound pack.",
+    "pointer / touch  - input is the scripted queue or stdin verbs, not a pointer.",
+    "card pack        - symbols are tier-coloured letter blocks (PACKS 1 fallback).",
+    "pack loading     - no manifest.json / cardpack / soundpack loader in this binary.",
+    "persistence      - a session is one process; MUTE is sticky within it only.",
+};
+
+const card = @import("cardface.kig");
+
+/// A deck's name, from a word. THE ONLY PLACE THAT MAPS A STRING TO A WORLD, so the flag and any pack
+/// manifest cannot disagree about what "jungle" means.
+fn deckFrom(v: []const u8) card.Deck {
+    // BOTH/FALL-THROUGH SPELLINGS ARE A TRAP: an unknown word used to mean "jungle", so a proof run with a
+    // typo silently rendered the wrong world. Now only "jungle" is jungle; "reef" is the cave; the machine's
+    // deck stays the default for anything else, which is what an unthemed build should be.
+    if (std.mem.eql(u8, v, "jungle")) return .jungle;
+    if (std.mem.eql(u8, v, "reef")) return .reef;
+    return .iron;
+}
+
+const Options = struct {
+    window: bool = false, // --window: THE GLASS (Wayland surface via lib/present.kig)
+    frames: u64 = 0, // --frames N: close after N frames (the proof path)
+    png: ?[:0]const u8 = null, // --png PATH: also write the last committed frame
+    shots: bool = false,
+    sheet: bool = false,
+    dir: []const u8 = ".",
+    credits: u64 = loop.default_allowance,
+    bet: u32 = loop.default_bet,
+    seed: u64 = loop.default_seed,
+    lines: u8 = 15,
+    seat_name: ?[]const u8 = null,
+    /// --floor N: THE BANK NEVER EMPTIES (docs/law/MONEY-LINE.md). The till is filled back to N KTOKENS
+    /// before a press that would otherwise be refused. 0 = off (the compliance build's setting).
+    floor: u64 = 0,
+    /// --deck jungle|iron: WHICH WORLD's cards. law GAME-WORLDS.md §2. JUNGLE TREASURE's world is jungle;
+    /// iron is the machine's own deck and the reef's. Note `--deck` never comes from a pack: the world
+    /// is the machine's, the ROOM is the pack's.
+    deck: card.Deck = .jungle,
+    /// --theme PATH: a pack's theme.json (shape, ink, beds, and the L1 scene it names). law
+    /// GAMES-TEMPLATE §4.1. Refused LOUDLY: a pack that names a room and silently gets a gradient is
+    /// the failure this flag exists to catch.
+    theme_json: ?[:0]const u8 = null,
+    /// --scene PATH: the L1 plate, directly, for proofs — the same door a manifest comes through.
+    scene: ?[:0]const u8 = null,
+};
+
+/// Wall-clock seconds since the epoch, through the 0.17 Io clock (std.time.timestamp is gone).
+fn wallSeconds(io: std.Io) i64 {
+    const ts: std.Io.Timestamp = std.Io.Clock.real.now(io);
+    return @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_s));
+}
+
+/// Hand a settled spin's win to the rails' three records, and write the file only when one fell.
+fn offerScores(m: *const loop.Machine, io: std.Io) void {
+    rails.now_s = wallSeconds(io);
+    if (scores.consider(m.view().win, rails.now_s)) {
+        scores.saveFile(io, scores.cabinetPath()) catch {};
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    var obuf: [1 << 15]u8 = undefined;
+    var ow = std.Io.File.stdout().writer(init.io, &obuf);
+
+    const w = &ow.interface;
+    // a shot that fails must still say WHICH assert died: flush before every error return
+    errdefer w.flush() catch {};
+
+    var opts = Options{};
+    var args = init.minimal.args.iterate();
+    _ = args.next(); // argv[0]
+    while (args.next()) |a| {
+        if (std.mem.eql(u8, a, "--window")) {
+            opts.window = true;
+        } else if (std.mem.eql(u8, a, "--frames")) {
+            opts.frames = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--png")) {
+            opts.png = args.next() orelse null;
+        } else if (std.mem.eql(u8, a, "--sheet")) {
+            opts.sheet = true;
+        } else if (std.mem.startsWith(u8, a, "--sheet=")) {
+            opts.sheet = true;
+            opts.dir = a["--sheet=".len..];
+        } else if (std.mem.eql(u8, a, "--shots")) {
+            opts.shots = true;
+        } else if (std.mem.startsWith(u8, a, "--shots=")) {
+            opts.shots = true;
+            opts.dir = a["--shots=".len..];
+        } else if (std.mem.eql(u8, a, "--credits")) {
+            opts.credits = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--bet")) {
+            opts.bet = std.fmt.parseInt(u32, args.next() orelse "20", 10) catch 20;
+        } else if (std.mem.eql(u8, a, "--floor")) {
+            opts.floor = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--lines")) {
+            opts.lines = std.fmt.parseInt(u8, args.next() orelse "15", 10) catch 15;
+        } else if (std.mem.eql(u8, a, "--seat")) {
+            // a PROOF flag: the seat decides which pill owns the glass, and the editing tint only exists when
+            // X or LINES holds it. Without this the tint could not be photographed at all.
+            opts.seat_name = args.next() orelse "spin";
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            opts.seed = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--deck")) {
+            opts.deck = deckFrom(args.next() orelse "jungle");
+        } else if (std.mem.startsWith(u8, a, "--deck=")) {
+            // BOTH SPELLINGS or the flag is silently dropped and a proof runs the WRONG WORLD: --deck=iron
+            // once produced a sheet showing the jungle while the report said iron.
+            opts.deck = deckFrom(a["--deck=".len..]);
+        } else if (std.mem.eql(u8, a, "--theme")) {
+            opts.theme_json = args.next() orelse null;
+        } else if (std.mem.startsWith(u8, a, "--theme=")) {
+            // BOTH SPELLINGS, one mapper: a flag that handles one form drops the other in silence, and
+            // a dropped scene flag renders the house room while the report says "cave".
+            opts.theme_json = a["--theme=".len..];
+        } else if (std.mem.eql(u8, a, "--scene")) {
+            opts.scene = args.next() orelse null;
+        } else if (std.mem.startsWith(u8, a, "--scene=")) {
+            opts.scene = a["--scene=".len..];
+        } else if (std.mem.eql(u8, a, "--help")) {
+            try w.print(
+                \\kpoke: five verbs, one per line, then the harness controls.
+                \\  spin | bet_up | bet_down | info | mute | bet_index N   (CONTROLS.md)
+                \\  seed N | wait MS | shot PATH | status | repeat N spin | quit
+                \\
+            , .{});
+            try w.flush();
+            return;
+        } else {
+            try w.print("kpoke: unknown flag '{s}' — nothing was run. --help lists them.\n", .{a});
+            try w.flush();
+            return;
+        }
+    }
+
+    // THE DECK IN FORCE — the world's cards, before a single frame. law GAME-WORLDS.md §2.
+    render.setDeck(opts.deck);
+
+    // THE PACK, BEFORE THE FIRST FRAME (2026-12-19): the manifest first (it may name its own scene),
+    // then the direct plate if the caller asked for one. Both are LOUD when they refuse — the one
+    // silence this house has been bitten by more than any other is a default standing in for a flag.
+    if (opts.theme_json) |tp| {
+        if (!render.loadTheme(tp)) {
+            try w.print("kpoke: theme '{s}' refused (missing, unreadable, or not JSON) — house dress stands.\n", .{tp});
+        }
+    }
+    if (opts.scene) |sp| {
+        if (!render.setScene(sp)) {
+            try w.print("kpoke: scene '{s}' refused — cairo will not open it (missing, or not a PNG). The theme's room stands.\n", .{sp});
+        }
+    }
+
+    // THE GEOMETRY CONTRACT (W13_DUMP_HOLES=1): print the exact rects the machine draws, at scale
+    // 1.0, and leave. The scene tools cut their holes and lay their frames from THIS, so a template
+    // can never be a pixel off to any side of where a bar, a pool or a reel window really is.
+    if (init.environ_map.get("W13_DUMP_HOLES")) |_| {
+        render.dumpGeometry(L.init(1.0));
+        try w.flush();
+        return;
+    }
+
+    try w.print("KPOKE - THE REEF, headless playable loop\n", .{});
+    try w.print("layout W5 (236px cells, credits-only meters) | motion W2 | maths W7 (243 ways, 90.6205% enumerated)\n", .{});
+    try w.print("INPUT MAP (CONTROLS.md): SPIN, BET UP, BET DOWN, INFO, MUTE. Nothing else exists.\n", .{});
+    try w.print("top prize on the glass: 14,049.368X ONE PAID SPIN INCL. FEATURE - W9-max proved it with a\n", .{});
+    try w.print("3.2M-combination enumeration, not the 243x7,680 paytable ceiling. The feature can pay\n", .{});
+    try w.print("more (INFO shows the 14,049.4X feature-inclusive ceiling and its derivation: the card's\n", .{});
+    try w.print("running total reaches 223 over fifteen games, capped at X15).\n\n", .{});
+    try w.print("UNIMPLEMENTED (stated, not faked):\n", .{});
+    for (UNIMPLEMENTED) |u| try w.print("  {s}\n", .{u});
+    try w.print("\n", .{});
+
+    // THE CABINET REMEMBERS ITS OWN RECORDS, and the rails' clock is this process's wall clock.
+    const env = init.environ_map;
+    const env_home = env.get("HOME") orelse "/tmp";
+    var path_buf: [256]u8 = undefined;
+    scores.setPath(scores.defaultPath(&path_buf, env.get("XDG_STATE_HOME"), env_home));
+    scores.loadFile(init.io, scores.cabinetPath());
+    rails.now_s = wallSeconds(init.io);
+
+    if (opts.window) {
+        // THE GLASS: the same machine, the same renderer, a Wayland surface. The presenter is
+        // lib/present.kig; this binary knows nothing about wl_shm and does not want to.
+        var m = try loop.Machine.init(opts.credits, opts.bet, opts.seed);
+        m.bank_floor = opts.floor;
+        m.lines = opts.lines;
+        if (opts.seat_name) |sn| {
+            // seats are indices, not controls: 0 is the X pill, 2 is the LINES readout, the rest are SPIN's
+            m.seat = if (std.mem.eql(u8, sn, "x")) 0 else if (std.mem.eql(u8, sn, "lines")) 2 else 1;
+        }
+        try window.run(std.heap.page_allocator, m, opts.frames, opts.png, init.io);
+        try w.flush();
+        return;
+    }
+
+    if (opts.sheet) {
+        try runSheet(w, opts);
+    } else if (opts.shots) {
+        try runShots(w, opts);
+    } else {
+        try runScript(w, init, opts);
+    }
+    try w.flush();
+}
+
+// ---------------------------------------------------------------------------
+// THE SHEET — W1-CARDS' proof: every symbol, through the reels' own painter, at 1x and 2x, with the table
+// the docket asks for (symbol id / name / tier / size tested).
+// ---------------------------------------------------------------------------
+
+fn runSheet(w: *std.Io.Writer, opts: Options) !void {
+    defer w.flush() catch {};
+    const dir = opts.dir;
+    const names = [_][]const u8{ "sheet-1x.png", "sheet-2x.png" };
+    const scales = [_]f32{ 1.0, 2.0 };
+    for (names, scales) |name, sc| {
+        var pbuf: [256]u8 = undefined;
+        const n = try std.fmt.bufPrint(pbuf[0 .. pbuf.len - 1], "{s}/{s}", .{ dir, name });
+        pbuf[n.len] = 0;
+        const p = pbuf[0..n.len :0];
+        const dims = try render.writeSheet(L.init(sc), p);
+        try w.print("  {s}: {d}x{d} px (scale {d:.0})\n", .{ p, dims.w, dims.h, sc });
+    }
+    try w.print("\n  {s:<10} {s:<10} {s:<6} {s:<6} {s:<8} {s}\n", .{ "symbol", "name", "letter", "face", "mark", "structure" });
+    const all = [_]strips.Symbol{
+        .wild,     .whale,  .shark,  .octopus, .seahorse,
+        .starfish, .shell,  .ace,    .king,    .queen,
+        .jack,     .ten,    .scatter,
+    };
+    for (all) |sym| {
+        const face: []const u8 = switch (sym) {
+            .ace, .king, .queen, .jack, .ten => "card",
+            else => "-",
+        };
+        // THE MARK COMES FROM THE DECK IN FORCE, never a hardcoded table: a witness that reports the iron
+        // deck's suits while the glass shows the jungle's seeds is a proof of nothing (GAME-WORLDS.md §2).
+        const mark: []const u8 = switch (sym) {
+            .ace => @tagName(card.markFor(render.card_deck, .ace)),
+            .ten => @tagName(card.markFor(render.card_deck, .ten)),
+            .jack => @tagName(card.markFor(render.card_deck, .jack)),
+            .queen => @tagName(card.markFor(render.card_deck, .queen)),
+            .king => @tagName(card.markFor(render.card_deck, .king)),
+            else => "-",
+        };
+        const sig: []const u8 = switch (sym) {
+            .ace, .king, .queen, .jack, .ten => "rank + mark under",
+            else => "-",
+        };
+        var lbuf: [2]u8 = .{ sym.letter(), 0 };
+        try w.print("  {s:<10} {s:<10} {s:<6} {s:<6} {s:<8} {s}\n", .{ @tagName(sym), sym.name(), lbuf[0..1], face, mark, sig });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stdin script
+// ---------------------------------------------------------------------------
+
+const Snap = struct {
+    credits: u64,
+    bet: u32,
+    staked: u64,
+    won: u64,
+    spins: u64,
+    fn take(m: *const loop.Machine) Snap {
+        return .{
+            .credits = m.wallet.credits,
+            .bet = m.wallet.bet,
+            .staked = m.wallet.staked,
+            .won = m.wallet.won,
+            .spins = m.wallet.spins,
+        };
+    }
+    fn eql(a: Snap, b: Snap) bool {
+        return a.credits == b.credits and a.bet == b.bet and
+            a.staked == b.staked and a.won == b.won and a.spins == b.spins;
+    }
+};
+
+const Checker = struct {
+    m: *loop.Machine,
+    w: *std.Io.Writer,
+    last_spins: u64 = 0,
+    checks: usize = 0,
+    failures: usize = 0,
+    illegal_presses_checked: usize = 0,
+
+    fn fail(self: *Checker, why: []const u8) void {
+        self.failures += 1;
+        self.w.print("  ASSERT FAIL: {s}\n", .{why}) catch {};
+    }
+
+    /// Apply one event and prove the contract: an ignored press changes no
+    /// wallet field at all, and a non-spin verb never moves credits/stake/win.
+    fn press(self: *Checker, ev: input.Event) void {
+        const before = Snap.take(self.m);
+        const ignored_before = self.m.stats.ignored;
+        const is_spin = (ev == .verb and ev.verb == .spin);
+        self.m.apply(ev);
+
+        if (self.m.stats.ignored > ignored_before) {
+            self.illegal_presses_checked += 1;
+            if (!Snap.eql(before, Snap.take(self.m)))
+                self.fail("an ignored press changed the wallet");
+        }
+        if (!is_spin) {
+            const after = Snap.take(self.m);
+            if (after.credits != before.credits or after.staked != before.staked or
+                after.won != before.won or after.spins != before.spins)
+                self.fail("a non-spin verb moved the ledger");
+            if (self.m.stats.spins != before.spins) self.fail("a non-spin verb spun");
+        }
+    }
+
+    fn afterSpin(self: *Checker) void {
+        if (self.m.stats.spins == self.last_spins) return;
+        self.last_spins = self.m.stats.spins;
+        self.checks += 1;
+
+        if (self.m.audit()) |why| self.fail(why);
+        const g = loop.gridForStops(self.m.plan.stops);
+        const ev = evaluator.evaluate(g);
+        if (ev.total != self.m.result.total) self.fail("evaluator result differs from the paid grid");
+        const mcr = (ev.total + self.m.feat.total) * @as(u64, self.m.wallet.bet);
+        if (mcr != self.m.last_win_mcr) self.fail("win in mcr differs from evaluator x bet");
+        if ((mcr + self.m.carry_before) / loop.mcr_per_credit != self.m.last_credited)
+            self.fail("credited win differs from the exact scaling");
+        if (self.m.wallet.credits > self.m.stats.start_credits + self.m.stats.won + self.m.stats.topup_credits)
+            self.fail("credits exceed start + won + minted");
+        if (self.m.wallet.credits < self.m.wallet.bet and self.m.phase != .broke)
+            self.fail("bet exceeds credits outside broke");
+
+        var buf: [32]u8 = undefined;
+        const s = render.creditString(&buf, self.m.wallet.credits);
+        const parsed = parseCredits(s) catch {
+            self.fail("credit string is not a whole number");
+            return;
+        };
+        if (parsed != self.m.wallet.credits) self.fail("rendered credit string != wallet");
+    }
+};
+
+fn parseCredits(s: []const u8) !u64 {
+    var v: u64 = 0;
+    for (s) |ch| {
+        if (ch == ',') continue;
+        if (ch < '0' or ch > '9') return error.NotACreditString;
+        v = v * 10 + (ch - '0');
+    }
+    return v;
+}
+
+fn runScript(w: *std.Io.Writer, init: std.process.Init, opts: Options) !void {
+    var m = try loop.Machine.init(opts.credits, opts.bet, opts.seed);
+    m.bank_floor = opts.floor;
+    var chk = Checker{ .m = &m, .w = w };
+    try w.print("boot: credits {d}  bet {d}  seed {d}  phase {s}\n", .{
+        m.wallet.credits, m.wallet.bet, opts.seed, m.phase.label(),
+    });
+    // THE RECORD IS A FILE ON THE GLASS'S OWN TERMS: name it at boot, with what it held, so "the scores
+    // are dashes" is answered by one line instead of a hunt.
+    try w.print("scores: {s}\n        overall {d}  moon {d}  day {d}\n", .{
+        scores.cabinetPath(), scores.cur.overall, scores.cur.moon, scores.cur.day,
+    });
+
+    var ibuf: [1 << 14]u8 = undefined;
+    var ir = std.Io.File.stdin().reader(init.io, &ibuf);
+    const r = &ir.interface;
+
+    var line_no: usize = 0;
+    while (try r.takeDelimiter('\n')) |line| {
+        line_no += 1;
+        const cmd = input.parse(line);
+        switch (cmd) {
+            .blank => {},
+            .unknown => |u| try w.print("  line {d}: UNKNOWN \"{s}\" - not a verb (CONTROLS.md)\n", .{ line_no, std.mem.sliceTo(&u, 0) }),
+            .quit => break,
+            .seed => |v| {
+                m.rng = rng_mod.Rng.init(v);
+                try w.print("  seed set to {d}\n", .{v});
+            },
+            .shot => |p| {
+                // KP_SHOT_SCALE=2 renders the glass at the TV's own 3840x2160, so a proof can be taken
+                // at the scale the pair and the rails really meet on KSD. Default 1 = design box.
+                const sc: f32 = if (init.environ_map.get("KP_SHOT_SCALE")) |v| (std.fmt.parseFloat(f32, v) catch 1.0) else 1.0;
+                const dims = try render.writePng(L.init(sc), m.view(), p.slice());
+                try w.print("  wrote {s}: {d}x{d} px\n", .{ p.slice(), dims.w, dims.h });
+            },
+            .status => try status(w, &m),
+            .ceremony => |v| {
+                render.setCeremonyProof(v);
+                try w.print("  ceremony proof weight {d:.2}\n", .{v});
+            },
+            .kwidgets => |on| {
+                kwidgets.show = on;
+                try w.print("  kwidgets {s}\n", .{if (on) "on" else "off"});
+            },
+            .ceremony_t => |v| {
+                render.setCeremonyProofT(v);
+                try w.print("  ceremony proof clock {d:.0} ms\n", .{v});
+            },
+            .wait => |ms| {
+                var spent: u32 = 0;
+                while (spent < ms) {
+                    const dt = @min(@as(u32, 16), ms - spent);
+                    m.step(null, dt);
+                    spent += dt;
+                    chk.afterSpin();
+                }
+                offerScores(&m, init.io);
+            },
+            .event => |ev| {
+                // A verb is one press. The clock is the script's job (`wait`),
+                // so SPIN twice in a row really is a fast-forward, not a
+                // shortcut that settles behind the player's back.
+                const was_busy = m.phase.busy();
+                chk.press(ev);
+                if (ev == .verb and ev.verb == .spin) {
+                    if (was_busy) {
+                        try w.print("  line {d}: SPIN during a spin -> fast-forward to the result\n", .{line_no});
+                    }
+                    chk.afterSpin();
+                    offerScores(&m, init.io);
+                }
+            },
+            .repeat_spin => |n| {
+                var i: u32 = 0;
+                while (i < n) : (i += 1) {
+                    if (!m.wallet.canSpin()) {
+                        try w.print("  session stopped at spin {d}: credits {d} < bet {d}\n", .{
+                            i, m.wallet.credits, m.wallet.bet,
+                        });
+                        break;
+                    }
+                    chk.press(.{ .verb = .spin });
+                    _ = loop.settle(&m, 250, 120_000);
+                    chk.afterSpin();
+                    if (i % 50 == 49) {
+                        try w.print("  spin {d:>3}  credits {d:>9}  won {d:>9}  largest {d:>8}\n", .{
+                            i + 1, m.wallet.credits, m.stats.won, m.stats.largest_win,
+                        });
+                    }
+                }
+            },
+        }
+    }
+
+    try summary(w, &m, &chk);
+    try w.flush();
+    if (chk.failures != 0) std.process.exit(1);
+}
+
+fn summary(w: *std.Io.Writer, m: *const loop.Machine, chk: *const Checker) !void {
+    const st = &m.stats;
+    const rtp = st.observedRtp();
+    var cbuf: [32]u8 = undefined;
+    try w.print("\n=== SESSION ===\n", .{});
+    try w.print("  spins              {d}\n", .{st.spins});
+    try w.print("  start credits      {d}\n", .{st.start_credits});
+    try w.print("  end credits        {d}   (rendered: \"{s}\")\n", .{ m.wallet.credits, render.creditString(&cbuf, m.wallet.credits) });
+    try w.print("  total staked       {d}\n", .{st.staked});
+    try w.print("  total won          {d}   (base {d}, feature {d})\n", .{ st.won, st.base_won, st.feature_won });
+    const se = st.rtpSe() * 100;
+    if (st.spins >= 2) {
+        try w.print("  observed RTP       {d:.4}%   +/- {d:.2} pp (95% CI {d:.2}..{d:.2}); exact 90.6205%\n", .{
+            rtp * 100, 1.96 * se, rtp * 100 - 1.96 * se, rtp * 100 + 1.96 * se,
+        });
+        try w.print("  interval           sigma {d:.2} per bet incl. feature clustering (W7) / sqrt({d})\n", .{ loop.sd_per_bet, st.spins });
+        const z = if (se == 0) 0 else (rtp * 100 - loop.rtp_percent) / se;
+        try w.print("  drift vs exact      {s}{d:.2} pp = {s}{d:.2} se  ({s})\n", .{
+            if (rtp * 100 >= loop.rtp_percent) "+" else "-",
+            @abs(rtp * 100 - loop.rtp_percent),
+            if (z >= 0) "+" else "-",
+            @abs(z),
+            if (@abs(z) <= 2) "an ordinary draw" else "outside 2 se - investigate",
+        });
+    } else {
+        try w.print("  observed RTP       {d:.4}%  (fewer than 2 spins: no interval)\n", .{rtp * 100});
+    }
+    try w.print("  mean win / spin    {d:.2} credits\n", .{
+        if (st.spins == 0) @as(f64, 0) else @as(f64, @floatFromInt(st.won)) / @as(f64, @floatFromInt(st.spins)),
+    });
+    try w.print("  largest single win {d} credits (spin {d})\n", .{ st.largest_win, st.largest_win_spin });
+    try w.print("  triggers           {d}\n", .{st.triggers});
+    try w.print("  longest loss run   {d}\n", .{st.longest_loss_run});
+    try w.print("  carry (mcr)        {d}   (rounding remainder held, never dropped)\n", .{m.carry_mcr});
+    try w.print("  VERBS              spin {d}  bet {d}  info {d}  mute {d}  fast-forward {d}  refused {d}  ignored {d}\n", .{
+        st.spins, st.bet_presses, st.info_presses, st.mute_presses,
+        st.fast_forwards, st.refusals, st.ignored,
+    });
+    if (st.topups != 0)
+        try w.print("  the mint           {d} fill(s) to the floor, {d} KTOKENS minted (the bank never empties)\n", .{ st.topups, st.topup_credits });
+    try w.print("  ledger             credits {d} + staked {d} = start {d} + won {d} + minted {d}  -> {s}\n", .{
+        m.wallet.credits, st.staked, st.start_credits, st.won, st.topup_credits,
+        if (m.wallet.credits + st.staked == st.start_credits + st.won + st.topup_credits) "BALANCED" else "BROKEN",
+    });
+    try w.print("  assertions         {d} spins, {d} illegal presses, {d} failures\n", .{
+        chk.checks, chk.illegal_presses_checked, chk.failures,
+    });
+    try w.print("  frame allocations  0 (no allocator in scope; Machine holds no pointer or slice)\n", .{});
+    // THE PRIZE IS DERIVED, NEVER TYPED (2026-12-19). This line printed the retired ladder's
+    // 4,380.632x while `topPrizeCredits()` had already returned the card's new ceiling — the same lie the
+    // banner carried, in a format string nobody re-read. The multiple is computed from the credits the
+    // line prints and the bet on the meter, so it cannot drift again.
+    const tp = @as(u64, m.topPrizeCredits());
+    const tp_bet = @max(1, @as(u64, m.wallet.bet));
+    // the multiple in THOUSANDTHS, then split — not tp*1000/bet printed raw, which put the thousandths
+    // in the integer's seat the first time and read as 14049366.020x
+    const tp_m3 = tp * 1000 / tp_bet;
+    try w.print("  top prize shown    {d} credits at this bet = {d}.{d:0>3}x one paid spin incl. feature (W9 witness; base alone {d})\n", .{
+        m.topPrizeCredits(), tp_m3 / 1000, tp_m3 % 1000, m.baseTopPrizeCredits(),
+    });
+    try w.print("  unimplemented      pointer input, card pack, pack loader, window surface, persistence\n", .{});
+}
+
+fn status(w: *std.Io.Writer, m: *const loop.Machine) !void {
+    try w.print("  t={d}ms phase={s} info={} muted={} credits={d} bet={d} win={d} msg=\"{s}\"\n", .{
+        m.phase_t, m.phase.label(), m.info_open, m.muted,
+        m.wallet.credits, m.wallet.bet, m.last_credited, m.message(),
+    });
+    // THE WALK'S OWN NUMBERS (2026-12-17): the bar's clock and the light on every mark, so a headless
+    // run can be compared to a shot mark for mark instead of eyeballed.
+    {
+        const gv = m.view();
+        const tm: f64 = @floatFromInt(gv.t);
+        try w.print("  spins {d}, phase {s}, segment {s}, ceremony_ms {d}, phase_t {d}\n", .{ gv.spins, @tagName(gv.phase), @tagName(gv.segment), gv.ceremony_ms, gv.t });
+        if (balls.logo_mode == .flow) {
+            // the head's own position on the run, 0 = far left, 1 = far right, and it walks back. The
+            // marks live on the glass, so the model reports the head and the floor; the shot proves the rest.
+            const u = @mod(tm / balls.logo_bar_ms, 1.0);
+            try w.print("  t {d:.0} ms, flow head {d:.3} (0 far left, 1 far right), head light {d:.2} over the {d:.2} watermark\n", .{ tm, 1.0 - @abs(2.0 * u - 1.0), balls.logo_walk_a, 0.35 });
+        } else {
+            try w.print("  t {d:.0} ms, mode {s}:", .{ tm, @tagName(balls.logo_mode) });
+            var jj: usize = 0;
+            while (jj < balls.per_space * 2) : (jj += 1) {
+                const right = jj >= balls.per_space;
+                const j = jj - (if (right) balls.per_space else 0);
+                const glow: f64 = switch (balls.logo_mode) {
+                    .flow => 0.0,
+                    .sweep => balls.logoSweep(tm, jj, balls.per_space * 2),
+                    .mirror => balls.logoWalk(tm, balls.logoRankFromButton(j, balls.per_space, right), balls.per_space),
+                };
+                try w.print(" {d:.2}", .{0.35 + (balls.logo_walk_a - 0.35) * glow});
+            }
+            try w.print("\n", .{});
+        }
+    }
+    // THE GRID ON THE GLASS (2026-12-17): the landed symbols, reel by reel, so a headless run can be
+    // read without guessing at glyphs in a PNG — the bar's logos are driven by these names.
+    {
+        const gv = m.view();
+        try w.print("  grid:\n", .{});
+        for (0..strips.REELS) |r| {
+            try w.print("    reel {d}:", .{r + 1});
+            for (0..strips.ROWS) |row| try w.print(" {s}", .{@tagName(gv.grid[r][row])});
+            try w.print("\n", .{});
+        }
+    }
+    const reel_t = m.view().reel_t;
+    for (0..strips.REELS) |r| {
+        const f = L.motion.sample(reel_t, @intCast(r), &m.plan);
+        try w.print("    reel {d}: {s:<11} blur {d:.2} offset {d:.2} to_stop {d}ms\n", .{
+            r + 1, @tagName(f.phase), f.blur, f.offset, f.t_to_stop_ms,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the seven proof frames
+// ---------------------------------------------------------------------------
+
+fn capture(w: *std.Io.Writer, m: *const loop.Machine, dir: []const u8, name: []const u8) !void {
+    defer w.flush() catch {};
+    var pbuf: [256]u8 = undefined;
+    const n = try std.fmt.bufPrint(pbuf[0 .. pbuf.len - 1], "{s}/{s}", .{ dir, name });
+    pbuf[n.len] = 0;
+    const p = pbuf[0..n.len :0];
+    const dims = try render.writePng(L.init(1), m.view(), p);
+    shots_written += 1;
+    try w.print("  {s}: {d}x{d} px  phase={s}  msg=\"{s}\"\n", .{
+        p, dims.w, dims.h, m.phase.label(), m.message(),
+    });
+}
+
+/// THE BANNER'S COUNT IS DERIVED (patched 2026-12-18): it used to print "ten frames written" as a
+/// literal, which was already a lie at eleven captures — the skill's own rule, and the reason a count
+/// gets updated in the same edit that adds a capture.
+var shots_written: usize = 0;
+
+/// A card badge is the running total: digits then an X. Anything else ("VENI", "GAMES") is a beat.
+fn isCardBadge(b: []const u8) bool {
+    if (b.len < 2) return false;
+    if (b[b.len - 1] != 'X') return false;
+    return b[0] >= '0' and b[0] <= '9';
+}
+
+fn findFirst(comptime pred: anytype) ?u64 {
+    var s: u64 = 1;
+    while (s < 200_000) : (s += 1) {
+        var r = rng_mod.Rng.init(s);
+        var stops: [strips.REELS]u8 = undefined;
+        for (&stops) |*st| st.* = r.stop();
+        if (pred(evaluator.evaluate(loop.gridForStops(stops)))) return s;
+    }
+    return null;
+}
+
+fn isWin(ev: evaluator.Result) bool {
+    return ev.total >= 8_000 and ev.n_details >= 2 and ev.scatter_count < 3;
+}
+fn isLoss(ev: evaluator.Result) bool {
+    return ev.total == 0 and ev.scatter_count < 3;
+}
+fn isTrigger(ev: evaluator.Result) bool {
+    return ev.scatter_count >= 3;
+}
+
+/// A trigger seed whose THIRD free game (the 4x card) actually won, so the
+/// proof frame shows a multiplier in force on a real win rather than 0 x 4.
+fn findRichFeatureSeed() ?u64 {
+    const feature = @import("w7/feature.kig");
+    var s: u64 = 1;
+    while (s < 200_000) : (s += 1) {
+        var r = rng_mod.Rng.init(s);
+        var stops: [strips.REELS]u8 = undefined;
+        for (&stops) |*st| st.* = r.stop();
+        const ev = evaluator.evaluate(loop.gridForStops(stops));
+        if (ev.scatter_count < 3) continue;
+        _ = r.next(); // the machine's plan seed
+        const f = feature.play(ev.scatter_count, &r);
+        if (f.spins().len > 2 and f.spins()[2].mult == 4 and f.spins()[2].win > 0) return s;
+    }
+    return null;
+}
+
+fn runShots(w: *std.Io.Writer, opts: Options) !void {
+    try w.print("=== SHOT HARNESS (real loop, scripted queue) ===\n", .{});
+    try w.flush(); // evidence before the first assert, not after it
+
+    // 1. idle, t = 0
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        try capture(w, &m, opts.dir, "frame-idle.png");
+        if (m.phase != .idle) return error.ShotStateWrong;
+    }
+
+    // 1-pots. THE POT SHOW, FRAME BY FRAME (Barticus, 2026-12-18). The ribbon is a keyframe table
+    // (layout.pot_beats), so it can be photographed exactly: idle the machine past its start, then walk the
+    // clock to the end of each beat. These four frames are the proof that MINI, then MAXI, then MEGA each
+    // stand on the mid-line with four of their own name balls on either side, and that the settle then
+    // carries the two side pots back to their insets.
+    {
+        var ends = [_]struct { at: u32, name: []const u8 }{
+            .{ .at = 0, .name = "frame-potshow-mini.png" },
+            .{ .at = 0, .name = "frame-potshow-maxi.png" },
+            .{ .at = 0, .name = "frame-potshow-mega.png" },
+            .{ .at = 0, .name = "frame-potflow.png" },
+        };
+        var acc: i32 = 0;
+        for (L.pot_beats, 0..) |b, k| {
+            acc += b.dur;
+            // the last beat ends exactly at the show's total, where loop.step wraps the clock to zero, so
+            // the settle is photographed one millisecond short of the seam — the same picture, no wrap
+            ends[k].at = @intCast(@min(acc, @as(i32, @intCast(L.pot_show_total_ms)) - 1));
+        }
+        for (ends) |shot| {
+            var m = try loop.Machine.init(1240, 20, opts.seed);
+            // While the ribbon LOOPS it starts on the machine's first tick, so a beat is reached by stepping
+            // to it. Parked (pot_show_looping == false) every beat is the home frame, and there is nothing
+            // to step: the four frames below are then the proof that the parked ribbon is three still pots.
+            const target: u32 = if (L.pot_show_looping) shot.at else 0;
+            if (target > 0) {
+                m.step(null, 1);
+                if (m.pot_show_ms != 1) return error.ShotStateWrong;
+                m.step(null, target - 1);
+            }
+            try capture(w, &m, opts.dir, shot.name);
+            if (m.pot_show_ms != target) return error.ShotStateWrong;
+        }
+    }
+
+    // 1a. PART OF THE PACK (Barticus, 2026-12-14): the same idle cabinet with only five lines in
+    // play, so the two inks are both on the glass — five emerald links, ten gold whispers. This is
+    // the frame that proves the overlay tells the truth about WHICH lines the bet covers.
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        m.lines = 5;
+        m.seat = 4; // the LINES NUMBER — the focus seats are 0, 2 and 4 (2026-12-15)
+        try capture(w, &m, opts.dir, "frame-lines5.png");
+        if (m.lines != 5) return error.ShotStateWrong;
+    }
+
+    // 1a2. THE TIMES PILL FOCUSED (Barticus, 2026-12-14): "you left the pillsBar border when is the
+    // 'Times pill' the other pills dont show the border". Seat 0 is the X readout, whose seat is the
+    // whole end of the bar: a bed drawn there reads as a frame around the bar itself. Its focus must
+    // wear the PAIR'S PILL instead. This frame is the proof that it does.
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        m.seat = 0;
+        m.step(null, 200);
+        try capture(w, &m, opts.dir, "frame-times.png");
+        if (m.seat != 0) return error.ShotStateWrong;
+    }
+
+    // 1b. THE WALK (Barticus, 2026-12-15): two presses right land on seat 4, the LINES NUMBER, and the
+    // glass lights that control. The second press is the hard stop, so this frame also proves no wrap
+    // — and the walk never lands on a ball section.
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        m.apply(.{ .walk = .right });
+        m.apply(.{ .walk = .right });
+        m.step(null, 200);
+        try capture(w, &m, opts.dir, "frame-walk.png");
+        // DERIVED FROM THE BAR, not from a remembered seat (patched 2026-12-18): this asserted seat 4
+        // and `.lines`, which was a FIVE-SEAT bar's memory — the bar carries three focus seats now
+        // (`BarControl.focus_seats`), so every run went red here and the ten captures after this step
+        // silently kept their previous files while the harness reported a state fault. The hard stop
+        // is the LAST focus seat by definition, whichever seat the bar puts it on.
+        const last = L.BarControl.focus_seats[L.seat_count - 1];
+        if (m.seat != last or L.BarControl.controlOf(m.seat) != L.BarControl.controlOf(last)) return error.ShotStateWrong;
+    }
+
+    // 2. mid-spin: reels 1-2 stopped, reel 3 braking. 1900 ms is inside reel
+    //    3's 320 ms brake before its ~2060 ms stop.
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        m.apply(.{ .verb = .spin });
+        // THE MOMENT COMES FROM THE TABLE, NOT FROM A LITERAL: the stop schedule moves when the timing
+        // is retuned (2026-12-15: a 300 ms drum roll and a rising stagger), so the proof asks the plan
+        // where reel 3's brake is instead of remembering 1900 ms.
+        const t3: u32 = L.motion.stopTime(2, &m.plan);
+        const want_t: u32 = if (t3 > 300) t3 - 300 else 0;
+        while (m.phase_t < want_t and m.phase.busy()) m.step(null, 16);
+        try w.print("  frame-spin at t={d}ms (reel 3 stops at {d}):\n", .{ m.phase_t, t3 });
+        try status(w, &m);
+        const f0 = L.motion.sample(m.phase_t, 0, &m.plan);
+        const f1 = L.motion.sample(m.phase_t, 1, &m.plan);
+        const f2 = L.motion.sample(m.phase_t, 2, &m.plan);
+        if (!f0.stopped or !f1.stopped or f2.phase != .decel) {
+            try w.print("  ASSERT FAIL: expected stopped, stopped, decel\n", .{});
+            return error.ShotStateWrong;
+        }
+        try capture(w, &m, opts.dir, "frame-spin.png");
+    }
+
+    // 2a. THE PRESS AND THE WALK (Barticus, 2026-12-15): three hundred ms into a spin the LEFT bay is
+    // mid-walk — one mark carrying the light and handing it on — the middle bay holds nothing but the
+    // button, and the button is on its way out on its one breath. This frame is the proof of the
+    // opening: proof, because the stills at 1900 ms cannot show a walk that has already finished.
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        m.apply(.{ .verb = .spin });
+        while (m.phase_t < 300 and m.phase.busy()) m.step(null, 16);
+        try w.print("  frame-press at t={d}ms:\n", .{m.phase_t});
+        try capture(w, &m, opts.dir, "frame-press.png");
+    }
+
+    // 2b. THE TURN OF THE TIDE (Barticus, 2026-12-16): the walk is all lights ON, outward, and then the
+    // light drains back to the button on the third reel's landing. The turn is the one frame that proves
+    // it — every bead and every mark in both bays is at full light at once, edge to edge. No resting frame
+    // can show a walk, and the 304 ms press frame is before it starts.
+    {
+        var m = try loop.Machine.init(1240, 20, opts.seed);
+        m.apply(.{ .verb = .spin });
+        const want: u32 = @intFromFloat(balls.walkTurnMs(balls.walk_ranks));
+        while (m.phase_t < want and m.phase.busy()) m.step(null, 16);
+        try w.print("  frame-tide at t={d}ms (the tide turns at {d}, home at {d}):\n", .{ m.phase_t, want, @as(u32, @intFromFloat(balls.walk_home_ms)) });
+        try capture(w, &m, opts.dir, "frame-tide.png");
+    }
+
+    // 3. a winning grid, paytable result on the message line. Driven through
+    //    the Queue (the scripted-queue input path), not by direct calls.
+    {
+        const seed = findFirst(isWin) orelse return error.NoSeed;
+        var m = try loop.Machine.init(1_240, 20, seed);
+        var q = input.Queue{};
+        _ = q.push(.{ .bet_index = 2 }); // 20 credits, through the pill event
+        _ = q.push(.{ .verb = .spin });
+        while (q.pop()) |ev| m.apply(ev);
+        while (m.phase.busy() and m.phase != .presenting) m.step(null, 16);
+        m.step(null, 800); // the richest run is on the line
+        if (m.result.total == 0 or m.last_credited == 0) return error.ShotStateWrong;
+        try w.print("  win seed {d}: {d} credits at a 1,000 bet, {d} credited at bet {d}, {d} runs\n", .{
+            seed, m.result.total, m.last_credited, m.wallet.bet, m.result.n_details,
+        });
+        try capture(w, &m, opts.dir, "frame-win.png");
+        // 3c. THE COINS (Barticus, 2026-12-14: the payout feature is "Kidul pays out in emeralds"):
+        // the same real ceremony, later, when the emerald glass coins are in the air.
+        while (m.phase == .presenting and m.phase_t < 2400.0) m.step(null, 16);
+        if (m.phase != .presenting) return error.ShotStateWrong;
+        try capture(w, &m, opts.dir, "frame-coins.png");
+    }
+
+    // 3b. a LOSING grid — the misery ceremony, which gets no coins, no rays, no dance and
+    //     950 ms: NO WIN, then the send-off, then straight back to the bet price (TTB).
+    {
+        const seed = findFirst(isLoss) orelse return error.NoSeed;
+        var m = try loop.Machine.init(1_240, 20, seed);
+        m.apply(.{ .verb = .spin });
+        while (m.phase.busy() and m.phase != .presenting) m.step(null, 16);
+        m.step(null, 400);
+        if (m.last_credited != 0) return error.ShotStateWrong;
+        try w.print("  loss seed {d}: NO WIN at t={d}ms, nothing credited\n", .{ seed, m.phase_t });
+        try capture(w, &m, opts.dir, "frame-lose.png");
+    }
+
+    // 4. the feature entered, the 4x card in force, on a card that PAID
+    {
+        const seed = findRichFeatureSeed() orelse findFirst(isTrigger) orelse return error.NoSeed;
+        var m = try loop.Machine.init(100_000, 20, seed);
+        m.apply(.{ .verb = .spin });
+        while (m.phase.busy() and m.phase != .feature) m.step(null, 16);
+        // THE CARD TURNED, AND THEN IT CLIMBED (FEATURES 10.3a/10.3b, 2026-12-19): the frame under
+        // test is a free game whose card ACTUALLY turned, so the badge is carrying a running total
+        // rather than the GAMES caption. Derived from the feature's own detail, never from a literal.
+        // A CARD BADGE IS A NUMBER AND AN X ("13X"), never a word: present_step survives from the
+        // win presentation, so asking it alone photographed the VENI beat with the old step in hand
+        // (first run, seed 1042: "card \"VENI\" shown"). Both conditions, or no frame.
+        var guard: usize = 0;
+        while (m.phase == .feature and guard < 6000) : (guard += 1) {
+            m.step(null, 16);
+            if (isCardBadge(m.badge()) and m.present_step > 0 and m.present_step <= m.feat.n_detail) {
+                if (m.feat.spins()[m.present_step - 1].act) break;
+            }
+        }
+        if (m.phase != .feature or m.feat.games == 0) return error.ShotStateWrong;
+        const first = m.feat.spins()[@min(m.present_step, m.feat.n_detail) - 1];
+        if (!first.act) return error.ShotStateWrong; // no card in the whole round: nothing to photograph
+        try w.print("  feature seed {d}: {d} scatters, {d} free games, card \"{s}\" shown, {d} card(s) turned\n", .{
+            seed, m.result.scatter_count, m.feat.games, m.badge(), first.cards,
+        });
+        try capture(w, &m, opts.dir, "frame-feature.png");
+
+        // AND THE CLIMB: walk on to the LAST card that turned, so the two frames are the same
+        // machine before and after the total moved — the growth is the thing the ruling bought.
+        guard = 0;
+        while (m.phase == .feature and guard < 8000) : (guard += 1) {
+            m.step(null, 16);
+            if (m.present_step > 0 and m.present_step == m.feat.n_detail) break;
+        }
+        if (m.phase == .feature) {
+            m.step(null, 600);
+            const last = m.feat.spins()[m.feat.n_detail - 1];
+            try w.print("  feature card climbed to {d}X after {d} games (card on the last game: {d})\n", .{
+                last.mult, m.feat.games, last.cards,
+            });
+            try capture(w, &m, opts.dir, "frame-card-act.png");
+        }
+    }
+
+    // 5. BET UP refused above credits: the wallet is untouched, the message
+    //    says exactly what happened.
+    {
+        // DERIVED FIXTURE (patched 2026-12-18): this hard-coded credits 22 against a bet of 20 — a
+        // five-credit X ladder's memory, from before the betting identity became 1 x 2 x 15 = 30. With
+        // 22 credits the machine cannot even HOLD its own bet, so init() refuses with AllowanceTooSmall
+        // before there is a press to refuse, and every capture after this step silently kept its old
+        // file. Ask the machine what its bet IS, then give the till two credits more than that: it can
+        // hold the bet, the wallet is untouched by the press, and the next rung is refused on credits.
+        const boot = try loop.Machine.init(1_000, 20, opts.seed);
+        const the_bet = boot.wallet.bet;
+        var m = try loop.Machine.init(@as(u64, the_bet) + 2, 20, opts.seed);
+        const before = m.wallet.credits;
+        m.apply(.{ .verb = .bet_up });
+        if (m.wallet.credits != before or m.wallet.bet != the_bet or m.phase != .idle)
+            return error.ShotStateWrong;
+        try w.print("  BET UP refused: credits {d}, bet {d} -> next rung refused, message \"{s}\"\n", .{
+            m.wallet.credits, m.wallet.bet, m.message(),
+        });
+        try capture(w, &m, opts.dir, "frame-broke.png");
+    }
+
+    // 6. INFO open: the compliance surface
+    {
+        var m = try loop.Machine.init(1_240, 20, opts.seed);
+        m.apply(.{ .verb = .info });
+        if (!m.info_open) return error.ShotStateWrong;
+        try w.print("  INFO panel: RTP 90.62%, top prize 14,049.4X, 8 creature lines, 6 absence lines\n", .{});
+        try capture(w, &m, opts.dir, "frame-info.png");
+    }
+
+    try w.print("\n{d} frames written. Observed size 1920x1080 each (layout init(1.0)).\n", .{shots_written});
+}

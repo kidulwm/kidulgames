@@ -1,0 +1,164 @@
+//! THE REEF — the brutal acceptance proof: enumerate all 20^5 = 3,200,000
+//! reel-stop combinations and compute the RTP as a fact, not a sample.
+//!
+//! Pure compute. `main.zig` prints it. MATHS.md §M7 is the figure this must
+//! reproduce; if it does not, that is a finding, not something to tune.
+
+const std = @import("std");
+const strips = @import("strips.kig");
+const paytable = @import("paytable.kig");
+const evaluator = @import("evaluator.kig");
+
+pub const COMBOS: u64 = 3_200_000; // 20^5
+
+pub const Report = struct {
+    combos: u64 = 0,
+    /// Sum of per-spin total win (line + scatter), in credits.
+    base_sum: u64 = 0,
+    /// Sum of squares, exact, for the standard deviation.
+    sumsq: u128 = 0,
+    hits: u64 = 0,
+    trig: [6]u64 = .{ 0, 0, 0, 0, 0, 0 },
+    max_win: u64 = 0,
+    max_stops: [strips.REELS]u8 = .{ 0, 0, 0, 0, 0 },
+    max_grid: strips.Grid = undefined,
+    /// Runs found for the wild symbol itself. Must be zero (M2: no wild pay).
+    wild_runs: u64 = 0,
+    /// Win contributed by each line symbol, for the audit table.
+    per_symbol: [strips.Symbol.line_count]u64 = @splat(0),
+    scatter_total: u64 = 0,
+
+    pub fn baseRtp(self: *const Report) f64 {
+        return @as(f64, @floatFromInt(self.base_sum)) /
+            (@as(f64, @floatFromInt(self.combos)) * @as(f64, paytable.BET));
+    }
+
+    pub fn meanWin(self: *const Report) f64 {
+        return @as(f64, @floatFromInt(self.base_sum)) / @as(f64, @floatFromInt(self.combos));
+    }
+
+    /// Per-spin standard deviation in credits per 1 credit bet (M7: 1.9546).
+    pub fn sd(self: *const Report) f64 {
+        const n: f64 = @floatFromInt(self.combos);
+        const mean = self.meanWin();
+        const e2 = @as(f64, @floatFromInt(self.sumsq)) / n;
+        const v = e2 - mean * mean;
+        return @sqrt(v) / @as(f64, @floatFromInt(paytable.BET));
+    }
+
+    pub fn hitRate(self: *const Report) f64 {
+        return @as(f64, @floatFromInt(self.hits)) / @as(f64, @floatFromInt(self.combos));
+    }
+
+    pub fn triggerProb(self: *const Report) f64 {
+        return @as(f64, @floatFromInt(self.trig[3] + self.trig[4])) /
+            @as(f64, @floatFromInt(self.combos));
+    }
+
+    /// M6, closed form: p_k * G_k * mean multiplier(k) * EV(one spin).
+    /// One free game has exactly the EV of one base spin (M6.2), so EV(one
+    /// spin) here is the enumerated base RTP, scatter wins included.
+    pub fn featureContrib(self: *const Report, scatters: u8) f64 {
+        const cnt: f64 = @floatFromInt(self.trig[scatters]);
+        const n: f64 = @floatFromInt(self.combos);
+        const p = cnt / n;
+        const g = paytable.freeGames(scatters);
+        if (g == 0) return 0;
+        return p * @as(f64, @floatFromInt(g)) * paytable.meanMultiplier(g) * self.baseRtp();
+    }
+
+    pub fn featureRtp(self: *const Report) f64 {
+        return self.featureContrib(3) + self.featureContrib(4) + self.featureContrib(5);
+    }
+
+    pub fn totalRtp(self: *const Report) f64 {
+        return self.baseRtp() + self.featureRtp();
+    }
+};
+
+pub fn enumerate() Report {
+    var rep = Report{};
+
+    // Precomputed windows: the strip walk is 100 lookups, not 9.6M.
+    const win_table = comptime blk: {
+        var t: [strips.REELS][strips.STOPS][strips.ROWS]strips.Symbol = undefined;
+        for (0..strips.REELS) |r| {
+            for (0..strips.STOPS) |stop| {
+                t[r][stop] = strips.window(r, @intCast(stop));
+            }
+        }
+        break :blk t;
+    };
+
+    var s0: u8 = 0;
+    while (s0 < strips.STOPS) : (s0 += 1) {
+        var s1: u8 = 0;
+        while (s1 < strips.STOPS) : (s1 += 1) {
+            var s2: u8 = 0;
+            while (s2 < strips.STOPS) : (s2 += 1) {
+                var s3: u8 = 0;
+                while (s3 < strips.STOPS) : (s3 += 1) {
+                    var s4: u8 = 0;
+                    while (s4 < strips.STOPS) : (s4 += 1) {
+                        var grid: strips.Grid = undefined;
+                        grid[0] = win_table[0][s0];
+                        grid[1] = win_table[1][s1];
+                        grid[2] = win_table[2][s2];
+                        grid[3] = win_table[3][s3];
+                        grid[4] = win_table[4][s4];
+
+                        const res = evaluator.evaluate(grid);
+                        rep.combos += 1;
+                        rep.base_sum += res.total;
+                        rep.sumsq += @as(u128, res.total) * res.total;
+                        if (res.total != 0) rep.hits += 1;
+                        rep.scatter_total += res.scatter_win;
+                        if (res.scatter_count < 6) rep.trig[res.scatter_count] += 1;
+
+                        for (res.runs()) |d| {
+                            if (d.sym == .wild) rep.wild_runs += 1;
+                            rep.per_symbol[@intFromEnum(d.sym)] += d.win;
+                        }
+
+                        if (res.total > rep.max_win) {
+                            rep.max_win = res.total;
+                            rep.max_stops = .{ s0, s1, s2, s3, s4 };
+                            rep.max_grid = grid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return rep;
+}
+
+// ---------------------------------------------------------------------------
+
+test "the enumeration is 3,200,000 spins and exactly reproduces MATHS.md" {
+    const rep = enumerate();
+    try std.testing.expectEqual(COMBOS, rep.combos);
+
+    // The figures this docket exists to prove, from MATHS.md M7.
+    try std.testing.expectApproxEqAbs(@as(f64, 58.4680), rep.baseRtp() * 100, 0.005);
+    try std.testing.expectApproxEqAbs(@as(f64, 32.1525), rep.featureRtp() * 100, 0.005);
+    try std.testing.expectApproxEqAbs(@as(f64, 90.6205), rep.totalRtp() * 100, 0.005);
+
+    try std.testing.expectEqual(@as(u64, 38_340), rep.trig[3] + rep.trig[4] + rep.trig[5]);
+    try std.testing.expectEqual(@as(u64, 0), rep.trig[5]); // unreachable: 4 scatter reels
+    try std.testing.expectEqual(@as(u64, 0), rep.wild_runs); // M2: no wild pay
+    // The paytable ceiling (243 ways x 7680) is unreachable on these strips:
+    // whale sits only on reels 1, 3 and 5 (M2), so a full screen of whales
+    // cannot occur. The reachable maximum is smaller and is asserted below.
+    try std.testing.expect(rep.max_win < 1_866_240);
+    try std.testing.expect(rep.max_win > 0);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.9546), rep.sd(), 0.0005);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2721), rep.hitRate(), 0.0001);
+}
+
+test "line wins plus scatter wins equal the reported total" {
+    const rep = enumerate();
+    var lines: u64 = 0;
+    for (rep.per_symbol) |v| lines += v;
+    try std.testing.expectEqual(rep.base_sum, lines + rep.scatter_total);
+}

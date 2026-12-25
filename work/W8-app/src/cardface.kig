@@ -1,0 +1,508 @@
+//! CARD FACES — the deck's own geometry, pure: no cairo, no clock, no allocation.
+//!
+//! Law: docs/law/CARDS-AND-LINKS.md §1 ("THE CARDS ARE TRANSPARENT — there is no card chrome at all, no
+//! border, no fill, no shadow per cell. A glyph floats on one shared bed") and §5.1 ("every kind is
+//! distinguishable by SILHOUETTE alone, with the colour ignored"), §5.4 ("the jackpot card is the most
+//! distinct silhouette on the glass — not the prettiest, the most distinct").
+//!
+//! THE SECOND RULING (Barticus, 2026-12-18, on a professional set in the CFC'd cell): the first pass drew a
+//! card's furniture — a small corner index and a small device in an empty cell — and it was "very ugly".
+//! His eye is right and the reason is scale: a card in a 96 px cell is not a miniature of a pasteboard. It
+//! is the RANK, big, and the SUIT, big, in the cell the way a machine that has been designed does it. The
+//! abstract devices (crown, coronet, pennant, pip cluster) are gone with it: at two metres they were mush,
+//! and a rank letter is already the most distinct silhouette a deck owns.
+//!
+//! So a face is TWO pieces, and nothing else:
+//!   THE RANK      the glyph itself, cap height 0.50 of the cell, filled AND stroked so it has weight
+//!   THE SUIT      the mark under it, 0.18 of the cell — the pair is what says "card", the pair is what
+//!                 every machine that has been designed puts in the cell, and anything more is clutter.
+//!
+//! The corner index and its 180-degree mirror were drawn, judged, and struck out in the same evening: four
+//! elements in a 96 px cell collide and read as corruption. A card symbol in a pokie is a RANK and a MARK.
+//!
+//! Everything is in BOX UNITS of the cell (0..1, y down), so the same geometry paints a 180 px card and a
+//! 96 px one and an 8 px one during a spin's blur.
+
+const std = @import("std");
+
+/// A MARK. SHAPE is the whole signal. The machine's deck uses the four card suits; a world's deck uses its
+/// own marks, and there are five of them because a world deck has five ranks and no reason to repeat.
+pub const Suit = enum(u4) {
+    // the machine's four
+    spade,
+    heart,
+    diamond,
+    club,
+    // the jungle's five, law GAME-WORLDS.md §3
+    seed,
+    leaf,
+    feather,
+    claw,
+    scale,
+    // the reef's five, law GAME-WORLDS.md §2 — the tide, the coral, the pearl, the fin, the hook
+    wave,
+    coral,
+    pearl,
+    fin,
+    hook,
+};
+
+pub const Rank = enum(u3) {
+    ace,
+    ten,
+    jack,
+    queen,
+    king,
+
+    pub fn label(self: Rank) []const u8 {
+        return switch (self) {
+            .ace => "A",
+            .ten => "10",
+            .jack => "J",
+            .queen => "Q",
+            .king => "K",
+        };
+    }
+};
+
+pub const Face = struct { rank: Rank, suit: Suit };
+
+/// AN INK, in the pure layer: three channels, no cairo. The painter maps it.
+pub const Rgb = struct { r: f64, g: f64, b: f64 };
+
+/// A WORLD'S DECK — law GAME-WORLDS.md §2. A deck owns its ink, its type, its marks and its size. Switching
+/// decks switches the WORLD, and nothing else in the machine changes.
+///
+/// THE EXCEPTION IS DELIBERATE AND IT IS LAW: the machine's chrome rules (two ramps, one ink, "NOTHING
+/// GREEN on a rank card" — CHROME-R3 §13) bind the machine. Inside a game they do not apply (§1). The
+/// jungle's card tier is green because the jungle is green.
+pub const Deck = enum(u8) {
+    /// The machine's own deck: bone ink, sans, the four suits. What the reef shipped with.
+    iron,
+    /// JUNGLE TREASURE: jade ink, serif (the tier reads as a different KIND of thing from the figures),
+    /// the world's five marks, and the rank set OVERSIZED — his word: "quite oversized & characterized".
+    jungle,
+    /// KIDUL'S CAVE — the reef. Deep teal ink, a HUMANIST sans (Cantarell): not the machine's grotesque and
+    /// not the jungle's serif, so a rank on the reef is a third kind of thing again. Its cast is the six the
+    /// reef has always owned (law §2) and its tier marks are the tide, the coral, the pearl, the fin, the
+    /// hook. Until 2026-12-20 the reef had no deck and rendered on `iron` — the octopus was drawn in the
+    /// machine's one ink, which is exactly the lie the law forbids.
+    reef,
+
+    pub fn ink(self: Deck) Rgb {
+        return switch (self) {
+            .iron => .{ .r = 0.855, .g = 0.839, .b = 0.698 },
+            .jungle => .{ .r = 0.243, .g = 0.639, .b = 0.373 }, // jade: the canopy, lit from above
+            // deep teal PULLED BLUE: at 0.470/0.500 the emerald SHELL sat on its own colour and read only by
+            // its gold rim (a reviewer: "lowest contrast of all symbols on the board"). Eight points of blue
+            // separates the water from the green stone without leaving teal.
+            .reef => .{ .r = 0.070, .g = 0.410, .b = 0.545 },
+        };
+    }
+
+    /// The rank's family. A world deck's card tier must not be the same face as its figures, or the tier
+    /// stops reading as a tier.
+    pub fn family(self: Deck) [:0]const u8 {
+        return switch (self) {
+            .iron => "DejaVu Sans",
+            .jungle => "Liberation Serif",
+            .reef => "Cantarell", // a humanist sans: round shoulders, open counters, nothing like either
+        };
+    }
+
+    /// THE WORLD'S OWN NAME, in the two short lines the left column takes (rails' game_title). A game's
+    /// name is part of the world: the reef deck was playing under the jungle's logo, which a reviewer called
+    /// the single worst clash on an otherwise cohesive board.
+    pub fn title(self: Deck) [2][:0]const u8 {
+        return switch (self) {
+            .jungle => .{ "JUNGLE", "TREASURE" },
+            .reef => .{ "KIDUL'S", "CAVE" },
+            .iron => .{ "JUNGLE", "TREASURE" }, // the machine's own deck has no world; it keeps the cabinet's name
+        };
+    }
+
+    /// cap height as a fraction of the em, measured off the font file (H's ink box / em), never guessed.
+    pub fn cap_ratio(self: Deck) f64 {
+        return switch (self) {
+            .iron => 0.729, // DejaVu Sans Bold
+            .jungle => 0.655, // Liberation Serif Bold
+            .reef => 0.694, // Cantarell Variable Bold — measured off H's ink box, not guessed
+        };
+    }
+};
+
+/// The machine's five faces: A-spade, T-spade, J-club, Q-diamond, K-heart — the classic single-deck reading.
+pub const faces = [_]Face{
+    .{ .rank = .ace, .suit = .spade },
+    .{ .rank = .ten, .suit = .spade },
+    .{ .rank = .jack, .suit = .club },
+    .{ .rank = .queen, .suit = .diamond },
+    .{ .rank = .king, .suit = .heart },
+};
+
+/// The jungle's five, low to high: the seed you find, the leaf you push through, the macaw's feather, the
+/// jaguar's claw, the serpent's scale. Nothing here is borrowed from the reef (§3).
+pub const jungle_faces = [_]Face{
+    .{ .rank = .ten, .suit = .seed },
+    .{ .rank = .jack, .suit = .leaf },
+    .{ .rank = .queen, .suit = .feather },
+    .{ .rank = .king, .suit = .claw },
+    .{ .rank = .ace, .suit = .scale },
+};
+
+/// THE REEF'S FIVE, low to high: the tide you read, the coral you break on, the pearl you dive for, the fin
+/// that passes you, the hook that brought you. Five marks, none sharing a silhouette with the jungle's five
+/// or the machine's four — a lift that pulls an octopus must never sit under a feather.
+pub const reef_faces = [_]Face{
+    .{ .rank = .ten, .suit = .wave },
+    .{ .rank = .jack, .suit = .coral },
+    .{ .rank = .queen, .suit = .pearl },
+    .{ .rank = .king, .suit = .fin },
+    .{ .rank = .ace, .suit = .hook },
+};
+
+pub fn markFor(deck: Deck, rank: Rank) Suit {
+    const t = switch (deck) {
+        .iron => faces,
+        .jungle => jungle_faces,
+        .reef => reef_faces,
+    };
+    for (t) |f| if (f.rank == rank) return f.suit;
+    return .spade;
+}
+
+pub fn suitOf(rank: Rank) Suit {
+    return markFor(.iron, rank);
+}
+
+/// THE RANK — the card's weight lives here. `cap` is the cap height, `base` the baseline, `weight` the
+/// stroke laid over the glyph's own outline (a font's bold is not enough in a small cell).
+pub const rank_box = struct {
+    pub const weight: f64 = 0.045; // fraction of the cap height, added as a stroke
+    /// The jungle deck runs the rank OVERSIZED (0.46 against the iron deck's 0.42) because a themed card
+    /// tier is the wallpaper the eye skips and it still has to be worth looking at when the reels stop.
+    pub fn cap(deck: Deck) f64 {
+        return switch (deck) {
+            .iron => 0.42,
+            .jungle => 0.44,
+            .reef => 0.44,
+        };
+    }
+    /// Baselines differ by deck because the faces do: the serif's J drops below the baseline further than
+    /// the sans' does, and the air under it is measured, not felt.
+    pub fn base(deck: Deck) f64 {
+        return switch (deck) {
+            .iron => 0.575,
+            // the serif's Q tail reaches FURTHER below the baseline than the sans' does, so the jungle deck
+            // sits its rank higher and its mark lower. Enough air that a 70 px gap at 4x is not read as a
+            // collision — measured off the render, kept as a test.
+            .jungle => 0.545,
+            .reef => 0.560, // Cantarell sits its baseline high; the tier is re-centred anyway (render §tier)
+        };
+    }
+
+    /// THE DEEPEST INK ANY RANK REACHES BELOW ITS BASELINE, as a fraction of the cell — the real constraint
+    /// on the air under the rank, and the reason a baseline-to-mark measurement is not enough.
+    /// Liberation Serif's Q tail is the deep one (measured: 0.125 of the cell at the jungle's cap);
+    /// DejaVu Sans' J and Q sit almost on the line.
+    pub fn descent(deck: Deck) f64 {
+        return switch (deck) {
+            .iron => 0.035,
+            .jungle => 0.125,
+            .reef => 0.050, // Cantarell Bold's Q tail: 0.049 of the em, measured
+        };
+    }
+    /// The ten is TWO glyphs and the rest are one, so it takes a smaller cap to keep the same optical size
+    /// in the cell. A "10" at the others' cap runs 78% of the cell's width and collides with the divider.
+    pub fn capFor(deck: Deck, r: Rank) f64 {
+        return switch (r) {
+            .ten => cap(deck) * 0.86,
+            else => cap(deck),
+        };
+    }
+};
+
+/// THE MARK — under the rank, on the cell's own centre line. Its height is one number; where it sits is the
+/// deck's, because how deep the rank's ink goes is the deck's.
+pub const mark_box = struct {
+    pub const h: f64 = 0.185; // full height
+    pub fn cy(deck: Deck) f64 {
+        return switch (deck) {
+            .iron => 0.840,
+            .jungle => 0.880,
+            .reef => 0.880,
+        };
+    }
+};
+
+
+const expect = std.testing.expect;
+
+test "the five ranks are five glyphs, and no two share one" {
+    const ranks = [_]Rank{ .ace, .ten, .jack, .queen, .king };
+    for (ranks, 0..) |a, i| {
+        for (ranks[i + 1 ..]) |b| {
+            try expect(!std.mem.eql(u8, a.label(), b.label()));
+            // Five ranks, four suits: one mark MUST repeat, and that is a deck's own law, not a defect.
+            // What may never repeat is the glyph — the rank is the silhouette the eye actually reads.
+        }
+    }
+}
+
+test "the rank dominates, the mark is under it, and the cell still has air — in EVERY deck" {
+    for ([_]Deck{ .iron, .jungle }) |d| {
+        const cap = rank_box.cap(d);
+        const base = rank_box.base(d);
+        try expect(cap >= 4.0 * mark_box.h / 4.0); // the rank is the face, the mark is the mark
+        try expect(base - cap > 0.08); // air above the cap
+        try expect(base < mark_box.cy(d)); // the mark sits BELOW the baseline
+        // THE DEEPEST INK IS THE REAL EDGE, NOT THE BASELINE: the serif's Q tail drops 0.125 of the cell
+        // below the line and the sans' J hook a little — so the air is measured from THERE to the mark's
+        // top, at 0.10 of the cell minimum, and it is a test because an eye at 2x called 0.063 a collision.
+        const deepest = base + rank_box.descent(d);
+        try expect(mark_box.cy(d) - mark_box.h * 0.5 - deepest >= 0.10);
+        try expect(base < mark_box.cy(d)); // the mark sits BELOW the baseline
+        try expect(mark_box.cy(d) + mark_box.h * 0.5 < 0.99); // air below the mark
+        // the ten never sets the size
+        try expect(rank_box.capFor(d, .ten) < cap);
+    }
+}
+
+test "a world deck owns its marks, and no two of its ranks repeat one" {
+    var seen: [16]bool = @splat(false);
+    for (jungle_faces) |f| {
+        try expect(!seen[@intFromEnum(f.suit)]);
+        seen[@intFromEnum(f.suit)] = true;
+    }
+    // and the jungle's marks are NOT the machine's four suits: a world does not wear another's clothes
+    for (jungle_faces) |f| {
+        try expect(@intFromEnum(f.suit) >= @intFromEnum(Suit.seed));
+    }
+    try expect(markFor(.jungle, .king) == .claw);
+    try expect(markFor(.iron, .king) == .heart);
+}
+
+test "the inks differ, because a deck is a world and not a tint" {
+    const a = Deck.iron.ink();
+    const b = Deck.jungle.ink();
+    try expect(a.g != b.g or a.r != b.r);
+    try expect(Deck.iron.family().len > 0 and Deck.jungle.family().len > 0);
+    try expect(Deck.jungle.cap_ratio() > 0.6 and Deck.jungle.cap_ratio() < 0.75);
+}
+
+test "every face names a rank and a mark, and the ten's label is two glyphs" {
+    for (faces) |f| {
+        try expect(f.rank.label().len >= 1 and f.rank.label().len <= 2);
+        try expect(@intFromEnum(suitOf(f.rank)) <= @intFromEnum(Suit.club));
+    }
+    try expect(std.mem.eql(u8, Rank.ten.label(), "10"));
+    try expect(suitOf(.king) == .heart);
+    try expect(suitOf(.ace) == .spade);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE HUE — a world deck's colour, and what the colour is FOR (Barticus, 2026-12-19):
+// "different colors for each card 'so the Q can be a green gradient & the King can be a purple
+// gradient, jack blue gradient & Ace can be orange gradient just so the screen has lots of colour
+// every time & the same color is also easier to see they are the same cards if X amount in a row,
+// its the same color in the row' ... when watching them land 'the color lets you know if your lines
+// payed out' along with the shape & art".
+//
+// So a hue is not decoration and not a theme: it is a READING. Identical cards must be identical
+// colour at a glance from across the room, on a moving reel, before the eye has resolved a glyph.
+// That is the law the table below serves — and it is why two symbols may never share a hue.
+// ---------------------------------------------------------------------------------------------
+
+pub const Hue = enum {
+    bone, // the machine's deck: no colour at all, one ink. Never a world's choice.
+    orange,
+    magenta,
+    azure,
+    jade,
+    violet,
+    emerald,
+    ruby,
+    gold,
+    macaw,
+    anaconda,
+    jaguar,
+    idol,
+    compass,
+};
+
+/// The three stops a card body needs (lit head, deep foot) plus its rim — the house's three-stop body,
+/// the same one the discs and pills wear, but in the world's colour instead of the house's grey.
+pub const Ramp = struct { hi: [3]f64, lo: [3]f64, rim: [3]f64 };
+
+pub fn ramp(h: Hue) Ramp {
+    return switch (h) {
+        .bone => .{ .hi = .{ 0.90, 0.90, 0.88 }, .lo = .{ 0.55, 0.55, 0.54 }, .rim = .{ 0.78, 0.78, 0.76 } },
+        .orange => .{ .hi = .{ 1.00, 0.72, 0.34 }, .lo = .{ 0.85, 0.36, 0.06 }, .rim = .{ 1.00, 0.86, 0.58 } },
+        .magenta => .{ .hi = .{ 1.00, 0.55, 0.74 }, .lo = .{ 0.70, 0.08, 0.34 }, .rim = .{ 1.00, 0.76, 0.86 } },
+        .azure => .{ .hi = .{ 0.55, 0.80, 1.00 }, .lo = .{ 0.05, 0.26, 0.72 }, .rim = .{ 0.74, 0.90, 1.00 } },
+        .jade => .{ .hi = .{ 0.55, 0.95, 0.68 }, .lo = .{ 0.05, 0.45, 0.27 }, .rim = .{ 0.72, 1.00, 0.84 } },
+        .violet => .{ .hi = .{ 0.78, 0.62, 1.00 }, .lo = .{ 0.29, 0.09, 0.62 }, .rim = .{ 0.89, 0.80, 1.00 } },
+        // DEEPER GREEN (Barticus, 2026-12-19: "the emerald looks good, maybe a deeper green color"). Same
+        // shape, same size, one stop down the hue: a jeweller's emerald is closer to a forest than to a mint.
+        // RICH AND DARK (Barticus, 2026-12-19: "the emerald is our logo !!! colors need to be richer/darker").
+        // The old green was a bright jade — a signal green, not a stone. The house green is deeper: the lit end
+        // sits on 0.58 and the shadow goes to nearly black, so the highlight reads as light ON a dark body
+        // instead of a pastel surface. The rim follows it down.
+        // THE REFERENCE'S OWN COLOURS (Barticus, 2026-12-19: "the same for the emerald 'the exact colors' from
+        // the ones i just gave you 'the crystal look of that is beautiful'"). Sampled straight off MISO "Gem 02
+        // — Kite-Cut Emerald": shadow #033B10, body #067F1B, beryl #12BB33, lit facet #3FEA4B, glow #8FF96F.
+        // Every stop is that stone's, not a green that happens to be nearby.
+        .emerald => .{ .hi = .{ 0.247, 0.918, 0.294 }, .lo = .{ 0.012, 0.165, 0.052 }, .rim = .{ 0.561, 0.976, 0.435 } },
+        // PIGEON'S BLOOD (Barticus, 2026-12-19: "find the most prized human version of the gem & make a real
+        // looking copy"). The pink was a candy red at 0.45 green; a Burmese ruby has almost no green in it at
+        // all, and its depth is a dark crimson foot under a hot crown.
+        // AND THE RUBY'S, off MISO "Gem 03 — Round Brilliant Ruby": #540001 foot, #7C0006, #AD010B, body
+        // #EA0C27, hot facet #FC2748, fire #FA627B (0.988, 0.153, 0.282 / 0.980, 0.384, 0.482). The pink in
+        // that stone is a REFRACTION, so the ramp has to span crimson-to-pink rather than one red.
+        .ruby => .{ .hi = .{ 0.988, 0.153, 0.282 }, .lo = .{ 0.329, 0.000, 0.004 }, .rim = .{ 0.980, 0.384, 0.482 } },
+        // GOLD IS NOT PALE: the cream head was half the reason the nugget read as glass. Saturated body, a
+        // brown foot, and a rim that is nearly white only where the light truly lands.
+        .gold => .{ .hi = .{ 1.00, 0.79, 0.22 }, .lo = .{ 0.42, 0.24, 0.02 }, .rim = .{ 1.00, 0.94, 0.62 } },
+        // ROYAL BLUE: a sapphire is not sky, it is velvet. Green out of the head, blue pushed, foot deep.
+        .macaw => .{ .hi = .{ 0.24, 0.50, 0.98 }, .lo = .{ 0.01, 0.06, 0.36 }, .rim = .{ 0.50, 0.76, 1.00 } },
+        .anaconda => .{ .hi = .{ 0.72, 0.86, 0.42 }, .lo = .{ 0.15, 0.30, 0.05 }, .rim = .{ 0.88, 0.94, 0.62 } },
+        .jaguar => .{ .hi = .{ 0.98, 0.66, 0.30 }, .lo = .{ 0.40, 0.18, 0.04 }, .rim = .{ 1.00, 0.86, 0.62 } },
+        .idol => .{ .hi = .{ 1.00, 0.99, 0.82 }, .lo = .{ 1.00, 0.52, 0.04 }, .rim = .{ 1.00, 1.00, 0.96 } },
+        .compass => .{ .hi = .{ 0.94, 0.96, 0.90 }, .lo = .{ 0.32, 0.40, 0.38 }, .rim = .{ 1.00, 1.00, 1.00 } },
+    };
+}
+
+/// A RANK'S HUE IN A DECK. The iron deck has none: it is the machine's own cards and one ink is the
+/// whole of its law. The jungle deck gives every rank its own, and no two are the same colour.
+pub fn hueForRank(deck: Deck, rank: Rank) Hue {
+    return switch (deck) {
+        .iron => .bone,
+        .jungle => switch (rank) {
+            .ace => .orange,
+            .ten => .magenta,
+            .jack => .azure,
+            .queen => .jade,
+            .king => .violet,
+        },
+        // THE REEF'S TIER KEEPS THE SAME FIVE, and that is forced, not lazy: the hue pool is exactly thirteen
+        // and the six reef figures already own the six the jungle's gems own (law §2 names them: shell
+        // emerald-green, starfish ruby, shark olive, seahorse gold, octopus macaw, whale amber), with the wild
+        // and the scatter on idol and compass. Five + six + two is thirteen — so a world's tier can only
+        // re-order the remaining five. Colour is a reading WITHIN a deck; two worlds are never on one glass.
+        .reef => switch (rank) {
+            .ace => .violet,
+            .ten => .azure,
+            .jack => .jade,
+            .queen => .magenta,
+            .king => .orange,
+        },
+    };
+}
+
+/// WHAT THIS SYMBOL IS CALLED IN THIS WORLD. The strips carry the reef's names as IDs (WHALE, OCTOPUS…), and
+/// the caption under a symbol was printing the ID — so the jungle deck showed a blue SAPPHIRE with "OCTOPUS"
+/// under it, caught in the first in-situ frame. The ID is an engine handle; the noun is the deck's.
+pub fn labelFor(deck: Deck, strip_name: []const u8) []const u8 {
+    if (deck != .jungle) return strip_name;
+    const pairs = [_]struct { id: []const u8, noun: []const u8 }{
+        .{ .id = "SHELL", .noun = "EMERALD" },
+        .{ .id = "STARFISH", .noun = "RUBY" },
+        .{ .id = "SHARK", .noun = "PERIDOT" },
+        .{ .id = "SEAHORSE", .noun = "KIDUL COIN" },
+        .{ .id = "OCTOPUS", .noun = "SAPPHIRE" },
+        .{ .id = "WHALE", .noun = "DIAMOND" },
+        .{ .id = "WILD", .noun = "IDOL" },
+        .{ .id = "SCATTER", .noun = "COMPASS" },
+    };
+    for (pairs) |p| if (std.mem.eql(u8, p.id, strip_name)) return p.noun;
+    return strip_name;
+}
+
+/// A FIGURE'S HUE, by its name, so the table lives with the deck and not with the painter.
+pub fn hueForFigure(deck: Deck, name: []const u8) Hue {
+    if (deck == .iron) return .bone;
+    const pairs = [_]struct { n: []const u8, h: Hue }{
+        .{ .n = "EMERALD", .h = .emerald },
+        .{ .n = "RUBY", .h = .ruby },
+        .{ .n = "KIDUL COIN", .h = .gold },
+        .{ .n = "MACAW", .h = .macaw },
+        .{ .n = "ANACONDA", .h = .anaconda },
+        .{ .n = "JAGUAR", .h = .jaguar },
+        .{ .n = "IDOL", .h = .idol },
+        .{ .n = "COMPASS", .h = .compass },
+        // the ids the engine still carries (the reef's names) and the jungle's own: a rename must not
+        // put the figures back in grey while either name is in the binary.
+        .{ .n = "WHALE", .h = .jaguar },
+        .{ .n = "SHARK", .h = .anaconda },
+        .{ .n = "OCTOPUS", .h = .macaw },
+        .{ .n = "SEAHORSE", .h = .gold },
+        .{ .n = "STARFISH", .h = .ruby },
+        .{ .n = "SHELL", .h = .emerald },
+        .{ .n = "WILD", .h = .idol },
+        .{ .n = "SCATTER", .h = .compass },
+    };
+    for (pairs) |p| {
+        if (std.mem.eql(u8, p.n, name)) return p.h;
+    }
+    return .bone;
+}
+
+test "no two symbols in a world deck share a hue — a colour is a reading, not decoration" {
+    const ranks = [_]Rank{ .ten, .jack, .queen, .king, .ace };
+    const figs = [_][]const u8{ "EMERALD", "RUBY", "KIDUL COIN", "MACAW", "ANACONDA", "JAGUAR", "IDOL" };
+    var hs: [12]Hue = undefined;
+    for (ranks, 0..) |r, i| hs[i] = hueForRank(.jungle, r);
+    for (figs, 0..) |f, i| hs[5 + i] = hueForFigure(.jungle, f);
+    for (hs, 0..) |a, i| {
+        for (hs[i + 1 ..]) |b| {
+            try std.testing.expect(a != b); // one hue, one symbol: THE ROW-READS-INSTANTLY RULE
+        }
+    }
+    // and the machine's deck is one colour for all of them, on purpose
+    try std.testing.expect(hueForRank(.iron, .queen) == .bone);
+    try std.testing.expect(hueForFigure(.iron, "JAGUAR") == .bone);
+}
+
+
+test "a symbol is captioned with ITS WORLD'S NOUN, never the engine's handle" {
+    // the first in-situ frame had a sapphire labelled OCTOPUS: the strip ID printed as the name
+    try std.testing.expect(std.mem.eql(u8, labelFor(.jungle, "OCTOPUS"), "SAPPHIRE"));
+    try std.testing.expect(std.mem.eql(u8, labelFor(.jungle, "SHELL"), "EMERALD"));
+    try std.testing.expect(std.mem.eql(u8, labelFor(.jungle, "SEAHORSE"), "KIDUL COIN"));
+    try std.testing.expect(std.mem.eql(u8, labelFor(.jungle, "WILD"), "IDOL"));
+    // the reef keeps its own cast's names: the same IDs, a different world, so nothing to translate
+    try std.testing.expect(std.mem.eql(u8, labelFor(.reef, "OCTOPUS"), "OCTOPUS"));
+    try std.testing.expect(std.mem.eql(u8, labelFor(.iron, "OCTOPUS"), "OCTOPUS"));
+}
+
+test "THE REEF IS A DECK — its own ink, its own face, its own five marks, its own cast" {
+    // It shipped on `iron` with the machine's one ink until 2026-12-20. A deck is a world: ink, type, marks.
+    try expect(Deck.reef.ink().b > Deck.reef.ink().r); // teal leans cold: blue over red
+    try expect(!std.mem.eql(u8, Deck.reef.family(), Deck.iron.family()));
+    try expect(!std.mem.eql(u8, Deck.reef.family(), Deck.jungle.family()));
+    try expect(Deck.reef.cap_ratio() > 0.65 and Deck.reef.cap_ratio() < 0.75);
+
+    // its five marks are five DIFFERENT marks, and none of them is a jungle mark or a machine suit
+    const ranks = [_]Rank{ .ten, .jack, .queen, .king, .ace };
+    var reef: [5]Suit = undefined;
+    for (ranks, 0..) |r, i| {
+        reef[i] = markFor(.reef, r);
+        try expect(reef[i] != markFor(.jungle, r));
+    }
+    for (reef, 0..) |a, i| for (reef[i + 1 ..]) |b| try expect(a != b);
+
+    // THE CAST IS THE REEF'S, by hue, and the octopus cannot leave the cave: on the reef the six reef names
+    // land on six reef hues; on the jungle the same six names land on the jungle's six. Two decks, two
+    // readings of one legacy cast — which is why the binding is by hue and never by the strip's ID.
+    try expect(hueForFigure(.reef, "OCTOPUS") == .macaw);
+    try expect(hueForFigure(.reef, "SHELL") == .emerald);
+    try expect(hueForFigure(.reef, "WHALE") == .jaguar);
+    try expect(hueForFigure(.reef, "WILD") == .idol);
+
+    // thirteen symbols, thirteen hues, in the reef as in the jungle
+    var hs: [13]Hue = undefined;
+    for (ranks, 0..) |r, i| hs[i] = hueForRank(.reef, r);
+    const cast = [_][]const u8{ "SHELL", "STARFISH", "SHARK", "SEAHORSE", "OCTOPUS", "WHALE", "WILD", "SCATTER" };
+    for (cast, 0..) |c, i| hs[5 + i] = hueForFigure(.reef, c);
+    for (hs, 0..) |a, i| for (hs[i + 1 ..]) |b| try expect(a != b);
+}

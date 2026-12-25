@@ -1,0 +1,212 @@
+//! THE REAL KWIDGET PAIR, IN THE CABINET (Barticus, 2026-12-17): "needs to be the same kwidgets on the
+//! Kidul landing & userHome on KSD ... its the exact same kwidgets we use over there".
+//!
+//! So NOTHING here is redrawn. This file is a HOST and nothing else:
+//!   • `ui/` and `core/` and `util/` under lib/kwidgets/ are KidulWM's own files, copied verbatim from
+//!     the compositor (the landing's and the UserHome's pair are painted by `ui/kwidgets.kig`).
+//!   • the Style is the one the shell boots (`Style{}`, its own defaults), the state holders are the same
+//!     two types (`network.NetworkWidget`, `kwidget_weather.Column`), and the call is the same
+//!     `kwidgets.paintPair` the UserHome makes, with the same arguments.
+//!   • the data is the same data: /sys/class/net for the beacon, the kweather cache for the numbers, and
+//!     libc's own clock for the time (that is what `kwidget_text.localTm` reads on KSD too).
+//!
+//! The only thing this file adds is the choice of when to poll and the alpha of the group the cabinet
+//! composites the pair with. If the pair differs from KSD's, the difference is in the vendored files or
+//! the data — never in a stand-in, because there is no stand-in.
+//!
+//! On the host there is often no kweather cache, so the weather column draws its moon and waits for
+//! numbers that are not there — which is exactly what the column does on a machine with no cache. The
+//! cure is KSD, not a fake number.
+
+const std = @import("std");
+const c = @import("dm").c;
+const c_std = @import("c");
+const kwidgets = @import("ui/kwidgets.kig");
+const style_mod = @import("core/style.kig");
+const network = @import("ui/network.kig");
+const kwidget_clock = @import("ui/kwidget_clock.kig");
+const kw_text = @import("ui/kwidget_text.kig");
+const kweather = @import("ui/kwidget_weather.kig");
+
+/// WHERE THE PAIR PUTS ITS TWO COLUMNS, for anything the cabinet hangs underneath it.
+///
+/// The metrics and the placement are `paintPair`'s own, asked rather than copied: the rails centre on
+/// these two axes, so a pair that moves (or a 4K TV that solves a different factor) takes its
+/// neighbours with it instead of leaving them behind on the old arithmetic.
+pub const Seat = struct {
+    weather_cx: f64, // the weather column's centre, device px
+    time_cx: f64, // the clock column's centre, device px
+    top: f64,
+    bottom: f64, // the pair's own bottom edge: where the cabinet's rails begin
+    box_w: f64,
+    fits: bool,
+    /// Where the 1/2 kwidget's big number ends (device px, canvas coords). The rails start their
+    /// column 28 under this, so "the titles & pots etc start with a nice gap between the 1/2widgets new
+    /// bottom of the 'large numbers'" is a measurement, not an offset someone eyeballed.
+    half_bottom: f64,
+};
+
+pub fn seat(cr_any: *anyopaque, w_dev: f64, h_dev: f64, scale_f: f64) Seat {
+    const cr: *c.cairo_t = @ptrCast(@alignCast(cr_any));
+    var clock_buf: [8]u8 = undefined;
+    const num_str = kw_text.formatClock(&clock_buf);
+    const unit_h = kwidget_clock.metrics(cr, style, scale_f, num_str).total_h;
+    const p = kwidgets.place(w_dev, h_dev, scale_f, unit_h);
+    const cut = kwidgets.halfCut(cr, style, scale_f * p.k);
+    return .{
+        .weather_cx = p.weather.x + p.weather.w / 2.0,
+        .time_cx = p.time.x + p.time.w / 2.0,
+        .top = p.time.y,
+        .bottom = p.time.y + p.time.h,
+        .box_w = p.time.w,
+        .fits = p.fits,
+        .half_bottom = p.time.y + cut,
+    };
+}
+
+/// The trial switch (`kwidgets 0` / `kwidgets 1`), so the pair can come off the glass without a rebuild.
+pub var show: bool = true;
+
+var style: style_mod.Style = .{};
+var net: network.NetworkWidget = undefined;
+var wx: kweather.Column = undefined;
+var ready: bool = false;
+var last_poll_ms: u64 = 0;
+
+fn nowMs() u64 {
+    return @as(u64, @intCast(c_std.time(null))) * 1000;
+}
+
+/// The context crosses the module boundary as `*anyopaque`: the cabinet's own cairo slice and the
+/// compositor's cairo translation are two distinct opaque types, and they are the same pointer at the
+/// pixel. One cast at the door, no second slice of cairo in the games.
+pub fn paint(cr_any: *anyopaque, w_dev: f64, h_dev: f64, scale_f: f64, alpha: f64) void {
+    paintMode(cr_any, w_dev, h_dev, scale_f, alpha, .full);
+}
+
+/// THE 1/2 KWIDGETS (Barticus, 2026-12-17). Same pair, same data, same painter — the bottom half of
+/// each column (the date / the hi-lo and condition glyph) is cut at the big number's floor. The
+/// cabinet gets this; everywhere else keeps `paint`.
+pub fn paintHalf(cr_any: *anyopaque, w_dev: f64, h_dev: f64, scale_f: f64, alpha: f64) void {
+    paintMode(cr_any, w_dev, h_dev, scale_f, alpha, .half);
+}
+
+pub fn paintMode(cr_any: *anyopaque, w_dev: f64, h_dev: f64, scale_f: f64, alpha: f64, mode: kwidgets.PairMode) void {
+    if (!show or alpha <= 0.001) return;
+    const cr: *c.cairo_t = @ptrCast(@alignCast(cr_any));
+    ensure();
+    // PAINTED AS ONE GROUP so the cabinet can fade the pair with the rest of its glass without either
+    // column fading against the other.
+    c.cairo_push_group(cr);
+    _ = kwidgets.paintPairMode(cr, w_dev, h_dev, scale_f, style, &net, &wx, mode);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_paint_with_alpha(cr, alpha);
+}
+
+/// INIT + THE 5 s POLL, shared by every painter below. The shell polls these on a tick; five seconds is
+/// the same order and costs a stat.
+fn ensure() void {
+    if (!ready) {
+        const a = std.heap.page_allocator;
+        net = network.NetworkWidget.init(a);
+        wx = kweather.Column.init(a);
+        ready = true;
+        last_poll_ms = nowMs();
+        net.update();
+        wx.update();
+        return;
+    }
+    const t = nowMs();
+    if (t -| last_poll_ms >= 5000) {
+        last_poll_ms = t;
+        net.update();
+        wx.update();
+    }
+}
+
+// ── THE CABINET'S OWN USE OF THE PAIR (Barticus, 2026-12-18) ─────────────────────────────────────────
+// "we dont need the kwidgets ... we will use those half widgets some where BUT not inside the game ...
+// it gives us a nice amount of background scenery to show through ... the time can stay 'become another
+// thing' BUT the beacon we will bring in CFC'd if the connection drops".
+//
+// So the game paints ONE COLUMN OF THE PAIR — the clock — in the seat it always had, and it paints it
+// with `show_net = false`: that is the switch the column already carries for hosts with no net link, so
+// the beacon row stays blank instead of drawing a stale state. The weather column, its moon and its
+// temp do not reach the glass at all. Nothing moved: `place()` is the same call the pair makes, so the
+// time sits exactly where it sat inside the half pair, and the corner the weather column vacated is
+// empty glass with the artwork showing through it.
+//
+// The beacon is not gone, it is DISPLACED: `paintBeaconAt` draws the same `renderPeek` — the pair's own
+// beacon renderer, never a second drawing of the idea — centred on whatever point the caller hands it,
+// and only while the link is down. The cabinet hands it its game CFC (cfc.kig), which is where a
+// pokie's ceremonies and banners already hang.
+pub fn paintTimeOnly(cr_any: *anyopaque, w_dev: f64, h_dev: f64, scale_f: f64, alpha: f64) void {
+    if (!show or alpha <= 0.001) return;
+    const cr: *c.cairo_t = @ptrCast(@alignCast(cr_any));
+    ensure();
+    var clock_buf: [8]u8 = undefined;
+    const num_str = kw_text.formatClock(&clock_buf);
+    const unit_h = kwidget_clock.metrics(cr, style, scale_f, num_str).total_h;
+    const p = kwidgets.place(w_dev, h_dev, scale_f, unit_h);
+    if (!p.fits) return;
+    const r = p.time;
+    // THE SAME HALF CUT THE PAIR MAKES (kwidgets.halfCut): the clock's own floor for the big numbers.
+    // Without it the column paints its 3-line date block too, which is NOT part of what the cabinet
+    // keeps — the date is the bottom half of the column, exactly what the 1/2 kwidgets cut, and on the
+    // glass it lands on the BET pill. Cut at the number's floor and the time is the whole column.
+    const cut = kwidgets.halfCut(cr, style, scale_f * p.k);
+    c.cairo_push_group(cr);
+    c.cairo_save(cr);
+    c.cairo_translate(cr, r.x, r.y);
+    c.cairo_rectangle(cr, -4.0, -4.0, r.w + 8.0, cut + 4.0);
+    c.cairo_clip(cr);
+    kwidget_clock.paint(
+        cr,
+        @intFromFloat(r.w),
+        @intFromFloat(r.h),
+        style,
+        scale_f * p.k,
+        &net,
+        false, // NO BEACON ROW — the connection's state is the CFC'd beacon's job now
+    );
+    c.cairo_restore(cr);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_paint_with_alpha(cr, alpha);
+}
+
+/// THE CONNECTION DROPPED — knetd's own verdict, never operstate. `.none` is "this host does not
+/// publish the state at all" (a dev box with no knetd), which is NOT a drop and must never raise a
+/// beacon: a host that cannot tell would otherwise carry a permanent amber alarm.
+pub fn offline() bool {
+    ensure();
+    return net.state == .disconnected;
+}
+
+/// THE BEACON, CFC'd: the pair's own beacon row (`renderPeek`, the same call the clock's strip makes)
+/// centred on `cx, cy`, over a soft scrim so it reads against artwork. Draws NOTHING while the link is
+/// up, so the glass carries no permanent network furniture.
+pub fn paintBeaconAt(cr_any: *anyopaque, cx: f64, cy: f64, scale_f: f64, alpha: f64) void {
+    if (!show or alpha <= 0.001) return;
+    const cr: *c.cairo_t = @ptrCast(@alignCast(cr_any));
+    ensure();
+    if (net.state != .disconnected) return;
+    const strip_h: f64 = kwidget_clock.STRIP_H * scale_f;
+    const box_w: f64 = 200.0 * scale_f;
+    c.cairo_push_group(cr);
+    // THE SCRIM: a bed of the SCREEN'S OWN black at 55%, wide enough to hold the icon group (battery
+    // and VPN satellites sit left of the beacon), so a warning glyph is not lost in the artwork.
+    c.cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.55);
+    c.cairo_rectangle(cr, cx - box_w * 0.5, cy - strip_h * 0.5, box_w, strip_h);
+    c.cairo_fill(cr);
+    c.cairo_save(cr);
+    c.cairo_translate(cr, cx - box_w * 0.5, cy - strip_h * 0.5);
+    net.renderPeek(cr, .{
+        .x = 0,
+        .y = 0,
+        .width = @intFromFloat(box_w),
+        .height = @intFromFloat(strip_h),
+    }, style, @floatCast(scale_f));
+    c.cairo_restore(cr);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_paint_with_alpha(cr, alpha);
+}

@@ -1,0 +1,35 @@
+{
+  "name": "cave",
+  "note": "THE MACHINE'S OWN HAIRLINE. One ink for every border on the screen: the engine strokes the machine's frame at 1 px in stroke_hi, and every sheet frame here is the same 1 px, the same gold (0.85, 0.80, 0.62) \u2014 'match the borders around the bars to that color & thickness'. NO second rule, no underlay band: with 'hot': false the frame is one line.",
+  "shape": "square",
+  "window_shape": "square",
+  "pool_shape": "stadium",
+  "chamfer": 0,
+  "stroke": [
+    0.85,
+    0.8,
+    0.62
+  ],
+  "stroke_hi": [
+    0.85,
+    0.8,
+    0.62
+  ],
+  "rim_w": 1,
+  "hot": false,
+  "pool_frames": false,
+  "cabinet": true,
+  "cabinet_inset": 16,
+  "pool_names": false,
+  "vignette": 0,
+  "dim_top": 0.74,
+  "dim_top_end": 380,
+  "dim_bottom": 0.0,
+  "dim_bottom_start": 940,
+  "dim_centre_note": "the centre wash is the reels' own shadow; the top band carries the pools' darkest values. NO bottom band (2026-12-16, Barticus on the glass: \"some shading goes over the Button\") \u2014 the bar's sleeve is translucent in the engine, so any dim behind it smears across the bar's own controls; the sleeve is the darkness, the art is not dimmed under it.",
+  "brightness": 1.9,
+  "saturation": 1.1,
+  "contrast": 1.08,
+  "bar_frame": false,
+  "window_rim": false
+}

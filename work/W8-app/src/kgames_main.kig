@@ -1,0 +1,227 @@
+//! kgames_main.zig — KGAMES, the free side (W20-KGAMES).
+//!
+//! Same engine, same cabinet, same maths as THE REEF. The only thing that changes is where the
+//! credits come from and what may never reach them:
+//!
+//!   THE FREE SIDE: tokens arrive from the ALLOWANCE and from wins, and from nowhere else.
+//!   No network. No purchase. No gift. No transfer. No cash-out. No clock but the civil day.
+//!
+//!   kgames [--now SEC] [--utc-offset SEC] [--last-day D] [--balance N]
+//!          [--bet N] [--seed N] [--spins N]
+//!
+//! Verbs on stdin are the CONTROLS.md set (spin, bet_up, bet_down, info, mute, repeat N spin, quit).
+//! The last line printed is the state the caller must persist:
+//!
+//!   STATE day=20729 balance=95210
+//!
+//! This binary is the product, not a wrapper: it boots the same loop.zig the cabinet boots, and it
+//! cannot reach a socket because it never imports one.
+
+const std = @import("std");
+const loop = @import("loop.kig");
+const input = @import("input.kig");
+const allowance = @import("allowance.kig");
+const rng_mod = @import("w7/rng.kig");
+
+const Options = struct {
+    now: i64 = 0,
+    utc_offset: i32 = 0,
+    last_day: ?u32 = null,
+    balance: u64 = 0,
+    bet: u32 = 20,
+    seed: u64 = 20_261_212,
+    spins: u32 = 0,
+    have_now: bool = false,
+    unmuted: bool = false,
+};
+
+pub fn main(init: std.process.Init) !void {
+    var obuf: [1 << 15]u8 = undefined;
+    var ow = std.Io.File.stdout().writer(init.io, &obuf);
+    const w = &ow.interface;
+
+    var opts = Options{};
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+    while (args.next()) |a| {
+        if (std.mem.eql(u8, a, "--now")) {
+            opts.now = std.fmt.parseInt(i64, args.next() orelse "0", 10) catch 0;
+            opts.have_now = true;
+        } else if (std.mem.eql(u8, a, "--utc-offset")) {
+            opts.utc_offset = std.fmt.parseInt(i32, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--last-day")) {
+            opts.last_day = std.fmt.parseInt(u32, args.next() orelse "0", 10) catch null;
+        } else if (std.mem.eql(u8, a, "--balance")) {
+            opts.balance = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--bet")) {
+            opts.bet = std.fmt.parseInt(u32, args.next() orelse "20", 10) catch 20;
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            opts.seed = std.fmt.parseInt(u64, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--unmuted")) {
+            opts.unmuted = true;
+        } else if (std.mem.eql(u8, a, "--spins")) {
+            opts.spins = std.fmt.parseInt(u32, args.next() orelse "0", 10) catch 0;
+        } else if (std.mem.eql(u8, a, "--help")) {
+            try w.print(
+                \\kgames — KGAMES, the free side. Tokens from the allowance, and from nowhere else.
+                \\  --now SEC --utc-offset SEC   the calendar this boot happens on
+                \\  --last-day D --balance N     the state the last session printed (omit = first boot)
+                \\  --bet N --seed N --spins N
+                \\
+            , .{});
+            try w.flush();
+            return;
+        }
+    }
+
+    const now: i64 = if (opts.have_now) opts.now else wallSeconds(init.io);
+    const today = allowance.civilDay(now, opts.utc_offset);
+
+    const g = allowance.boot(opts.last_day, opts.balance, today) catch |e| {
+        try w.print("REFUSED: {s} -> no credit, balance unchanged at {d}, day {d}\n", .{
+            @errorName(e), opts.balance, today,
+        });
+        try w.print("STATE day={d} balance={d}\n", .{ opts.last_day orelse today, opts.balance });
+        try w.flush();
+        std.process.exit(2);
+    };
+
+    try w.print("KGAMES (free side) — one engine, one cabinet, no money anywhere\n", .{});
+    try w.print("  civil day        {d}   (unix {d}, offset {d}s)\n", .{ today, now, opts.utc_offset });
+    if (g.first) {
+        try w.print("  first boot       welcome: one ceiling of tokens ({d})\n", .{allowance.ceiling});
+    } else {
+        try w.print("  last seen        day {d} ({d} day(s) ago)\n", .{ opts.last_day.?, today -% opts.last_day.? });
+    }
+    try w.print("  allowance        +{d} (per day {d}, ceiling {d}{s})\n", .{
+        g.credited, allowance.per_day, allowance.ceiling,
+        if (g.capped) ", capped by the ceiling" else "",
+    });
+    try w.print("  balance          {d}  ->  {d}\n", .{ opts.balance, g.balance });
+    try w.print("  tokens come from the allowance and from wins. There is no other source.\n\n", .{});
+
+    if (g.balance < opts.bet) {
+        try w.print("broke by the allowance: balance {d} < bet {d}. Come back tomorrow.\n", .{
+            g.balance, opts.bet,
+        });
+        try w.print("STATE day={d} balance={d}\n", .{ g.day, g.balance });
+        try w.flush();
+        return;
+    }
+
+    var m = try loop.Machine.init(g.balance, opts.bet, opts.seed);
+    const start = m.wallet.credits;
+    // The headless free side boots MUTED: there is no audio device on a test host and the sound pack
+    // is absent (PACKS 4: an absent pack is silent, not an error). The cabinet shell boots audible.
+    if (!opts.unmuted) m.apply(.{ .verb = .mute });
+
+    if (opts.spins > 0) try play(w, &m, opts.spins);
+
+    var ibuf: [1 << 14]u8 = undefined;
+    var ir = std.Io.File.stdin().reader(init.io, &ibuf);
+    const r = &ir.interface;
+    while (try r.takeDelimiter('\n')) |line| {
+        switch (input.parse(line)) {
+            .blank => {},
+            .unknown => |u| try w.print("  not a verb: \"{s}\" (CONTROLS.md)\n", .{std.mem.sliceTo(&u, 0)}),
+            .quit => break,
+            .seed => |v| {
+                m.rng = rng_mod.Rng.init(v);
+                try w.print("  seed set to {d}\n", .{v});
+            },
+            .shot => {},
+            .kwidgets => {},
+            .status => try w.print("  status: credits {d}  bet {d}  phase {s}\n", .{
+                m.wallet.credits, m.wallet.bet, m.phase.label(),
+            }),
+            .wait => |ms| {
+                var spent: u32 = 0;
+                while (spent < ms) {
+                    const dt = @min(@as(u32, 16), ms - spent);
+                    m.step(null, dt);
+                    spent += dt;
+                }
+            },
+            .event => |ev| {
+                m.apply(ev);
+                if (ev == .verb and ev.verb == .spin) _ = loop.settle(&m, 250, 120_000);
+            },
+            .repeat_spin => |n| try play(w, &m, n),
+            .ceremony => {}, // harness proof hooks: the cabinet binary has no proof layer
+            .ceremony_t => {},
+        }
+    }
+
+    try settleReport(w, &m, start, g);
+
+    // the free side's two invariants, checked on the way out
+    const st = &m.stats;
+    if (m.wallet.credits > start + st.won) {
+        try w.print("  ASSERT FAIL: credits above start + won\n", .{});
+        std.process.exit(1);
+    }
+    if (m.wallet.credits > allowance.ceiling + st.won) {
+        try w.print("  ASSERT FAIL: credits above the ceiling plus wins\n", .{});
+        std.process.exit(1);
+    }
+    if (m.wallet.staked != m.wallet.spins * m.wallet.bet and m.wallet.spins > 0) {
+        // the last spin may have a different bet only if it was changed mid-session; the ledger still
+        // has to balance, which is what this checks against the start balance.
+        try w.print("  note: bet changed during the session (staked {d} over {d} spins)\n", .{
+            m.wallet.staked, m.wallet.spins,
+        });
+    }
+    if (m.wallet.credits + m.wallet.staked != start + m.wallet.won) {
+        try w.print("  ASSERT FAIL: ledger does not balance ({d} + {d} != {d} + {d})\n", .{
+            m.wallet.credits, m.wallet.staked, start, m.wallet.won,
+        });
+        std.process.exit(1);
+    }
+    try w.print("STATE day={d} balance={d}\n", .{ g.day, m.wallet.credits });
+    try w.flush();
+}
+
+/// Wall-clock seconds since the epoch, through the 0.17 Io clock (std.time.timestamp is gone).
+fn wallSeconds(io: std.Io) i64 {
+    const ts: std.Io.Timestamp = std.Io.Clock.real.now(io);
+    return @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_s));
+}
+
+fn play(w: *std.Io.Writer, m: *loop.Machine, n: u32) !void {
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (!m.wallet.canSpin()) {
+            try w.print("  stopped at spin {d}: credits {d} < bet {d} — the allowance, not a bug\n", .{
+                i, m.wallet.credits, m.wallet.bet,
+            });
+            return;
+        }
+        m.apply(.{ .verb = .spin });
+        _ = loop.settle(m, 250, 120_000);
+        if (i % 50 == 49) {
+            try w.print("  spin {d:>3}  credits {d:>9}  won {d:>9}  best {d:>8}\n", .{
+                i + 1, m.wallet.credits, m.stats.won, m.stats.largest_win,
+            });
+        }
+    }
+}
+
+fn settleReport(w: *std.Io.Writer, m: *const loop.Machine, start: u64, g: allowance.Grant) !void {
+    const st = &m.stats;
+    try w.print("\n=== SESSION ===\n", .{});
+    try w.print("  spins            {d}\n", .{st.spins});
+    try w.print("  start tokens     {d}\n", .{start});
+    try w.print("  staked           {d}\n", .{st.staked});
+    try w.print("  won              {d}   (base {d} + feature {d})\n", .{ st.won, st.base_won, st.feature_won });
+    try w.print("  end tokens       {d}\n", .{m.wallet.credits});
+    try w.print("  ledger           {d} + {d} = {d} + {d}  {s}\n", .{
+        m.wallet.credits, st.staked, start, st.won,
+        if (m.wallet.credits + st.staked == start + st.won) "balances" else "DOES NOT BALANCE",
+    });
+    if (st.spins >= 2) {
+        try w.print("  observed RTP     {d:.4}%  (exact {d:.4}%)\n", .{
+            st.observedRtp() * 100, loop.rtp_percent,
+        });
+    }
+    try w.print("  allowance        +{d} today, day {d}\n", .{ g.credited, g.day });
+}

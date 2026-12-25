@@ -1,0 +1,94 @@
+//! Deterministic RNG for the session proof and the feature.
+//!
+//! xoshiro256** seeded by SplitMix64, implemented here rather than borrowed so
+//! that a seed reproduces the same stream on every Zig version and every
+//! machine — MATHS.md §M9 requires a run to be regenerable from its seed.
+//! Pure: no clock, no OS entropy, no I/O.
+
+const std = @import("std");
+
+pub const Rng = struct {
+    s: [4]u64,
+
+    pub fn init(seed: u64) Rng {
+        var sm = SplitMix64{ .state = seed };
+        // SplitMix64 must not hand out an all-zero state to xoshiro.
+        var st: [4]u64 = undefined;
+        for (&st) |*v| v.* = sm.next();
+        if ((st[0] | st[1] | st[2] | st[3]) == 0) st[0] = 0x9E3779B97F4A7C15;
+        return .{ .s = st };
+    }
+
+    pub fn next(self: *Rng) u64 {
+        const result = rotl(self.s[1] *% 5, 7) *% 9;
+        const t = self.s[1] << 17;
+
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = rotl(self.s[3], 45);
+
+        return result;
+    }
+
+    /// Uniform in 0..n-1, unbiased by rejection (no modulo bias at all).
+    pub fn below(self: *Rng, comptime n: u64) u64 {
+        const limit = std.math.maxInt(u64) - (std.math.maxInt(u64) % n);
+        while (true) {
+            const v = self.next();
+            if (v < limit) return v % n;
+        }
+    }
+
+    /// A reel stop, 0..19.
+    pub fn stop(self: *Rng) u8 {
+        return @intCast(self.below(20));
+    }
+};
+
+const SplitMix64 = struct {
+    state: u64,
+
+    fn next(self: *SplitMix64) u64 {
+        self.state +%= 0x9E3779B97F4A7C15;
+        var z = self.state;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        return z ^ (z >> 31);
+    }
+};
+
+fn rotl(x: u64, comptime r: u6) u64 {
+    const down: u7 = 64 - @as(u7, r);
+    return (x << r) | (x >> @intCast(down));
+}
+
+// ---------------------------------------------------------------------------
+
+test "same seed, same stream; different seed, different stream" {
+    var a = Rng.init(20261209);
+    var b = Rng.init(20261209);
+    var c = Rng.init(20261210);
+    var same = true;
+    var differs = false;
+    for (0..1000) |_| {
+        const x = a.next();
+        if (x != b.next()) same = false;
+        if (x != c.next()) differs = true;
+    }
+    try std.testing.expect(same);
+    try std.testing.expect(differs);
+}
+
+test "below(20) covers every value and is roughly flat" {
+    var r = Rng.init(1);
+    var counts: [20]u64 = @splat(0);
+    const n = 200_000;
+    for (0..n) |_| counts[r.below(20)] += 1;
+    for (counts) |c| {
+        // mean 10,000; allow +/- 5% (10 sigma-ish at this n)
+        try std.testing.expect(c > 9_500 and c < 10_500);
+    }
+}

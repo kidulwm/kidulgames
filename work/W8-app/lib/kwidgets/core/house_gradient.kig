@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! THE HOUSE COLOUR — our signature, as a gradient.
+//!
+//! Law: docs/law/house-colour.md (LOCKED 2026-12-07, Barticus present).
+//!
+//! ASSETS ONLY. This ramp belongs to our SIGNATURES — the KSD monogram, the KTV
+//! wordmark, the Kidul kite. Chrome (bars, pills, hairlines) does NOT read it:
+//! chrome takes its gradient from its packet, ui/pill_skin.zig, so a restyled
+//! packet can move every hairline without touching a signature (house-colour.md
+//! §8, ruling 2026-12-07).
+//! His words: "Can you match the gradient from inside the 'main kidul logo?'
+//! As that gradient should be used for our KSD & KTV logos at the bottom of the
+//! screen & be permanent 'our signature color' & separate from the border color
+//! changes" ... "we make the unfocused for every thing we want to 'sign' as ours
+//! in the house colors" ... "the beacon & moon should also be the 'House color
+//! when good'".
+//!
+//! THE STOPS ARE SAMPLED FROM THE ART, NOT INVENTED. Fit over
+//! src/ui/assets/kidul/emblem.png: corr(x, lum) = 0.008, corr(y, lum) = -0.299 —
+//! the mark's gradient is VERTICAL and darkens downward. These are its p90 / p50
+//! / p10 body colours.
+//!
+//!   #01B174  top     (bright)
+//!   #017343  middle
+//!   #023922  deep    (the bottom edge)
+//!
+//! THE LAW'S ONE HONEST EXCEPTION, stated in §3 of the law: an object too small
+//! to show a vertical gradient — the beacon's 2 px hairline, a 3 px glyph, a
+//! 24 px moon rim — wears `mid()`, the gradient's OWN middle colour. It is the
+//! same ink at a size where a ramp is below the eye's resolution; it is not a
+//! second colour and it may never be a different green.
+//!
+//! PINNED: a change to a stop is a LAW change. `houseTest()` (below) fails with
+//! error.HouseColourDrifted if someone retunes one in passing.
+const std = @import("std");
+const c = @import("dm").c;
+
+pub const Color = struct {
+    r: u8,
+    g: u8,
+    b: u8,
+    /// 0..1 of the vertical box the pattern spans.
+    at: f64,
+};
+
+pub const TOP = [3]u8{ 0x01, 0xB1, 0x74 }; // #01B174
+pub const MID = [3]u8{ 0x01, 0x73, 0x43 }; // #017343
+pub const DEEP = [3]u8{ 0x02, 0x39, 0x22 }; // #023922
+
+pub const STOPS = [_]Color{
+    .{ .r = TOP[0], .g = TOP[1], .b = TOP[2], .at = 0.0 },
+    .{ .r = MID[0], .g = MID[1], .b = MID[2], .at = 0.5 },
+    .{ .r = DEEP[0], .g = DEEP[1], .b = DEEP[2], .at = 1.0 },
+};
+
+/// The pin. A retune is a law change and must move this number and the doc.
+pub const PINNED = "01b174/017343/023922";
+
+pub fn f(ch: u8) f64 {
+    return @as(f64, @floatFromInt(ch)) / 255.0;
+}
+
+/// The gradient's middle as a flat ink — for objects too small to show a ramp
+/// (see the module header). NOT a second colour.
+pub fn mid() [4]f64 {
+    return .{ f(MID[0]), f(MID[1]), f(MID[2]), 1.0 };
+}
+
+pub fn top() [4]f64 {
+    return .{ f(TOP[0]), f(TOP[1]), f(TOP[2]), 1.0 };
+}
+
+pub fn deep() [4]f64 {
+    return .{ f(DEEP[0]), f(DEEP[1]), f(DEEP[2]), 1.0 };
+}
+
+/// The gradient's colour at `t` (0 = top, 1 = deep), linear between the sampled
+/// stops. ONE interpolator: the graded-ink compositors (the marks) read this, so
+/// a mark can never carry a ramp the law does not have.
+pub fn inkAt(t_in: f64) [3]f64 {
+    const t = std.math.clamp(t_in, 0.0, 1.0);
+    const lo = if (t < 0.5) STOPS[0] else STOPS[1];
+    const hi = if (t < 0.5) STOPS[1] else STOPS[2];
+    const a: f64 = if (t < 0.5) 0.0 else 0.5;
+    const b: f64 = if (t < 0.5) 0.5 else 1.0;
+    const u = if (b > a) (t - a) / (b - a) else 0.0;
+    return .{
+        f(lo.r) + (f(hi.r) - f(lo.r)) * u,
+        f(lo.g) + (f(hi.g) - f(lo.g)) * u,
+        f(lo.b) + (f(hi.b) - f(lo.b)) * u,
+    };
+}
+
+/// Make the HOUSE GRADIENT the cairo source: vertical, from `y0` (bright) to
+/// `y1` (deep), in the CURRENT user space. The caller strokes, fills or masks
+/// with it. `alpha` is baked into every stop so one call carries the seat's
+/// weight (a peek is composited weaker than a landing mark).
+pub fn sourceInto(cr: *c.cairo_t, y0: f64, y1: f64, alpha: f64) void {
+    const p = c.cairo_pattern_create_linear(0.0, y0, 0.0, y1);
+    for (STOPS) |s| {
+        c.cairo_pattern_add_color_stop_rgba(p, s.at, f(s.r), f(s.g), f(s.b), alpha);
+    }
+    _ = c.cairo_set_source(cr, p);
+    c.cairo_pattern_destroy(p);
+}
+
+/// THE BARS RUN THE OTHER WAY (Barticus 2026-12-07): "the actual gradient on the
+/// 'bars' NOT the pills ... but the bars themselves would look better with the
+/// lighter gradient on the bottom 'like an underline feature without one' & keep
+/// the pills with the light color at the top as a contrast". Same stops, same
+/// law, mirrored — the bright TOP lands at the bar's FOOT. Pills, buttons and the
+/// KSD/KTV marks keep `sourceInto` (top-lighter).
+pub fn sourceIntoFlipped(cr: *c.cairo_t, y0: f64, y1: f64, alpha: f64) void {
+    sourceInto(cr, y1, y0, alpha);
+}
+
+/// Draw ANY shape in the gradient: paint it into a group with the caller's own
+/// painter (whatever colours it likes), then composite that group through the
+/// gradient. This is what lets a painter that only knows a flat `[4]f64` wear
+/// the signature without a second colour scheme — the shape becomes the mask.
+///
+///   house.graded(cr, y0, y1, alpha, ctx, paintThing);
+pub fn graded(
+    cr: *c.cairo_t,
+    y0: f64,
+    y1: f64,
+    alpha: f64,
+    ctx: anytype,
+    comptime paintThing: fn (@TypeOf(ctx), *c.cairo_t) void,
+) void {
+    c.cairo_push_group(cr);
+    paintThing(ctx, cr);
+    c.cairo_pop_group_to_source(cr);
+    const p = c.cairo_pattern_create_linear(0.0, y0, 0.0, y1);
+    for (STOPS) |s| {
+        c.cairo_pattern_add_color_stop_rgba(p, s.at, f(s.r), f(s.g), f(s.b), alpha);
+    }
+    c.cairo_mask(cr, p);
+    c.cairo_pattern_destroy(p);
+}
+
+/// The law's own guard: the stops are the sampled three. A future session that
+/// "tidies" a hex here fails this and has to go and read the doc.
+pub fn houseTest() !void {
+    if (STOPS.len != 3) return error.HouseColourDrifted;
+    if (STOPS[0].r != 0x01 or STOPS[0].g != 0xB1 or STOPS[0].b != 0x74) return error.HouseColourDrifted;
+    if (STOPS[1].r != 0x01 or STOPS[1].g != 0x73 or STOPS[1].b != 0x43) return error.HouseColourDrifted;
+    if (STOPS[2].r != 0x02 or STOPS[2].g != 0x39 or STOPS[2].b != 0x22) return error.HouseColourDrifted;
+    if (STOPS[0].at != 0.0 or STOPS[2].at != 1.0) return error.HouseColourDrifted;
+}

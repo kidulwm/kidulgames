@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! kcontrols.zig — THE KCONTROLS STAGE, geometry only, lifted from kmedia's player
+//! (`kmedia/src/player/Player.zig`, the Kcontrols namespace) so a game surface can lay its
+//! controls out with the SAME arithmetic the media player proved. Barticus, 2026-12-10:
+//! "use the exact code for the slots & banners & CFC'd bar & background for the CFC'd
+//! controls ... use what we already have, as it suits the system & we know it works".
+//!
+//! This file carries NO cairo and NO state: it is numbers, so `zig test` proves the whole
+//! stage on a laptop with no display. A painter that wants the glass imports these rects.
+//!
+//! THE COLUMN, top to bottom: `banner` (the ride label's seat — in a game it carries the
+//! BETTING VALUE) · slot 0 · THE CFC'd BAR (slot 1, the usersBar's own seat) · slot 2.
+//! The roller keeps its footprint for ever: bars scroll through it, the bed never moves.
+//!
+//! THE MIDDLE PILL IS THE ONLY ROUND ONE (Barticus, 2026-12-10): "the middle pill -> make it
+//! the exact same width/length as all the pills are BUT make it a roundPillsCircumference ...
+//! its just another middle pill in the pillsBar -> its just round on the middle pill ONLY".
+//! So the SPIN cell owns a FULL seat — the same width as every other pill — and the disc
+//! inside it is `BAR_H` across, tangent to the bar's edges: a stadium whose w == h IS a
+//! circle, so `pill_skin.focusGlow` and the one-hairline law apply to it unchanged.
+
+const std = @import("std");
+
+/// House TRACK HEIGHT — one number, every bar in the system.
+pub const BAR_H: f64 = 80.0;
+/// A pill is 280 wide at the floor (styles, THE PILL); a bar spreads to `w x 0.80`.
+pub const PILL_W: f64 = 280.0;
+/// The roller's own gap, so one movement = one face.
+pub const ROLLER_GAP: f64 = 16.0;
+/// The CFC'd bar to its neighbours: the ONE gap a bigger neighbour may not eat.
+pub const STAGE_AIR: f64 = 60.0;
+/// A neighbour face is 15/16 of the CFC'd bar (75 px), growing OUTWARD, never inward.
+pub const SLOT_MINOR_H: f64 = BAR_H * 0.9375;
+/// The slab is a little bigger than the roller at both ends, so the banner has headroom.
+pub const BED_PAD: f64 = STAGE_AIR;
+
+pub const Rect = struct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+
+    pub fn centreX(self: Rect) f64 {
+        return self.x + self.w / 2.0;
+    }
+    pub fn centreOf(self: Rect) [2]f64 {
+        return .{ self.x + self.w / 2.0, self.y + self.h / 2.0 };
+    }
+};
+
+pub const Slot = Rect;
+pub const Bed = struct { y0: f64, y1: f64 };
+
+pub fn slotPitch() f64 {
+    return BAR_H + ROLLER_GAP;
+}
+
+pub fn slotH(i: u8) f64 {
+    return if (i == 1) BAR_H else SLOT_MINOR_H;
+}
+
+/// The stage, three fixed slots, the CFC'd bar dead centre of the height.
+pub fn slotRect(i: u8, w: f64, h: f64) Slot {
+    const sh = slotH(i);
+    const bar_top = (h - BAR_H) / 2.0;
+    const bar_bot = bar_top + BAR_H;
+    return switch (i) {
+        0 => .{ .x = 0.0, .y = bar_top - STAGE_AIR - sh, .w = w, .h = sh },
+        2 => .{ .x = 0.0, .y = bar_bot + STAGE_AIR, .w = w, .h = sh },
+        else => .{ .x = 0.0, .y = bar_top, .w = w, .h = sh },
+    };
+}
+
+/// The bed is the roller's SILHOUETTE, with BED_PAD of air at both ends.
+pub fn stageBed(h: f64) Bed {
+    const s0 = slotRect(0, 0.0, h);
+    const s2 = slotRect(2, 0.0, h);
+    return .{ .y0 = s0.y - BED_PAD, .y1 = s2.y + s2.h + BED_PAD };
+}
+
+/// Row 0 is the transport (the usersBar's own arithmetic); every other row is n pills long.
+pub fn barLength(row: u8, n: u8, w: f64) f64 {
+    return if (row == 0)
+        @max(5.0 * PILL_W, 0.80 * w)
+    else
+        @as(f64, @floatFromInt(n)) * PILL_W;
+}
+
+pub fn barRectAt(row: u8, slot: u8, n: u8, w: f64, h: f64) Rect {
+    const len = barLength(row, n, w);
+    const sr = slotRect(slot, w, h);
+    return .{ .x = (w - len) / 2.0, .y = sr.y, .w = len, .h = sr.h };
+}
+
+pub fn barRect(row: u8, n: u8, w: f64, h: f64) Rect {
+    return barRectAt(row, row, n, w, h);
+}
+
+/// The nth of n equal cells — no inset, no gap: the CFC seat owns the whole cell.
+pub fn cellRect(bar: Rect, i: u8, n: u8) Rect {
+    const cw = bar.w / @as(f64, @floatFromInt(@max(n, 1)));
+    return .{ .x = bar.x + @as(f64, @floatFromInt(i)) * cw, .y = bar.y, .w = cw, .h = bar.h };
+}
+
+/// THE DISC. The middle cell keeps a full pill's WIDTH; the disc is BAR_H across, centred
+/// in that cell and tangent to the bar's top and bottom edges — so it reads as "another
+/// pill, just round" rather than as a button bolted on. `w == h` IS a circle in cairo.
+pub fn discRect(bar: Rect, i: u8, n: u8) Rect {
+    const cell = cellRect(bar, i, n);
+    const d = BAR_H;
+    return .{ .x = cell.centreX() - d / 2.0, .y = bar.y + (bar.h - d) / 2.0, .w = d, .h = d };
+}
+
+/// THE BANNER — the ride label's seat, `STAGE_AIR` above the bar's top edge, and in a game
+/// it carries the BETTING VALUE. Its height is one pill's, so the banner and the bar read as
+/// one stack.
+pub fn bannerRect(bar: Rect) Rect {
+    return .{ .x = bar.x, .y = bar.y - STAGE_AIR - BAR_H, .w = bar.w, .h = BAR_H };
+}
+
+// ---------------------------------------------------------------------------
+// proofs
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "the stage is the media player's own octagon-roller arithmetic" {
+    try testing.expectEqual(@as(f64, 96), slotPitch());
+    try testing.expectEqual(@as(f64, 80), slotH(1));
+    try testing.expectEqual(@as(f64, 75), slotH(0));
+    try testing.expectEqual(@as(f64, 75), slotH(2));
+
+    const h: f64 = 1080;
+    const s1 = slotRect(1, 1920, h);
+    try testing.expectEqual(@as(f64, (h - BAR_H) / 2.0), s1.y); // the CFC bar, dead centre
+    const s0 = slotRect(0, 1920, h);
+    try testing.expectEqual(s1.y - STAGE_AIR - 75, s0.y);
+    const s2 = slotRect(2, 1920, h);
+    try testing.expectEqual(s1.y + BAR_H + STAGE_AIR, s2.y);
+
+    const bed = stageBed(h);
+    try testing.expectEqual(s0.y - BED_PAD, bed.y0);
+    try testing.expectEqual(s2.y + s2.h + BED_PAD, bed.y1);
+}
+
+test "the transport bar is a usersBar copy: max(5 x 280, 0.80 W), centred" {
+    const w: f64 = 1920;
+    const h: f64 = 1080;
+    const b = barRectAt(0, 1, 5, w, h);
+    try testing.expectEqual(@as(f64, 1536), b.w);
+    try testing.expectEqual(@as(f64, (w - 1536) / 2.0), b.x);
+    try testing.expectEqual(w / 2.0, b.centreX());
+    // a narrow panel still keeps five pills worth of bar
+    try testing.expectEqual(@as(f64, 1400), barLength(0, 5, 1750));
+    // an action row is n pills long, never a screen fraction
+    try testing.expectEqual(@as(f64, 840), barLength(1, 3, w));
+}
+
+test "five equal seats, and the middle one is a DISC of the bar's own height" {
+    const w: f64 = 1920;
+    const h: f64 = 1080;
+    // a row's rect in a GIVEN slot: the CFC'd bar is the one landed in slot 1. `barRect` puts
+    // a row in its OWN slot, which is the neighbour face — the window scrolls, the bed does not.
+    const b = barRectAt(0, 1, 5, w, h);
+    try testing.expectEqual(@as(f64, BAR_H), b.h); // slot 1 is the full face
+
+    const c0 = cellRect(b, 0, 5);
+    const c2 = cellRect(b, 2, 5);
+    const c4 = cellRect(b, 4, 5);
+    try testing.expectEqual(c0.w, c2.w); // every seat the same width
+    try testing.expectEqual(c0.w, c4.w);
+    try testing.expectEqual(b.w, c0.w * 5.0);
+    try testing.expectEqual(b.centreX(), c2.centreX()); // the middle seat is the glass's centre
+
+    const d = discRect(b, 2, 5);
+    try testing.expectEqual(@as(f64, BAR_H), d.w); // round: w == h IS a circle
+    try testing.expectEqual(d.w, d.h);
+    try testing.expectEqual(c2.centreX(), d.centreX()); // centred in a FULL pill's seat
+    try testing.expectEqual(b.y, d.y); // tangent to the bar's own edges
+    try testing.expectEqual(b.y + b.h, d.y + d.h);
+    // and it is a pill's seat, not a narrow button: the seat is nearly four discs wide
+    try testing.expect(c2.w > 3.0 * d.w);
+}
+
+test "the banner is the betting value's seat, one stage-air above the bar" {
+    const b = barRectAt(0, 1, 5, 1920, 1080);
+    const banner = bannerRect(b);
+    try testing.expectEqual(b.x, banner.x);
+    try testing.expectEqual(b.w, banner.w);
+    try testing.expectEqual(@as(f64, BAR_H), banner.h);
+    try testing.expectEqual(b.y - STAGE_AIR, banner.y + banner.h);
+}

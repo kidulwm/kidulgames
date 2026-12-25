@@ -1,0 +1,200 @@
+//! THE REEF — the VENI VIDI VICI feature, MATHS.md §M5 and §M6.
+//!
+//! Trigger: 3+ scatters anywhere on reels 1-4 (M5).
+//! Announcement: three words, one per beat. Then, on every free game, cards are
+//! dealt: a card standing for reel 2 adds 3, reel 3 adds 4, reel 4 adds 5 to ONE
+//! RUNNING TOTAL that starts at 1 and stops at 15 (FEATURES 10.3a, ruled
+//! 2026-12-19). The number painted on the card is that total; it multiplies that
+//! game's win and every game after it. The retired fixed ladder (2-3-4-5, own win
+//! only) is gone — MATHS.md M5 was amended by the same ruling.
+//! Free games use the same strips and paytable (M6.1); scatters still pay
+//! inside the feature but it does not re-trigger (M6.2); capped at 20 (M6.3).
+//!
+//! Pure: no clock, no allocator, no I/O.
+
+const std = @import("std");
+const strips = @import("strips.kig");
+const paytable = @import("paytable.kig");
+const evaluator = @import("evaluator.kig");
+const rng_mod = @import("rng.kig");
+
+pub const MAX_GAMES = paytable.MAX_FREE_GAMES;
+
+pub const State = enum {
+    idle,
+    announcing, // the three words
+    playing, // dealing cards and spinning free games
+    done,
+};
+
+pub const WORDS = [3][]const u8{ "VENI", "VIDI", "VICI" };
+
+pub const GameResult = struct {
+    game: u8,
+    mult: u32, // THE RUNNING TOTAL after this game's cards: the number on the card
+    cards: u8, // how many cards turned this game (0-3)
+    act: bool, // a card turned, so the world's extra act fires (FEATURES 10.3b)
+    base_win: u64, // the free game's own line+scatter win
+    win: u64, // base_win * mult
+    grid: strips.Grid,
+};
+
+pub const Result = struct {
+    triggered: bool = false,
+    scatter_count: u8 = 0,
+    games: u8 = 0,
+    total: u64 = 0,
+    n_detail: u8 = 0,
+    detail: [MAX_GAMES]GameResult = undefined,
+
+    pub fn spins(self: *const Result) []const GameResult {
+        return self.detail[0..self.n_detail];
+    }
+
+    /// The total the feature finished on — the number the player keeps looking at.
+    pub fn finalMult(self: *const Result) u32 {
+        if (self.n_detail == 0) return paytable.MULT_START;
+        return self.detail[self.n_detail - 1].mult;
+    }
+};
+
+/// Play the feature for a triggering spin. `rng` is advanced once per free
+/// game (five stops each), which keeps the session reproducible from its seed.
+pub fn play(scatter_count: u8, rng: *rng_mod.Rng) Result {
+    var res = Result{ .scatter_count = scatter_count };
+    const games = paytable.freeGames(scatter_count);
+    if (games == 0) return res;
+
+    res.triggered = true;
+    res.games = games;
+
+    var mult: u32 = paytable.MULT_START;
+    var g: u8 = 1;
+    while (g <= games) : (g += 1) {
+        var stops: [strips.REELS]u8 = undefined;
+        for (&stops) |*st| st.* = rng.stop();
+        const grid = strips.gridFromStops(stops);
+        const ev = evaluator.evaluate(grid);
+
+        // THE CARDS ARE DEALT ON THEIR OWN ROLLS, three seats, one in nineteen each, so a seed
+        // still reproduces the whole round (MATHS M9). Dealing before the win is settled is what
+        // makes the card the feature's number: the card that lands THIS game multiplies THIS game.
+        var dealt: [3]bool = undefined;
+        var ncards: u8 = 0;
+        for (&dealt) |*d| {
+            d.* = rng.below(paytable.CARD_ONE_IN) == 0;
+            if (d.*) ncards += 1;
+        }
+        mult = paytable.applyCards(mult, dealt);
+        const win: u64 = ev.total * mult;
+
+        res.detail[res.n_detail] = .{
+            .game = g,
+            .mult = mult,
+            .cards = ncards,
+            .act = ncards > 0,
+            .base_win = ev.total,
+            .win = win,
+            .grid = grid,
+        };
+        res.n_detail += 1;
+        res.total += win;
+    }
+    return res;
+}
+
+/// The announcement as a state machine: idle -> announcing (one word per beat)
+/// -> playing -> done. "Beats" are supplied by the caller (W2 owns timing);
+/// this module only owns the ORDER, which is the part the maths cares about.
+pub fn advance(state: State, beats: u8) State {
+    return switch (state) {
+        .idle => if (beats > 0) .announcing else .idle,
+        .announcing => if (beats >= 3) .playing else .announcing,
+        .playing => .done,
+        .done => .done,
+    };
+}
+
+/// The word shown on a given beat of the announcement (1-based). Beat 4+ has
+/// no word: the words are exactly three.
+pub fn word(beat: u8) ?[]const u8 {
+    if (beat >= 1 and beat <= 3) return WORDS[beat - 1];
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+
+test "trigger sizes map to 10/15/20 games" {
+    try std.testing.expectEqual(@as(u8, 10), paytable.freeGames(3));
+    try std.testing.expectEqual(@as(u8, 15), paytable.freeGames(4));
+    try std.testing.expectEqual(@as(u8, 20), paytable.freeGames(5));
+}
+
+test "feature with 2 scatters does nothing" {
+    var r = rng_mod.Rng.init(7);
+    const res = play(2, &r);
+    try std.testing.expect(!res.triggered);
+    try std.testing.expectEqual(@as(u64, 0), res.total);
+    try std.testing.expectEqual(@as(u8, 0), res.n_detail);
+}
+
+test "feature plays exactly G games, and the card's total only ever climbs" {
+    var r = rng_mod.Rng.init(11);
+    const res = play(4, &r);
+    try std.testing.expectEqual(@as(u8, 15), res.games);
+    try std.testing.expectEqual(@as(u8, 15), res.n_detail);
+    var sum: u64 = 0;
+    var prev: u32 = paytable.MULT_START;
+    var cards: u32 = 0;
+    for (res.spins()) |g| {
+        try std.testing.expectEqual(g.base_win * g.mult, g.win);
+        // THE RUNNING TOTAL: never falls, never passes the cap, and moves ONLY on a card
+        try std.testing.expect(g.mult >= prev);
+        try std.testing.expect(g.mult <= paytable.MULT_CAP);
+        try std.testing.expectEqual(g.cards > 0, g.act);
+        if (g.cards == 0) try std.testing.expectEqual(prev, g.mult);
+        prev = g.mult;
+        cards += g.cards;
+        sum += g.win;
+    }
+    try std.testing.expectEqual(sum, res.total);
+    try std.testing.expectEqual(prev, res.finalMult());
+    // the act fires exactly on the games that turned a card, never otherwise
+    try std.testing.expect(cards <= 3 * 15);
+}
+
+test "a card is dealt about one game in six, and the mean holds the certificate" {
+    // 1 in 19 per seat, three seats: 3/19 of games carry a card. Sampled over the real play(),
+    // so this proves the DEAL rate and the LADDER together rather than the arithmetic alone.
+    var r = rng_mod.Rng.init(20261219);
+    const trials = 3000;
+    var games: u32 = 0;
+    var act_games: u32 = 0;
+    var mult_sum: f64 = 0;
+    for (0..trials) |_| {
+        const res = play(3, &r); // 10 games
+        for (res.spins()) |g| {
+            games += 1;
+            if (g.act) act_games += 1;
+            mult_sum += @as(f64, @floatFromInt(g.mult));
+        }
+    }
+    const rate = @as(f64, @floatFromInt(act_games)) / @as(f64, @floatFromInt(games));
+    const want = 3.0 / @as(f64, @floatFromInt(paytable.CARD_ONE_IN));
+    try std.testing.expectApproxEqAbs(want, rate, 0.02);
+    const mean = mult_sum / @as(f64, @floatFromInt(games));
+    try std.testing.expectApproxEqAbs(paytable.meanMultiplier(10), mean, 0.15);
+}
+
+test "announcement is three words then the cards" {
+    try std.testing.expectEqualStrings("VENI", word(1).?);
+    try std.testing.expectEqualStrings("VIDI", word(2).?);
+    try std.testing.expectEqualStrings("VICI", word(3).?);
+    try std.testing.expect(word(4) == null);
+
+    try std.testing.expectEqual(State.idle, advance(.idle, 0));
+    try std.testing.expectEqual(State.announcing, advance(.idle, 1));
+    try std.testing.expectEqual(State.announcing, advance(.announcing, 2));
+    try std.testing.expectEqual(State.playing, advance(.announcing, 3));
+    try std.testing.expectEqual(State.done, advance(.playing, 0));
+}

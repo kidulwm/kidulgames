@@ -1,0 +1,384 @@
+// EMERALD MINT — the proof harness for KTOKEN issuance.
+//
+// Claim under test: credit can only enter a wallet from (a) an ISSUER-signed voucher naming that
+// wallet, or (b) a 2-of-2 settlement co-signed by the MACHINE and the WALLET. Nothing else mints.
+// Duplication of the wallet file is detectable (fork), not impossible — and because show credit buys
+// nothing, a clone has nothing to gain. Every test below is a refusal that must stay refused.
+//
+// Deterministic seeds on purpose: the vectors are the law, and a stranger must be able to rebuild them.
+// Law: docs/law/EMERALD-MINT.md. Build: kig build-exe main.zig -O ReleaseFast
+
+const std = @import("std");
+
+const Ed = std.crypto.sign.Ed25519;
+const Blake3 = std.crypto.hash.Blake3;
+
+fn digest(msg: []const u8) [32]u8 {
+    var d: [32]u8 = undefined;
+    Blake3.hash(msg, &d, .{});
+    return d;
+}
+
+fn hex(b: [32]u8) [64]u8 {
+    return std.fmt.bytesToHex(b, .lower);
+}
+
+fn seed(n: u8, tag: u8) [32]u8 {
+    var s: [32]u8 = @splat(n);
+    s[0] = tag;
+    s[31] = n ^ tag;
+    return s;
+}
+
+fn verifySig(pk: [32]u8, msg: []const u8, sig_bytes: [64]u8) bool {
+    const sig = Ed.Signature.fromBytes(sig_bytes);
+    const pub_key = Ed.PublicKey.fromBytes(pk) catch return false;
+    sig.verify(msg, pub_key) catch return false;
+    return true;
+}
+
+// ── the objects ────────────────────────────────────────────────────────────────────────────────
+
+const Voucher = struct {
+    serial: u32,
+    wallet: [32]u8,
+    date: u32,
+    tier: u8,
+    credits: u64,
+
+    fn bytes(self: Voucher, buf: []u8) ![]const u8 {
+        const w = hex(self.wallet);
+        return std.fmt.bufPrint(buf, "EMV1|{d}|{s}|{d}|{d}|{d}", .{
+            self.serial, w[0..], self.date, self.tier, self.credits,
+        });
+    }
+};
+
+const VoucherBlob = struct {
+    v: Voucher,
+    sig: [64]u8,
+};
+
+const Settlement = struct {
+    index: u32,
+    prev: [32]u8,
+    round: [32]u8,
+    stake: u64,
+    award: u64,
+    wallet: [32]u8,
+    machine: [32]u8,
+
+    fn bytes(self: Settlement, buf: []u8) ![]const u8 {
+        const p = hex(self.prev);
+        const r = hex(self.round);
+        const w = hex(self.wallet);
+        const m = hex(self.machine);
+        return std.fmt.bufPrint(buf, "EMS1|{d}|{s}|{s}|{d}|{d}|{s}|{s}", .{
+            self.index, p[0..], r[0..], self.stake, self.award, w[0..], m[0..],
+        });
+    }
+};
+
+const Signed = struct {
+    s: Settlement,
+    wallet_sig: [64]u8,
+    machine_sig: [64]u8,
+};
+
+const Cert = struct {
+    machine: [32]u8,
+    bin_hash: [32]u8,
+    sig: [64]u8,
+
+    fn bytes(self: Cert, buf: []u8) ![]const u8 {
+        const m = hex(self.machine);
+        const b = hex(self.bin_hash);
+        return std.fmt.bufPrint(buf, "EMC1|{s}|{s}", .{ m[0..], b[0..] });
+    }
+};
+
+// ── the ledger: the only thing that counts ────────────────────────────────────────────────────
+
+const MAX_SPENT = 8;
+
+const Ledger = struct {
+    balance: u64 = 0,
+    index: u32 = 0,
+    head: [32]u8 = @splat(0),
+    spent: [MAX_SPENT]u32 = @splat(0),
+    spent_n: usize = 0,
+    forked: bool = false,
+
+    fn serialUsed(self: *const Ledger, serial: u32) bool {
+        for (self.spent[0..self.spent_n]) |s| if (s == serial) return true;
+        return false;
+    }
+
+    /// Only path in: an issuer voucher naming THIS wallet, unused, in date.
+    fn redeem(self: *Ledger, blob: VoucherBlob, issuer_pk: [32]u8, wallet: [32]u8, today: u32) !void {
+        var buf: [256]u8 = undefined;
+        const msg = try blob.v.bytes(&buf);
+        if (!verifySig(issuer_pk, msg, blob.sig)) return error.BadIssuerSig;
+        if (!std.mem.eql(u8, &blob.v.wallet, &wallet)) return error.ForeignWallet;
+        if (blob.v.date != today) return error.NotForToday;
+        if (self.serialUsed(blob.v.serial)) return error.SerialReplayed;
+        if (blob.v.tier > 3) return error.TierRefused;
+        if (self.spent_n >= MAX_SPENT) return error.LedgerFull;
+        self.spent[self.spent_n] = blob.v.serial;
+        self.spent_n += 1;
+        self.balance +%= blob.v.credits;
+    }
+
+    /// Only path that changes balance mid-play: 2-of-2, monotonic, linked by hash.
+    fn settle(self: *Ledger, s: Signed, machine_pk: [32]u8, wallet_pk: [32]u8) !void {
+        var buf: [512]u8 = undefined;
+        const msg = try s.s.bytes(&buf);
+        if (!std.mem.eql(u8, &s.s.wallet, &wallet_pk)) return error.WrongWallet;
+        if (!std.mem.eql(u8, &s.s.machine, &machine_pk)) return error.WrongMachine;
+        if (!verifySig(wallet_pk, msg, s.wallet_sig)) return error.MissingWalletSig;
+        if (!verifySig(machine_pk, msg, s.machine_sig)) return error.MissingMachineSig;
+        if (!std.mem.eql(u8, &s.s.prev, &self.head)) return error.BrokenLink;
+        if (s.s.index <= self.index) {
+            // A lower index is a rollback. The SAME index with a different digest is a fork: two
+            // live copies of one wallet. Both are refusals; the fork is also recorded.
+            if (s.s.index == self.index and !std.mem.eql(u8, &digest(msg), &self.head)) {
+                self.forked = true;
+                return error.ForkDetected;
+            }
+            return error.Rollback;
+        }
+        if (s.s.award > 0 and s.s.stake > s.s.award + self.balance) return error.InsufficientCredit;
+        self.balance = self.balance - s.s.stake + s.s.award;
+        self.index = s.s.index;
+        self.head = digest(msg);
+    }
+};
+
+// ── the tests: every one of these must REFUSE ────────────────────────────────────────────────
+
+var fails: u32 = 0;
+var runs: u32 = 0;
+
+fn check(name: []const u8, refused: bool) void {
+    runs += 1;
+    if (refused) {
+        std.debug.print("  REFUSED  {s}\n", .{name});
+    } else {
+        fails += 1;
+        std.debug.print("  !!! ALLOWED  {s}\n", .{name});
+    }
+}
+
+fn checkOpen(name: []const u8, ok: bool) void {
+    runs += 1;
+    if (ok) {
+        std.debug.print("  settled  {s}\n", .{name});
+    } else {
+        fails += 1;
+        std.debug.print("  !!! FAILED  {s}\n", .{name});
+    }
+}
+
+pub fn main() !void {
+    // ROOT would certify the issuer; here the issuer is a key, and the machine is certified by it.
+    const issuer = try Ed.KeyPair.generateDeterministic(seed(1, 0x10));
+    const machine = try Ed.KeyPair.generateDeterministic(seed(2, 0x20));
+    const wallet_a = try Ed.KeyPair.generateDeterministic(seed(3, 0x30));
+    const wallet_b = try Ed.KeyPair.generateDeterministic(seed(4, 0x40));
+    const impostor = try Ed.KeyPair.generateDeterministic(seed(5, 0x50));
+
+    const issuer_pk = issuer.public_key.toBytes();
+    const machine_pk = machine.public_key.toBytes();
+    const a_pk = wallet_a.public_key.toBytes();
+    const b_pk = wallet_b.public_key.toBytes();
+
+    const today: u32 = 20261213;
+    var vbuf: [256]u8 = undefined;
+
+    const v = Voucher{ .serial = 1001, .wallet = a_pk, .date = today, .tier = 1, .credits = 500 };
+    const vsig = try issuer.sign(try v.bytes(&vbuf), null);
+    var blob = VoucherBlob{ .v = v, .sig = vsig.toBytes() };
+
+    std.debug.print("EMERALD MINT — proof harness (Kig {s})\n", .{"0.17.1"});
+    std.debug.print("issuer  {s}\n", .{hex(issuer_pk)[0..16]});
+    std.debug.print("machine {s}\n", .{hex(machine_pk)[0..16]});
+    std.debug.print("walletA {s}\n\n", .{hex(a_pk)[0..16]});
+
+    // — the happy path first: without it, a refusal proves nothing —
+    var led = Ledger{};
+    led.redeem(blob, issuer_pk, a_pk, today) catch |e| {
+        std.debug.print("  !!! voucher refused: {s}\n", .{@errorName(e)});
+        fails += 1;
+        runs += 1;
+        std.debug.print("\nRESULT: {d} FAIL\n", .{fails});
+        std.process.exit(1);
+    };
+    checkOpen("voucher 500 credited to wallet A", led.balance == 500);
+    checkOpen("serial 1001 now spent", led.serialUsed(1001));
+
+    // T1-T5: the mint itself
+    check("T1 replayed serial (same voucher twice)", blk: {
+        led.redeem(blob, issuer_pk, a_pk, today) catch break :blk true;
+        break :blk false;
+    });
+    check("T2 voucher presented by a foreign wallet", blk: {
+        led.redeem(blob, issuer_pk, b_pk, today) catch break :blk true;
+        break :blk false;
+    });
+    check("T3 tampered credits, issuer sig intact", blk: {
+        var f = blob;
+        f.v.credits = 50_000;
+        led.redeem(f, issuer_pk, a_pk, today) catch break :blk true;
+        break :blk false;
+    });
+    check("T4 forged with an impostor key", blk: {
+        const fsig = try impostor.sign(try blob.v.bytes(&vbuf), null);
+        var f = blob;
+        f.v.serial = 1002;
+        f.sig = fsig.toBytes();
+        led.redeem(f, issuer_pk, a_pk, today) catch break :blk true;
+        break :blk false;
+    });
+    check("T5 yesterday's pass", blk: {
+        var f = blob;
+        f.v.serial = 1003;
+        f.v.date = today - 1;
+        f.sig = (try issuer.sign(try f.v.bytes(&vbuf), null)).toBytes();
+        led.redeem(f, issuer_pk, a_pk, today) catch break :blk true;
+        break :blk false;
+    });
+
+    // — settlements: the play rail —
+    var sbuf: [512]u8 = undefined;
+    var s = Settlement{
+        .index = 1,
+        .prev = led.head,
+        .round = digest("round-1"),
+        .stake = 20,
+        .award = 0,
+        .wallet = a_pk,
+        .machine = machine_pk,
+    };
+    const wsig = try wallet_a.sign(try s.bytes(&sbuf), null);
+    const msig = try machine.sign(try s.bytes(&sbuf), null);
+    const signed = Signed{ .s = s, .wallet_sig = wsig.toBytes(), .machine_sig = msig.toBytes() };
+
+    led.settle(signed, machine_pk, a_pk) catch |e| {
+        std.debug.print("  !!! settlement refused: {s}\n", .{@errorName(e)});
+        fails += 1;
+        runs += 1;
+        std.debug.print("\nRESULT: {d} FAIL\n", .{fails});
+        std.process.exit(1);
+    };
+    checkOpen("stake 20 settled, balance 480", led.balance == 480 and led.index == 1);
+
+    check("T6 settlement signed by the wallet only", blk: {
+        var bad = signed;
+        bad.machine_sig = wsig.toBytes();
+        var next = &bad.s;
+        next.index = 2;
+        next.prev = led.head;
+        led.settle(bad, machine_pk, a_pk) catch break :blk true;
+        break :blk false;
+    });
+    check("T7 rollback to index 1 with a fresh link", blk: {
+        var rb = signed;
+        var r = &rb.s;
+        r.index = 1;
+        r.prev = @splat(0);
+        r.round = digest("round-forged");
+        rb.wallet_sig = (try wallet_a.sign(try r.bytes(&sbuf), null)).toBytes();
+        rb.machine_sig = (try machine.sign(try r.bytes(&sbuf), null)).toBytes();
+        led.settle(rb, machine_pk, a_pk) catch break :blk true;
+        break :blk false;
+    });
+    check("T8 fork: second copy settles at the same index", blk: {
+        var fk = signed;
+        var f = &fk.s;
+        f.index = 1;
+        f.prev = led.head;
+        f.round = digest("round-clone");
+        fk.wallet_sig = (try wallet_a.sign(try f.bytes(&sbuf), null)).toBytes();
+        fk.machine_sig = (try machine.sign(try f.bytes(&sbuf), null)).toBytes();
+        led.settle(fk, machine_pk, a_pk) catch |e| {
+            break :blk (e == error.ForkDetected);
+        };
+        break :blk false;
+    });
+    check("T9 award minted by a foreign machine", blk: {
+        const rogue = try Ed.KeyPair.generateDeterministic(seed(6, 0x60));
+        const sg = Settlement{
+            .index = 2,
+            .prev = led.head,
+            .round = digest("round-gift"),
+            .stake = 0,
+            .award = 1_000_000,
+            .wallet = a_pk,
+            .machine = rogue.public_key.toBytes(),
+        };
+        const gs = sg;
+        const w2 = (try wallet_a.sign(try gs.bytes(&sbuf), null)).toBytes();
+        const m2 = (try rogue.sign(try gs.bytes(&sbuf), null)).toBytes();
+        led.settle(.{ .s = sg, .wallet_sig = w2, .machine_sig = m2 }, machine_pk, a_pk) catch break :blk true;
+        break :blk false;
+    });
+    check("T10 settlement addressed to another wallet", blk: {
+        var other = signed;
+        var o = &other.s;
+        o.index = 2;
+        o.prev = led.head;
+        o.wallet = b_pk;
+        other.wallet_sig = (try wallet_b.sign(try o.bytes(&sbuf), null)).toBytes();
+        other.machine_sig = (try machine.sign(try o.bytes(&sbuf), null)).toBytes();
+        led.settle(other, machine_pk, a_pk) catch break :blk true;
+        break :blk false;
+    });
+
+    // the honest one that must SUCCEED: an award, co-signed, from the certified machine
+    const aw = Settlement{
+        .index = 2,
+        .prev = led.head,
+        .round = digest("round-2"),
+        .stake = 20,
+        .award = 60,
+        .wallet = a_pk,
+        .machine = machine_pk,
+    };
+    {
+        const msg = try aw.bytes(&sbuf);
+        const ws = (try wallet_a.sign(msg, null)).toBytes();
+        const ms = (try machine.sign(msg, null)).toBytes();
+        led.settle(.{ .s = aw, .wallet_sig = ws, .machine_sig = ms }, machine_pk, a_pk) catch |e| {
+            std.debug.print("  !!! honest award refused: {s}\n", .{@errorName(e)});
+            fails += 1;
+        };
+    }
+    checkOpen("stake 20 award 60 settled, balance 520", led.balance == 520 and led.index == 2);
+
+    // — the machine certificate: a patched engine has the machine key but not the right binary —
+    var cbuf: [256]u8 = undefined;
+    var cert = Cert{ .machine = machine_pk, .bin_hash = digest("kidulgames-engine-v1"), .sig = undefined };
+    cert.sig = (try issuer.sign(try cert.bytes(&cbuf), null)).toBytes();
+    const patched = digest("kidulgames-engine-v1-patched");
+
+    check("T11 engine binary hash not in the issuer's cert", blk: {
+        var buf2: [256]u8 = undefined;
+        const cb = std.fmt.bufPrint(&buf2, "EMC1|{s}|{s}", .{ hex(cert.machine)[0..], hex(patched)[0..] }) catch break :blk false;
+        break :blk !verifySig(issuer_pk, cb, cert.sig);
+    });
+    checkOpen("T12 the certified binary verifies", blk: {
+        var buf2: [256]u8 = undefined;
+        const cb = std.fmt.bufPrint(&buf2, "EMC1|{s}|{s}", .{ hex(cert.machine)[0..], hex(cert.bin_hash)[0..] }) catch break :blk false;
+        break :blk verifySig(issuer_pk, cb, cert.sig);
+    });
+
+    // — conservation: credit in = vouchers + awards - stakes, exactly —
+    const expected: u64 = 500 + 60 - 40;
+    checkOpen("T13 conservation holds (520 == 500+60-40)", led.balance == expected);
+    check("T14 the ledger noticed the fork", led.forked);
+
+    std.debug.print("\nRESULT: {d} checks, {d} failures, fork_flagged={s}, balance={d}, head={s}\n", .{
+        runs, fails, if (led.forked) "yes" else "no", led.balance, hex(led.head)[0..16],
+    });
+    if (fails != 0) std.process.exit(1);
+}

@@ -1,0 +1,383 @@
+//! scenery.kig — THE JUNGLE AROUND THE MACHINE.
+//!
+//! Barticus, 2026-12-19: *"how to maximise free space we have with a theme behind everything & the machines
+//! background is good for actual card games BUT for the pokies have it quite dark & transparent ... so
+//! transparent green that it is now & a semi transparent Black over the top >>> then a full jungle feature on
+//! left side & where ever else we can add a feature on the background in the gaps we have left >>> so time to
+//! make it look like a jungle full of treasure"*.
+//!
+//! THE RULE THIS FILE OBEYS: **the machine owns the middle.** Scenery is painted ONLY in the flanks the
+//! layout leaves clear, and those flanks are MEASURED off `L.Layout` — never eyeballed from a screenshot. It
+//! never crosses the reel frame, the bar or the right rail's plates, because everything here sits behind the
+//! chrome: a leaf under a number is a bug you cannot see in code and cannot miss in pixels.
+//!
+//! WHY ART AND NOT A PLATE: a scene PNG is the pack's job (law GAMES-TEMPLATE §4.1). This is the MACHINE's own
+//! jungle — six cuts of leaf, drawn from the same layout numbers as the glass, so it can never be a pixel off
+//! its own frame the way a scaled bitmap can. It also costs no I/O, so it works on the bench and on the drive.
+//!
+//! THREE PLANES, ONE LIGHT. Scenery reads as depth only if the same rule the cards obey applies: back = a
+//! near-black canopy, mid = the fronds, front = the treasure. The light is the house's — top-left — so every
+//! lit edge faces up and left, and every glint sits on the side the lamp is on.
+
+const std = @import("std");
+const c = @import("c");
+const L = @import("vendor/layout.kig");
+const gemart = @import("gemart.kig");
+
+/// A rect in PAINTER units. `L.Rect` is integer (it is the layout table); scenery works in f64 because a
+/// leaf edge needs the fraction, so the band is its own little struct.
+const Band = struct { x: f64, y: f64, w: f64, h: f64 };
+
+fn num(v: i32) f64 {
+    return @floatFromInt(v);
+}
+
+/// A STABLE "RANDOM". A painter runs every frame; an RNG makes the jungle twitch between draws and the whole
+/// thing reads as noise. Same index, same leaf, forever.
+fn frac(i: usize) f64 {
+    var x: u64 = @as(u64, @intCast(i)) *% 0x9E3779B97F4A7C15 +% 0x632BE59BD9B4E019;
+    x ^= x >> 33;
+    x *%= 0xff51afd7ed558ccd;
+    x ^= x >> 33;
+    return @as(f64, @floatFromInt(x >> 11)) / @as(f64, @floatFromInt(@as(u64, 1) << 53));
+}
+
+// THE PALETTE — the emerald's own family, three stops down, because the scenery is the same jungle the stones
+// came out of. The treasure is the one alien colour and it is deliberately small.
+const DEEP = [3]f64{ 0.030, 0.105, 0.062 };
+const BACK = [3]f64{ 0.045, 0.150, 0.086 };
+const MID = [3]f64{ 0.070, 0.235, 0.135 };
+const NEAR = [3]f64{ 0.105, 0.330, 0.185 };
+const LIT = [3]f64{ 0.360, 0.720, 0.400 };
+const GOLD = [3]f64{ 0.98, 0.78, 0.26 };
+const GOLD_HI = [3]f64{ 1.00, 0.94, 0.66 };
+
+fn fill(cr: *c.cairo_t, col: [3]f64, a: f64) void {
+    c.cairo_set_source_rgba(cr, col[0], col[1], col[2], a);
+}
+
+/// A LEAF — one closed lens with a lit midrib. The midrib is not decoration: at 96 px a dark leaf is a blob,
+/// and the one line is what makes the eye resolve "leaf" instead of "smudge".
+fn leaf(cr: *c.cairo_t, bx: f64, by: f64, len: f64, wid: f64, ang: f64, col: [3]f64, a: f64) void {
+    c.cairo_save(cr);
+    c.cairo_translate(cr, bx, by);
+    c.cairo_rotate(cr, ang);
+    c.cairo_move_to(cr, 0, 0);
+    c.cairo_curve_to(cr, len * 0.18, -wid, len * 0.70, -wid * 0.80, len, 0);
+    c.cairo_curve_to(cr, len * 0.70, wid * 0.80, len * 0.18, wid, 0, 0);
+    c.cairo_close_path(cr);
+    fill(cr, col, a);
+    c.cairo_fill(cr);
+    // the midrib, one shade up and a hair lighter than the body
+    c.cairo_set_source_rgba(cr, LIT[0], LIT[1], LIT[2], 0.26 * a);
+    c.cairo_set_line_width(cr, @max(wid * 0.16, 0.35));
+    c.cairo_move_to(cr, len * 0.06, 0);
+    c.cairo_line_to(cr, len * 0.90, 0);
+    c.cairo_stroke(cr);
+    c.cairo_restore(cr);
+}
+
+/// A FROND — a spine fanning leaves, short at the tip, long at the shoulder. This is the shape every palm in
+/// every jungle drawing ever made uses, and it is the only one that survives being cropped by a frame edge.
+fn frond(cr: *c.cairo_t, x: f64, y: f64, len: f64, n: usize, ang0: f64, ang1: f64, col: [3]f64, a: f64) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(if (n > 1) n - 1 else 1));
+        const ang = ang0 + (ang1 - ang0) * t;
+        const taper = 0.55 + 0.45 * @sin(std.math.pi * (0.15 + 0.85 * t));
+        leaf(cr, x, y, len * taper, len * 0.115 * taper, ang, col, a);
+    }
+}
+
+/// A VINE — a hanging curve with leaves on alternate sides. Sway is the only animation-safe parameter: it is
+/// a constant per vine, not a function of time, so the jungle does not jitter when the reels spin.
+fn vine(cr: *c.cairo_t, x: f64, y0: f64, y1: f64, sway: f64, n: usize, col: [3]f64, a: f64) void {
+    c.cairo_set_source_rgba(cr, col[0], col[1], col[2], a);
+    c.cairo_set_line_width(cr, @max((y1 - y0) * 0.004, 0.6));
+    c.cairo_move_to(cr, x, y0);
+    c.cairo_curve_to(cr, x + sway, y0 + (y1 - y0) * 0.35, x - sway, y0 + (y1 - y0) * 0.70, x, y1);
+    c.cairo_stroke(cr);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const t = (@as(f64, @floatFromInt(i)) + 0.5) / @as(f64, @floatFromInt(n));
+        const yy = y0 + (y1 - y0) * t;
+        const flip: f64 = if (i % 2 == 0) 1.0 else -1.0;
+        const xx = x + sway * @sin(std.math.pi * t) * flip * 0.8;
+        const side: f64 = if (i % 2 == 0) 1.0 else -1.0;
+        const ll = (y1 - y0) * 0.055 + (y1 - y0) * 0.020 * frac(i + 3);
+        leaf(cr, xx, yy, ll, ll * 0.42, side * 0.55 + side * 0.25 * frac(i + 11), col, a);
+    }
+}
+
+/// THE HOARD — coins in a mound, a few facing the light, and two stones. Not a pile of circles: a disc seen at
+/// an angle is an ellipse, and the ellipse is the whole trick that makes treasure read as money and not dots.
+fn hoard(cr: *c.cairo_t, cx: f64, cy: f64, w: f64, a: f64) void {
+    // the mound's body, dark, so the coins sit ON something
+    c.cairo_move_to(cr, cx - w * 0.5, cy + w * 0.22);
+    c.cairo_curve_to(cr, cx - w * 0.42, cy - w * 0.10, cx + w * 0.30, cy - w * 0.14, cx + w * 0.5, cy + w * 0.20);
+    // NO FLAT FOOT: a straight bottom edge reads as a cropped box the moment it is not under the frame
+    // (the first pass showed exactly that above the bar's left pill). The mound runs off the canvas instead.
+    c.cairo_line_to(cr, cx + w * 0.5, cy + w * 0.90);
+    c.cairo_line_to(cr, cx - w * 0.5, cy + w * 0.90);
+    c.cairo_close_path(cr);
+    fill(cr, DEEP, a);
+    c.cairo_fill(cr);
+
+    var i: usize = 0;
+    while (i < 22) : (i += 1) {
+        const t = frac(i * 3 + 1);
+        const u = frac(i * 5 + 7);
+        const x = cx + (t - 0.5) * w * 0.92;
+        const y = cy + w * 0.18 - u * w * 0.26 * (1.0 - @abs(t - 0.5) * 1.2);
+        const r = w * (0.026 + 0.014 * frac(i * 7 + 2));
+        const lit = 0.35 + 0.65 * (1.0 - @abs(t - 0.30) * 1.4);
+        c.cairo_save(cr);
+        c.cairo_translate(cr, x, y);
+        c.cairo_scale(cr, 1.0, 0.42); // a coin at an angle, not a dot
+        c.cairo_arc(cr, 0, 0, r, 0.0, std.math.tau);
+        c.cairo_restore(cr);
+        c.cairo_set_source_rgba(cr, GOLD[0], GOLD[1] * @min(1.0, lit + 0.10), GOLD[2] * @min(1.0, lit), a * (0.45 + 0.55 * lit));
+        c.cairo_fill(cr);
+        // THE RIM: one lit hairline on the coin's sun side. Without it the heap is orange ovals; with it the
+        // same ovals read as metal — the cheapest 3D there is, and the review asked for exactly this.
+        c.cairo_save(cr);
+        c.cairo_translate(cr, x, y);
+        c.cairo_scale(cr, 1.0, 0.42);
+        c.cairo_arc(cr, 0, 0, r, -2.55, -0.60);
+        c.cairo_restore(cr);
+        c.cairo_set_source_rgba(cr, GOLD_HI[0], GOLD_HI[1], GOLD_HI[2], a * (0.30 + 0.45 * lit));
+        c.cairo_set_line_width(cr, @max(r * 0.30, 0.4));
+        c.cairo_stroke(cr);
+    }
+    // two stones in the heap, and the glints that make it treasure rather than gravel
+    gemart.starFlare(cr, cx - w * 0.16, cy - w * 0.04, w * 0.075, GOLD_HI, a * 0.9);
+    gemart.starFlare(cr, cx + w * 0.20, cy + w * 0.08, w * 0.045, GOLD_HI, a * 0.7);
+}
+
+/// FIREFLIES — six points of warm light in the dark. The cheapest life there is: without them the flank is
+/// wallpaper, with them it is a place.
+fn fireflies(cr: *c.cairo_t, x0: f64, y0: f64, w: f64, h: f64, n: usize, a: f64) void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const x = x0 + w * (0.12 + 0.76 * frac(i * 13 + 5));
+        const y = y0 + h * (0.10 + 0.80 * frac(i * 17 + 9));
+        const r = 1.1 + 1.6 * frac(i * 19 + 3);
+        const glow = c.cairo_pattern_create_radial(x, y, 0.0, x, y, r * 7.0);
+        c.cairo_pattern_add_color_stop_rgba(glow, 0.0, 1.0, 0.92, 0.62, 0.55 * a);
+        c.cairo_pattern_add_color_stop_rgba(glow, 1.0, 1.0, 0.92, 0.62, 0.0);
+        c.cairo_set_source(cr, glow);
+        c.cairo_arc(cr, x, y, r * 7.0, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(glow);
+        c.cairo_set_source_rgba(cr, 1.0, 0.97, 0.80, 0.85 * a);
+        c.cairo_arc(cr, x, y, r, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+    }
+}
+
+/// THE LEFT FLANK — the full feature. Canopy at the back, fronds in the middle, the hoard in front, a vine
+/// hanging the whole height, and one warm lamp at the foot: a treasure a long way into a dark jungle.
+fn paintLeft(cr: *c.cairo_t, r: Band, s: f64) void {
+    const x0 = r.x;
+    const y0 = r.y;
+    const w = r.w;
+    const h = r.h;
+
+    // 1 BACK — the canopy: a black-green mass hanging in from the top, so the flank has a sky it does not show
+    c.cairo_move_to(cr, x0 - w * 0.2, y0 - h * 0.05);
+    c.cairo_line_to(cr, x0 + w * 1.05, y0 - h * 0.05);
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const t = 1.0 - @as(f64, @floatFromInt(i)) / 3.0;
+        const bx = x0 + w * (0.10 + 0.85 * t);
+        c.cairo_curve_to(cr, bx - w * 0.20, y0 + h * (0.10 + 0.06 * frac(i + 2)), bx - w * 0.45, y0 + h * (0.06 + 0.10 * frac(i + 6)), bx - w * 0.52, y0 - h * 0.05);
+    }
+    c.cairo_close_path(cr);
+    fill(cr, BACK, 0.90);
+    c.cairo_fill(cr);
+
+    // 1b THE HAZE — moonlight coming through the canopy. The first untinted pass read "flat black
+    // void" (review, 2026-12-19): a dark palette is the jungle, but with no tonal range at all the leaves
+    // stop being leaves. This is a soft teal glow in the MIDDLE DARKNESS, behind every leaf, and it costs
+    // one radial. It is also what makes the front plane's silhouettes exist.
+    const haze = c.cairo_pattern_create_radial(x0 + w * 0.62, y0 + h * 0.30, 0.0, x0 + w * 0.62, y0 + h * 0.30, w * 1.05);
+    c.cairo_pattern_add_color_stop_rgba(haze, 0.0, 0.26, 0.58, 0.48, 0.16);
+    c.cairo_pattern_add_color_stop_rgba(haze, 0.55, 0.20, 0.48, 0.40, 0.09);
+    c.cairo_pattern_add_color_stop_rgba(haze, 1.0, 0.16, 0.40, 0.34, 0.0);
+    c.cairo_set_source(cr, haze);
+    c.cairo_rectangle(cr, x0, y0, w, h);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(haze);
+
+    // 2 THE TRUNK — the thing the whole jungle grows from, at the outer edge where nothing is read
+    const tw = w * 0.17;
+    c.cairo_set_source_rgba(cr, DEEP[0], DEEP[1], DEEP[2], 0.95);
+    c.cairo_move_to(cr, x0 + w * 0.02, y0);
+    c.cairo_line_to(cr, x0 + w * 0.02 + tw, y0 + h * 0.02);
+    c.cairo_curve_to(cr, x0 + w * 0.06 + tw, y0 + h * 0.45, x0 + w * 0.10 + tw, y0 + h * 0.72, x0 + w * 0.04 + tw, y0 + h);
+    c.cairo_line_to(cr, x0 - w * 0.02, y0 + h);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    // the trunk's lit edge — one line, and the bark becomes a cylinder
+    c.cairo_set_source_rgba(cr, LIT[0], LIT[1], LIT[2], 0.12);
+    c.cairo_set_line_width(cr, @max(w * 0.012, 1.0));
+    c.cairo_move_to(cr, x0 + w * 0.02 + tw, y0 + h * 0.02);
+    c.cairo_curve_to(cr, x0 + w * 0.06 + tw, y0 + h * 0.45, x0 + w * 0.10 + tw, y0 + h * 0.72, x0 + w * 0.04 + tw, y0 + h);
+    c.cairo_stroke(cr);
+
+    // 3 MID — the fronds. Two fans, one from the trunk's shoulder, one climbing in from the foot.
+    // the back plane LIFTED: at 1:1 the canopy and the mid ground were the same near-black and the flank
+    // flattened out. These two leaves carry the middle value the eye reads as "depth" before it reads shape.
+    leaf(cr, x0 + w * 0.34, y0 + h * 0.34, w * 1.05, w * 0.34, 0.62, MID, 0.60);
+    leaf(cr, x0 + w * 0.12, y0 + h * 0.30, w * 0.92, w * 0.30, 0.20, NEAR, 0.34);
+    frond(cr, x0 + w * 0.10, y0 + h * 0.16, w * 0.86, 7, -0.55, 0.95, MID, 0.95);
+    frond(cr, x0 + w * 0.16, y0 + h * 0.22, w * 0.66, 6, 0.30, 1.35, BACK, 0.85);
+    frond(cr, x0 + w * 0.02, y0 + h * 0.62, w * 0.72, 6, -1.15, -0.10, BACK, 0.90);
+    frond(cr, x0 + w * 0.30, y0 + h * 0.70, w * 0.62, 5, 0.95, 1.70, DEEP, 0.80);
+    // one frond that reaches INTO the machine's side of the frame, because a jungle that stops at a rectangle
+    // is wallpaper; it is clipped to the flank, so it dies exactly on the frame's line
+    frond(cr, x0 + w * 0.20, y0 + h * 0.44, w * 0.90, 5, -0.35, 0.55, NEAR, 0.55);
+
+    // 4 THE VINE, full height on the outer edge
+    vine(cr, x0 + w * 0.30, y0 - h * 0.02, y0 + h * 0.58, w * 0.20, 7, MID, 0.85);
+    vine(cr, x0 + w * 0.52, y0 - h * 0.02, y0 + h * 0.30, w * 0.14, 4, BACK, 0.75);
+
+    // 5 FRONT — the treasure and its lamp
+    const hy = y0 + h * 0.86;
+    // THE LAMP IS JUNGLE-LIT, NOT A BONFIRE: pure gold over the green field mixed to olive-brown, and the
+    // review called the middle of the flank muddy. Amber with a green shoulder keeps the treasure warm and
+    // the jungle rich at the same time.
+    const lamp = c.cairo_pattern_create_radial(x0 + w * 0.55, hy - h * 0.06, 0.0, x0 + w * 0.55, hy - h * 0.06, w * 1.20);
+    c.cairo_pattern_add_color_stop_rgba(lamp, 0.0, 0.92, 0.74, 0.30, 0.20);
+    c.cairo_pattern_add_color_stop_rgba(lamp, 0.55, 0.34, 0.62, 0.30, 0.09);
+    c.cairo_pattern_add_color_stop_rgba(lamp, 1.0, 0.20, 0.55, 0.30, 0.0);
+    // THE LAMP MUST NOT BE A RECT. The first pass filled a sub-rect with a radial pattern, and the rect's
+    // own edges cut the falloff dead: a straight horizontal seam across the flank, reading as an unfinished
+    // art tile. The radial already fades to zero at the flank's edge, so the fill is the WHOLE flank.
+    c.cairo_set_source(cr, lamp);
+    c.cairo_rectangle(cr, x0, y0, w, h);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(lamp);
+    hoard(cr, x0 + w * 0.52, hy, w * 1.02, 1.0);
+    // the front leaves that close the composition, over the hoard's edges
+    leaf(cr, x0 - w * 0.05, y0 + h * 0.96, w * 0.78, w * 0.20, -0.55, DEEP, 0.98);
+    leaf(cr, x0 + w * 0.05, y0 + h * 1.00, w * 0.62, w * 0.16, -0.95, DEEP, 0.95);
+
+    fireflies(cr, x0, y0 + h * 0.18, w, h * 0.58, 7, 1.0);
+    _ = s;
+}
+
+/// THE RIGHT FLANK — the same jungle, quieter. The right rail's two plates live here (BET above, MY TOKES
+/// below), so this side gets one vine, one fan and two glints: enough that the machine is not alone on the
+/// right, not enough to argue with a number.
+fn paintRight(cr: *c.cairo_t, r: Band, s: f64) void {
+    const x0 = r.x;
+    const y0 = r.y;
+    const w = r.w;
+    const h = r.h;
+
+    // back mass, top-right corner — LEAVES, NOT A POLYGON. A straight-edged canopy behind the BET plate read
+    // as "unmerged vector geometry" (review, 2026-12-19): a mass is only foliage if its silhouette is made of
+    // the same leaf the rest of the flank is made of.
+    leaf(cr, x0 + w * 1.06, y0 - h * 0.01, w * 0.98, w * 0.30, 2.10, BACK, 0.95);
+    leaf(cr, x0 + w * 1.04, y0 + h * 0.10, w * 0.82, w * 0.26, 2.55, DEEP, 0.95);
+    leaf(cr, x0 + w * 1.02, y0 - h * 0.02, w * 0.72, w * 0.24, 3.05, BACK, 0.90);
+
+    const haze = c.cairo_pattern_create_radial(x0 + w * 0.42, y0 + h * 0.26, 0.0, x0 + w * 0.42, y0 + h * 0.26, w * 1.15);
+    c.cairo_pattern_add_color_stop_rgba(haze, 0.0, 0.24, 0.54, 0.46, 0.13);
+    c.cairo_pattern_add_color_stop_rgba(haze, 1.0, 0.16, 0.40, 0.34, 0.0);
+    c.cairo_set_source(cr, haze);
+    c.cairo_rectangle(cr, x0, y0, w, h);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(haze);
+
+    // pushed OUT, and a shade quieter: the first pass crowded the BET plate's beaded frame, and the plate has
+    // to be the cleanest thing on its side of the glass.
+    frond(cr, x0 + w * 0.98, y0 + h * 0.14, w * 0.66, 6, 2.15, 3.60, MID, 0.76);
+    frond(cr, x0 + w * 1.06, y0 + h * 0.20, w * 0.48, 5, 2.45, 3.30, BACK, 0.70);
+    vine(cr, x0 + w * 0.84, y0 - h * 0.02, y0 + h * 0.42, w * 0.12, 5, BACK, 0.72);
+    vine(cr, x0 + w * 0.98, y0 - h * 0.02, y0 + h * 0.74, w * 0.10, 6, MID, 0.62);
+
+    // the foot: a little treasure, far less than the left, and two glints to tie the sides together
+    const hy = y0 + h * 0.92;
+    hoard(cr, x0 + w * 0.55, hy, w * 0.62, 0.85);
+    leaf(cr, x0 + w * 1.05, y0 + h * 1.00, w * 0.66, w * 0.17, 2.35, DEEP, 0.95);
+    fireflies(cr, x0, y0 + h * 0.30, w, h * 0.45, 3, 0.8);
+    _ = s;
+}
+
+/// PAINT THE JUNGLE. The two flanks are the only places the layout leaves clear: everything between them is
+/// the machine, and the bar owns the foot. Clipped per flank, so no leaf can ever land on a cell.
+pub fn paintJungle(cr: *c.cairo_t, l: L.Layout, s: f64) void {
+    const W = num(l.width);
+    const H = num(l.height);
+    const top = num(l.header.y + l.header.h);
+    const frame_l = num(l.grid.x);
+    const frame_r = num(l.grid.x + l.grid.w);
+    // THE FOOT OF THE MACHINE, not the foot of the screen: below this line the frame has ended and the only
+    // thing on the glass is the bar, so the jungle is allowed to run the whole width. The first pass stopped
+    // both flanks at the canvas instead, which left a hard vertical seam beside the bar's left pill — a clip
+    // edge is a bug wherever it is not hidden by chrome.
+    const under = num(l.grid.y + l.grid.h);
+
+    // LEFT: from the outer edge to the frame's line, down to the frame's foot
+    const l_top = top - num(l.header.h) * 0.55;
+    const left_flank = Band{ .x = 0, .y = l_top, .w = frame_l, .h = under - l_top };
+    c.cairo_save(cr);
+    c.cairo_rectangle(cr, left_flank.x, left_flank.y, left_flank.w, left_flank.h);
+    c.cairo_clip(cr);
+    paintLeft(cr, left_flank, s);
+    c.cairo_restore(cr);
+
+    // RIGHT: from the frame's line to the outer edge
+    const r_top = top - num(l.header.h) * 0.30;
+    const right_flank = Band{ .x = frame_r, .y = r_top, .w = W - frame_r, .h = under - r_top };
+    c.cairo_save(cr);
+    c.cairo_rectangle(cr, right_flank.x, right_flank.y, right_flank.w, right_flank.h);
+    c.cairo_clip(cr);
+    paintRight(cr, right_flank, s);
+    c.cairo_restore(cr);
+
+    // THE UNDERGROWTH: the band between the frame's foot and the bottom of the screen, across the whole
+    // width. Nothing is read here but the bar, so this is where the jungle gets to be a FLOOR rather than a
+    // flank — low ferns, dark leaves rising off the bottom edge, and the last of the coins.
+    paintUndergrowth(cr, Band{ .x = 0, .y = under, .w = W, .h = H - under }, s);
+}
+
+/// THE FLOOR — the band under the machine. Drawn full width so no clip edge can ever show beside the bar.
+fn paintUndergrowth(cr: *c.cairo_t, r: Band, s: f64) void {
+    const x0 = r.x;
+    const y0 = r.y;
+    const w = r.w;
+    const h = r.h;
+
+    c.cairo_save(cr);
+    c.cairo_rectangle(cr, x0, y0, w, h);
+    c.cairo_clip(cr);
+
+    // a bed, so the floor is a place and not the field's edge
+    const bed = c.cairo_pattern_create_linear(0, y0, 0, y0 + h);
+    c.cairo_pattern_add_color_stop_rgba(bed, 0.0, BACK[0], BACK[1], BACK[2], 0.0);
+    c.cairo_pattern_add_color_stop_rgba(bed, 1.0, DEEP[0], DEEP[1], DEEP[2], 0.95);
+    c.cairo_set_source(cr, bed);
+    c.cairo_rectangle(cr, x0, y0, w, h);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(bed);
+
+    // ferns along the foot: deterministic, spread by index, sizes uneven so it reads as growth
+    var i: usize = 0;
+    while (i < 14) : (i += 1) {
+        const t = (@as(f64, @floatFromInt(i)) + 0.5) / 14.0;
+        const x = x0 + w * (t + (frac(i * 3 + 2) - 0.5) * 0.05);
+        const len = h * (0.42 + 0.55 * frac(i * 5 + 1));
+        const spread = 0.55 + 0.45 * frac(i * 7 + 4);
+        frond(cr, x, y0 + h * 0.98, len, 4, -1.95 + 0.25 * spread, -1.25 + 0.20 * spread, BACK, 0.85);
+        frond(cr, x + w * 0.012, y0 + h * 1.00, len * 0.72, 3, -1.85, -1.15, DEEP, 0.90);
+    }
+    // and the last coins, at both ends where the bar is not
+    hoard(cr, x0 + w * 0.075, y0 + h * 0.86, w * 0.16, 0.9);
+    hoard(cr, x0 + w * 0.935, y0 + h * 0.90, w * 0.13, 0.8);
+    fireflies(cr, x0, y0, w, h, 5, 0.7);
+    c.cairo_restore(cr);
+    _ = s;
+}

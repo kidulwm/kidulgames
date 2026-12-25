@@ -1,0 +1,2675 @@
+//! GEM ART — the jungle's figures: one stone per card, cut, faceted, lit.
+//!
+//! HIS RULING (Barticus, 2026-12-19, the night the reef was taken out of the jungle):
+//!   "there should be no octopus in the jungle theme — the jungle gems are what we need ... for the jungle
+//!    theme 'its gem pieces' so that is just vector art & shading & gradients ... only needs to be 1 big one
+//!    per card, so get it right"
+//!
+//! A stone is drawn the way an illustrator with no 3D engine draws one: the cut is a set of facets, every
+//! facet is a flat polygon whose light comes from the house's one direction (top-left), and the whole stone
+//! then takes the passes that make it glass rather than a coloured silhouette — a body, a caustic, a bloom,
+//! a depth and one specular.
+//!
+//! THE FIRST PASS FAILED IN A WAY WORTH WRITING DOWN (found by reviewing the RENDER, not the code): its dark
+//! facets were nearly black, and a transparent stone does not go black — it goes to a deeper shade of ITS OWN
+//! COLOUR, because the light that does not come back out of the pavilion is still light that went in. So no
+//! facet may be darker than 22% of the way from the deep tone to the lit tone, and the stone gets a caustic
+//! on top. The second fault: the two rough cuts drew NOTHING, because their paint functions filled "the
+//! current path" without ever building one — the nugget and the cabochon were painting the card behind them.
+//! Every cut now builds its own outline before it paints, and the facets are clipped to it.
+//!
+//! The cuts are the point. Six identically-round stones are one symbol printed six times, so each figure has
+//! its own cut AND its own hue: shape and colour both, the same double reading the rank tier gets from
+//! letterform and hue.
+
+const std = @import("std");
+const c = @import("c");
+const card = @import("cardface.kig");
+
+/// A stone's cut. The SHAPE is the read at reel size; the facets are what reward a second look.
+pub const Cut = enum {
+    /// round brilliant, eight-fold — the classic, and the one that reads as "diamond" across the room
+    brilliant,
+    /// an oval brilliant: twelve crown facets and a tighter table, so it is visibly FINER than the round
+    oval,
+    /// THE HOUSE CUT — a kite. Long point down, two shoulders, a short crown: the shape the logo is cut in,
+    /// so the jungle's first gem and the house's mark are the same stone.
+    kite,
+    /// a step cut: concentric bands, no sparkle pattern. Still, quiet, expensive.
+    step,
+    /// raw gold: no facets at all, a lump, lit like a body
+    nugget,
+    /// THE KIDUL COIN (Barticus, 2026-12-19: "1 big gold coin … with a single shape to get correct … call it a
+    /// Kidul Coin, as a preview of what is to come … 1 clean shape instantly avoids the weirdness"). Gold
+    /// stops being a lump and becomes the house's struck coin: ONE disc, a milled edge, a recessed field, the
+    /// nugget struck in relief on the face, and the mint's words on the ring. The raw gold carried a facet
+    /// diagram it never earned and read as gold glass; a coin is a shape the eye already trusts, and it lets
+    /// the house mark ride on a game symbol without pretending to be a gem.
+    coin,
+    /// a cabochon: one dome, no table. The softest read in the set.
+    cabochon,
+    /// THE GEM, SIDE ELEVATION (Barticus, 2026-12-19: "the edge on the top of the diamond is rounded — that
+    /// should be flat on top if the bottom is a point"). A stone seen from the front: a FLAT table across the
+    /// top, two crown wings, a girdle, and a pavilion that runs to a single point. This is the one gem shape
+    /// every person on earth already knows, and it is the only one on this deck that is not a top view — which
+    /// is the point: five stones that all get read from above are five stones Granny has to tell apart by
+    /// colour alone. Silhouette first, colour second.
+    gem,
+    /// THE KITE-CUT EMERALD (reference: MISO "Gem 02 — Kite-Cut Emerald"). A short FLAT top edge, two slopes
+    /// out to the shoulders, then long steep sides to a single point — and a step-cut spine: stacked trapezoids
+    /// down the middle, flanked by triangular wings. A kite silhouette cut the way an emerald is cut, rather
+    /// than a brilliant squeezed into a kite. The point is DOWN, which is the logo's own read.
+    emerald,
+    /// THE MARQUISE — the sapphire's own silhouette. The ruby took the round brilliant (Barticus, 2026-12-19:
+    /// "use the one i gave you … we will need make the sapphire a different shape as the Ruby is now a roundish
+    /// shape"), so the blue stone moves to the marquise: a pointed oval, two long facets running tip to tip.
+    /// Every silhouette in the deck is now distinct at 96 px — kite, round, marquise, square, side-brilliant.
+    marquise,
+    /// THE KEY GEM — the kite-cut emerald UPSIDE DOWN, flat edge at the foot, point UP, with the house keyhole
+    /// cut through the middle. Barticus, 2026-12-19: *"the flat section is to represent the USB of Key & our
+    /// keys can have the emerald on the key >>> so it needs to be upside down … if you can make the keyhole
+    /// look good on it, then its the new logo"*. The flat edge is the key's USB end; the point is the blade.
+    /// No glint and no side flare: one perfectly clean cut, because a logo cannot sparkle.
+    keygem,
+    /// THE PEAR — a champagne diamond (Barticus, 2026-12-19: "amber still looks bad … a diamond for the
+    /// amber … diamonds are always good … we give it our own colours"). A pear brilliant is the diamond cut
+    /// this engine can draw honestly: one symmetry axis, a girdle it can sample, and a pavilion that really
+    /// IS a fan from the culet to that girdle, so nothing here is a facet the stone would not have. It takes
+    /// the warm slot because a champagne diamond is warm — and it sits beside the Kidul Coin as money rather
+    /// than as ore.
+    pear,
+    /// THE PRINCESS — a square diamond (Barticus, 2026-12-19: one more to replace the opal, "something you think
+    /// you can do well"). A princess brilliant IS a brilliant on a square girdle, so the crown lattice the
+    /// sapphire already proves is correct here rather than borrowed — clipped to a chamfered square, it reads
+    /// as a square diamond, which is a silhouette the board did not have.
+    princess,
+    /// THE OPAL (Barticus, 2026-12-19: "I'm a big fan of opals 'can we change one of them to an opal' &
+    /// make a nice opal card"). A black opal: a high dome, no facets at all, and its colour is not in the
+    /// stone but UNDER it — a scatter of flecks that each flash a different hue as the light crosses them.
+    /// It takes the olive stone, because a step cut is the quietest thing on the board and an opal is the
+    /// loudest, and a deck with one of each has a better spread than a deck with two quiet ones.
+    opal,
+};
+
+/// The six figure hues of the jungle deck, each to its own cut. Keyed on the HUE and not the name, because
+/// the hue is what the player reads and it is what survives a rename: the strip still calls these
+/// WHALE/SHARK/OCTOPUS/SEAHORSE/STARFISH/SHELL, and a jungle deck must answer with a stone for every one of
+/// them — a reef animal cannot reach this deck by name. When the guardians land, they take cuts back one at
+/// a time.
+pub fn cutForHue(h: card.Hue) ?Cut {
+    return switch (h) {
+        .emerald => .emerald, // the kite-cut emerald of the reference sheet
+        .ruby => .brilliant, // the round brilliant of the reference sheet
+        .gold => .coin, // the house coin
+        .macaw => .marquise, // the blue stone, now a marquise — the ruby took the round brilliant
+        .anaconda => .princess, // the lime stone, as a square diamond
+        // (the opal was retired: its flecks read as noise at 96 px, and a stone that cannot be drawn well is
+        // not improved by being exotic)
+        .jaguar => .gem, // the warm stone, as a white diamond seen from the front
+        else => null,
+    };
+}
+
+/// Name -> cut, for a caller that knows the stone by name (a paytable legend, the logo study).
+pub fn cutForName(name: []const u8) ?Cut {
+    const book = [_]struct { n: []const u8, k: Cut }{
+        .{ .n = "EMERALD", .k = .kite },
+        .{ .n = "RUBY", .k = .oval },
+        .{ .n = "GOLD NUGGET", .k = .coin },
+        .{ .n = "KIDUL COIN", .k = .coin },
+        .{ .n = "SAPPHIRE", .k = .brilliant },
+        .{ .n = "OPAL", .k = .opal },
+        .{ .n = "PERIDOT", .k = .princess }, // the strip still calls the olive stone peridot
+        .{ .n = "PEAR", .k = .pear },
+        .{ .n = "DIAMOND", .k = .gem },
+    };
+    for (book) |b| if (std.ascii.eqlIgnoreCase(b.n, name)) return b.k;
+    return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// the light
+// ---------------------------------------------------------------------------------------------
+//
+// One light, top-left, the same one the gold and shadeDepth use, so six cuts read as six stones under one
+// sun. A facet's brightness is the cosine between its outward normal (in the picture plane) and that light.
+
+const LIGHT_X: f64 = -0.56;
+const LIGHT_Y: f64 = -0.83;
+
+fn litAt(dx: f64, dy: f64) f64 {
+    const d = dx * LIGHT_X + dy * LIGHT_Y;
+    return 0.10 + 0.90 * ((d + 1.0) * 0.5);
+}
+
+/// Deterministic per-facet jitter. Real stones are not a mathematical ramp: two adjacent facets of the same
+/// nominal brightness catch slightly different light, and that difference is most of the sparkle.
+fn jitter(i: usize) f64 {
+    const x: f64 = @floatFromInt(i);
+    const v = @sin(x * 12.9898 + 78.233) * 43758.5453;
+    return (v - @floor(v)) * 2.0 - 1.0;
+}
+
+fn mix3(a: [3]f64, b: [3]f64, t: f64) [3]f64 {
+    return .{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t };
+}
+
+const WHITE = [3]f64{ 1, 1, 1 };
+
+/// NO FACET GOES BLACK. A transparent stone hands back a deeper shade of its own colour, so the darkest
+/// facet is 22% of the way to the lit tone — that floor is the fix for the first pass, which read as a
+/// silhouette with black spikes glued on it.
+fn facetCol(lo: [3]f64, hi: [3]f64, t: f64) [3]f64 {
+    const tt = 0.22 + 0.78 * @min(@max(t, 0.0), 1.0);
+    const body = mix3(lo, hi, tt);
+    // a facet in the light hard enough glares white — the glare says "polished"
+    if (t <= 0.88) return body;
+    return mix3(body, WHITE, (t - 0.88) / 0.12 * 0.70);
+}
+
+fn paintCol(cr: *c.cairo_t, col: [3]f64, a: f64) void {
+    c.cairo_set_source_rgba(cr, col[0], col[1], col[2], a);
+    c.cairo_paint(cr);
+}
+
+/// A flat facet: a polygon given as points, filled in one colour. The whole cut is made of these.
+fn facet(cr: *c.cairo_t, pts: []const [2]f64, col: [3]f64, a: f64) void {
+    if (pts.len < 3) return;
+    c.cairo_move_to(cr, pts[0][0], pts[0][1]);
+    for (pts[1..]) |p| c.cairo_line_to(cr, p[0], p[1]);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, col[0], col[1], col[2], a);
+    c.cairo_fill(cr);
+}
+
+/// THE FOUR-POINT GLINT. Every good gem vector carries one: two elongated diamonds crossed, over a soft radial
+/// glow. It is the single cheapest thing that turns a faceted shape into a polished object, because a hard
+/// specular point only happens on something with a surface.
+pub fn starFlare(cr: *c.cairo_t, x: f64, y: f64, r: f64, col: [3]f64, a: f64) void {
+    const glow = c.cairo_pattern_create_radial(x, y, 0.0, x, y, r * 1.9);
+    c.cairo_pattern_add_color_stop_rgba(glow, 0.0, 1.0, 1.0, 1.0, 0.30 * a);
+    c.cairo_pattern_add_color_stop_rgba(glow, 1.0, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_set_source(cr, glow);
+    c.cairo_arc(cr, x, y, r * 1.9, 0.0, std.math.tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(glow);
+    // the cross: one tall thin diamond, one wide flat one, both centred on the point
+    c.cairo_set_source_rgba(cr, col[0], col[1], col[2], 0.92 * a);
+    const L = r * 1.30;
+    const w = r * 0.135;
+    c.cairo_move_to(cr, x, y - L);
+    c.cairo_line_to(cr, x + w, y);
+    c.cairo_line_to(cr, x, y + L);
+    c.cairo_line_to(cr, x - w, y);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    c.cairo_move_to(cr, x - L, y);
+    c.cairo_line_to(cr, x, y - w);
+    c.cairo_line_to(cr, x + L, y);
+    c.cairo_line_to(cr, x, y + w);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+}
+
+/// A LIT SEAM — the reference stones join their facets with thin bright lines, not with dark strokes. A dark
+/// seam reads as a drawn diagram; a lit one reads as a chamfer catching the light, and it is the whole reason
+/// the reference ruby looks like glass and our first cut stones looked like stickers.
+fn seam(cr: *c.cairo_t, x0: f64, y0: f64, x1: f64, y1: f64, w: f64, al: f64, a: f64) void {
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, al * a);
+    c.cairo_set_line_width(cr, w);
+    c.cairo_move_to(cr, x0, y0);
+    c.cairo_line_to(cr, x1, y1);
+    c.cairo_stroke(cr);
+}
+
+fn ringPoint(cx: f64, cy: f64, r: f64, ang: f64, sx: f64) [2]f64 {
+    return .{ cx + @cos(ang) * r * sx, cy + @sin(ang) * r };
+}
+
+// ---------------------------------------------------------------------------------------------
+// the outlines — what each cut IS. Built by path(); every cut paints inside its own outline.
+// ---------------------------------------------------------------------------------------------
+
+fn outlineBrilliant(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, sx: f64, scallops: usize) void {
+    const steps: usize = 96;
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        const ang = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+        const scallop = 1.0 - 0.012 * @cos(@as(f64, @floatFromInt(scallops)) * ang);
+        const p = ringPoint(cx, cy, s * scallop, ang, sx);
+        if (i == 0) c.cairo_move_to(cr, p[0], p[1]) else c.cairo_line_to(cr, p[0], p[1]);
+    }
+    c.cairo_close_path(cr);
+}
+
+/// THE HOUSE KITE — one table of corners, used by the OUTLINE, the STONE and the MARK. He asked for the
+/// bottom to come up "just a bit" (2026-12-19), so the tail is 0.88 instead of 0.98 and the shoulders sit a
+/// touch higher: the stone is more compact below the waist and the point keeps its full reach.
+const KITE = [4][2]f64{
+    .{ 0.00, -1.00 }, // the point, up
+    .{ 0.6167, 0.20 }, // right shoulder
+    .{ 0.00, 0.88 }, // the tail
+    .{ -0.6167, 0.20 }, // left shoulder
+};
+
+fn outlineKite(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // THE HOUSE CUT, TURNED (Barticus, 2026-12-19): "turn the emerald upside down 'like our logo shape' &
+    // that can be a bit bigger". It hung point-DOWN — a drop, not the mark. The mark points UP: two
+    // shoulders set low, the long point rising out of them. Turned about the centre, and a touch larger:
+    // the house stone is the one gem on the board that should sit biggest.
+    const k = s * 1.12;
+    for (KITE, 0..) |v, i| {
+        const x = cx + v[0] * k;
+        const y = cy + v[1] * k;
+        if (i == 0) c.cairo_move_to(cr, x, y) else c.cairo_line_to(cr, x, y);
+    }
+    c.cairo_close_path(cr);
+}
+
+/// THE MARK, AS A PATH — public so a rank can wear the house stone faintly inside its own counter
+/// (Barticus, 2026-12-19: "maybe the Q could have our logo in the middle 'very faintly' as there is space
+/// inside the Q"). One shape for the logo, the emerald and the Q: the mark is never redrawn.
+pub fn markPath(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    outlineKite(cr, cx, cy, s);
+}
+
+fn outlineStep(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    const w = s * 0.92;
+    const h = s * 0.96;
+    const k = 0.34;
+    c.cairo_move_to(cr, cx - w * (1 - k), cy - h);
+    c.cairo_line_to(cr, cx + w * (1 - k), cy - h);
+    c.cairo_line_to(cr, cx + w, cy - h * (1 - k));
+    c.cairo_line_to(cr, cx + w, cy + h * (1 - k));
+    c.cairo_line_to(cr, cx + w * (1 - k), cy + h);
+    c.cairo_line_to(cr, cx - w * (1 - k), cy + h);
+    c.cairo_line_to(cr, cx - w, cy + h * (1 - k));
+    c.cairo_line_to(cr, cx - w, cy - h * (1 - k));
+    c.cairo_close_path(cr);
+}
+
+fn outlineNugget(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // gold is not cut, it is FOUND — and it is not a POLYGON either (review, 2026-12-19: "the polygonal
+    // outline resembles a peeled potato"). Eleven points on one irregular ring, so the silhouette has a
+    // shoulder, a belly and a dent; then every corner is drawn as a quadratic through the midpoints, which
+    // rounds the corners without smoothing the form. Two of the points are pulled INWARD, because the one
+    // thing no lump of alluvial gold lacks is a re-entrant bite — and a convex blob is a potato, always.
+    const ring = [11][2]f64{
+        .{ -0.55, -0.86 }, .{ -0.02, -1.00 }, .{ 0.48, -0.80 }, .{ 0.84, -0.34 },
+        .{ 1.00, 0.18 },   .{ 0.72, 0.66 },   .{ 0.26, 0.96 },   .{ -0.28, 0.88 },
+        .{ -0.78, 0.56 },  .{ -1.00, 0.06 },  .{ -0.86, -0.44 },
+    };
+    const pull = [11]f64{ 1.00, 1.02, 1.00, 1.03, 1.00, 0.90, 1.00, 1.02, 1.00, 0.98, 0.86 };
+    var px: [11]f64 = undefined;
+    var py: [11]f64 = undefined;
+    for (ring, 0..) |r, i| {
+        const k = (r[0] * r[0] + r[1] * r[1]);
+        _ = k;
+        px[i] = cx + r[0] * s * 0.92 * pull[i];
+        py[i] = cy + r[1] * s * 0.92 * pull[i];
+    }
+    const m0x = (px[10] + px[0]) * 0.5;
+    const m0y = (py[10] + py[0]) * 0.5;
+    c.cairo_move_to(cr, m0x, m0y);
+    var i: usize = 0;
+    while (i < 11) : (i += 1) {
+        const nx = (i + 1) % 11;
+        const mx = (px[i] + px[nx]) * 0.5;
+        const my = (py[i] + py[nx]) * 0.5;
+        // libcairo binding exposes cubic only: both controls on the vertex is a quadratic in all but name
+        c.cairo_curve_to(cr, px[i], py[i], px[i], py[i], mx, my);
+    }
+    c.cairo_close_path(cr);
+}
+
+fn outlineCabochon(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // AMBER IS A LUMP OF FOSSIL RESIN, and the CHIP IS GONE (2026-12-19). The bite out of the upper right
+    // was put there to stop the stone reading as an egg, and it did that — but twice now it has been read as
+    // BROKEN ARTWORK ("a harsh straight cut … the mask slices off the top-right edge, so the silhouette looks
+    // flat and broken"), the second time on the feature screen where the light beam crosses it. A chip is
+    // only a chip if you can see the fracture; in silhouette on a busy screen it is a clipping bug. So the
+    // lump keeps its asymmetry — heavy left shoulder, flat-ish foot, no two radii alike — and loses the bite.
+    c.cairo_move_to(cr, cx - s * 0.86, cy + s * 0.44);
+    c.cairo_curve_to(cr, cx - s * 1.00, cy + s * 0.12, cx - s * 0.94, cy - s * 0.34, cx - s * 0.60, cy - s * 0.64);
+    c.cairo_curve_to(cr, cx - s * 0.38, cy - s * 0.88, cx + s * 0.02, cy - s * 0.98, cx + s * 0.40, cy - s * 0.78);
+    c.cairo_curve_to(cr, cx + s * 0.74, cy - s * 0.60, cx + s * 0.94, cy - s * 0.20, cx + s * 0.88, cy + s * 0.22);
+    c.cairo_curve_to(cr, cx + s * 0.80, cy + s * 0.60, cx + s * 0.42, cy + s * 0.76, cx + s * 0.00, cy + s * 0.76);
+    c.cairo_curve_to(cr, cx - s * 0.42, cy + s * 0.78, cx - s * 0.74, cy + s * 0.66, cx - s * 0.86, cy + s * 0.44);
+    c.cairo_close_path(cr);
+}
+
+/// Draw a stone's outline into the current path: the caller's clipping shape and the stone's own edge.
+pub fn path(cr: *c.cairo_t, cut: Cut, cx: f64, cy: f64, s: f64) void {
+    switch (cut) {
+        .brilliant => outlineBrilliant(cr, cx, cy, s, 1.00, 8),
+        .oval => outlineBrilliant(cr, cx, cy, s, 0.80, 8),
+        .kite => outlineKite(cr, cx, cy, s),
+        .step => outlineStep(cr, cx, cy, s),
+        .nugget => outlineNugget(cr, cx, cy, s),
+        .cabochon => outlineCabochon(cr, cx, cy, s),
+        .coin => outlineCoin(cr, cx, cy, s),
+        .pear => outlinePear(cr, cx, cy, s),
+        .princess => outlinePrincess(cr, cx, cy, s),
+        .opal => outlineOpal(cr, cx, cy, s),
+        .gem => outlineGem(cr, cx, cy, s),
+        .emerald => outlineEmerald(cr, cx, cy, s),
+        .keygem => outlineKeygem(cr, cx, cy, s),
+        .marquise => outlineMarquise(cr, cx, cy, s),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the facets — each cut's own pattern, drawn INSIDE the outline
+// ---------------------------------------------------------------------------------------------
+
+fn facetsBrilliant(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, sx: f64, lo: [3]f64, hi: [3]f64, a: f64, folds: usize) void {
+    const rt = s * (if (folds == 8) @as(f64, 0.50) else @as(f64, 0.44));
+    const f: f64 = @floatFromInt(folds);
+    var tv: [12][2]f64 = undefined;
+    var i: usize = 0;
+    while (i < folds) : (i += 1) {
+        const ang = std.math.tau * (@as(f64, @floatFromInt(i)) + 0.5) / f;
+        tv[i] = ringPoint(cx, cy, rt, ang, sx);
+    }
+
+    // 1 THE PAVILION, seen through the table: two families of wedges from the culet — one per table edge,
+    //   one per table vertex — which is where the "X" of a brilliant comes from.
+    i = 0;
+    while (i < folds) : (i += 1) {
+        const nxt = (i + 1) % folds;
+        const mid = [2]f64{ (tv[i][0] + tv[nxt][0]) * 0.5, (tv[i][1] + tv[nxt][1]) * 0.5 };
+        const t_edge = litAt((mid[0] - cx) / rt, (mid[1] - cy) / rt) * 0.80 + 0.06 * jitter(i);
+        facet(cr, &.{ .{ cx, cy }, tv[i], mid }, facetCol(lo, hi, t_edge), a);
+        facet(cr, &.{ .{ cx, cy }, mid, tv[nxt] }, facetCol(lo, hi, t_edge * 0.72 + 0.10), a);
+        const t_v = litAt((tv[nxt][0] - cx) / rt, (tv[nxt][1] - cy) / rt) * 0.92 + 0.05 * jitter(i + 40);
+        facet(cr, &.{ .{ cx, cy }, tv[nxt], tv[i] }, facetCol(lo, hi, t_v * 0.78), a);
+    }
+
+    // 2 THE CROWN, the ring outside the table: two facets per fold, from the table's vertices and edge
+    //   midpoints out to the girdle. Bright at the top-left, and every other one nudged.
+    const crown_n = folds * 2;
+    i = 0;
+    while (i < crown_n) : (i += 1) {
+        const ang: f64 = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(crown_n));
+        const ang2: f64 = std.math.tau * @as(f64, @floatFromInt(i + 1)) / @as(f64, @floatFromInt(crown_n));
+        const g0 = ringPoint(cx, cy, s, ang, sx);
+        const g1 = ringPoint(cx, cy, s, ang2, sx);
+        const inner = if (i % 2 == 0) tv[@intCast(@mod(i / 2, folds))] else inner_mid: {
+            const j = @mod(i / 2, folds);
+            const k = (j + 1) % folds;
+            break :inner_mid [2]f64{ (tv[j][0] + tv[k][0]) * 0.5, (tv[j][1] + tv[k][1]) * 0.5 };
+        };
+        const dx = (g0[0] + g1[0]) * 0.5 - cx;
+        const dy = (g0[1] + g1[1]) * 0.5 - cy;
+        const t = litAt(dx / s, dy / s) * 0.96 + 0.05 * jitter(i + 7);
+        facet(cr, &.{ inner, g0, g1 }, facetCol(lo, hi, t), a);
+    }
+}
+
+fn facetsCrown(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, sx: f64, lo: [3]f64, hi: [3]f64, hue2: [3]f64, a: f64) void {
+    // THE CLASSIC CROWN, SHADED. (Barticus, 2026-12-19: "maybe it is stick with classic designs/shapes & put
+    // our spin on them, your shading & tinting … keep emerald as is BUT the rest go with the standard
+    // outlines and do your thing on the insides".)
+    //
+    // So the silhouette stays exactly what a jeweller would sell — a round brilliant, an oval — and the inside
+    // is the emerald's law applied to it: ONE inside shape, the table, and the crown around it carried by TONE
+    // alone. The old version drew sixteen facets and put a hairline on every seam; at 96 px that is a diagram,
+    // not a stone. Now there are eight planes, no strokes between them, and every plane runs a gradient from
+    // its dark girdle lip to its bright table edge. Same geometry, one tenth of the ink.
+    const n = 8;
+    const rot = std.math.pi / 8.0;
+    const step = std.math.tau / 8.0;
+    const table_r = s * 0.46;
+    const girdle_r = s * 0.96;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const a0 = rot + @as(f64, @floatFromInt(i)) * step;
+        const a1 = a0 + step;
+        const am = (a0 + a1) * 0.5;
+        const t0 = ringPoint(cx, cy, table_r, a0, sx);
+        const t1 = ringPoint(cx, cy, table_r, a1, sx);
+        const g0 = ringPoint(cx, cy, girdle_r, a0, sx);
+        const g1 = ringPoint(cx, cy, girdle_r, a1, sx);
+        const lit = litAt(@cos(am), @sin(am));
+        // the plane's own value under the one top-left light, nudged by parity the way neighbouring facets are
+        // cut at different angles — without it the crown is one soft sheet
+        const par: f64 = if (i % 2 == 0) 0.07 else 0.0;
+        const t = @min(0.95, 0.30 + 0.62 * lit + par);
+        const gm = c.cairo_pattern_create_linear(
+            (g0[0] + g1[0]) * 0.5, (g0[1] + g1[1]) * 0.5,
+            (t0[0] + t1[0]) * 0.5, (t0[1] + t1[1]) * 0.5,
+        );
+        const c_out = facetCol(lo, hi, @max(0.0, t * 0.66));
+        const c_in = facetCol(lo, hi, @min(0.97, t * 1.08));
+        c.cairo_pattern_add_color_stop_rgba(gm, 0.0, c_out[0], c_out[1], c_out[2], a);
+        c.cairo_pattern_add_color_stop_rgba(gm, 1.0, c_in[0], c_in[1], c_in[2], a);
+        c.cairo_move_to(cr, t0[0], t0[1]);
+        c.cairo_line_to(cr, g0[0], g0[1]);
+        c.cairo_line_to(cr, g1[0], g1[1]);
+        c.cairo_line_to(cr, t1[0], t1[1]);
+        c.cairo_close_path(cr);
+        c.cairo_set_source(cr, gm);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(gm);
+    }
+    // THE GIRDLE'S OWN SHADOW — the crown turns under at the rim; without this crescent the planes float
+    {
+        const gd = c.cairo_pattern_create_radial(cx, cy, girdle_r * 0.62, cx, cy, girdle_r * 1.04);
+        c.cairo_pattern_add_color_stop_rgba(gd, 0.0, lo[0], lo[1], lo[2], 0.0);
+        c.cairo_pattern_add_color_stop_rgba(gd, 0.62, lo[0], lo[1], lo[2], 0.10 * a);
+        c.cairo_pattern_add_color_stop_rgba(gd, 1.0, lo[0], lo[1], lo[2], 0.44 * a);
+        c.cairo_set_source(cr, gd);
+        c.cairo_arc(cr, cx, cy, girdle_r * 1.02, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(gd);
+    }
+    // THE TABLE — the one flat face, lit from the upper left
+    c.cairo_new_path(cr);
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        const ang = rot + @as(f64, @floatFromInt(k)) * step;
+        const pt = ringPoint(cx, cy, table_r, ang, sx);
+        if (k == 0) c.cairo_move_to(cr, pt[0], pt[1]) else c.cairo_line_to(cr, pt[0], pt[1]);
+    }
+    c.cairo_close_path(cr);
+    const lit_table = mix3(hi, WHITE, 0.14);
+    const tp = c.cairo_pattern_create_linear(cx - table_r * sx, cy - table_r, cx + table_r * sx, cy + table_r);
+    c.cairo_pattern_add_color_stop_rgba(tp, 0.0, lit_table[0], lit_table[1], lit_table[2], a);
+    c.cairo_pattern_add_color_stop_rgba(tp, 0.58, hi[0], hi[1], hi[2], a);
+    const tf = mix3(lo, hi, 0.42);
+    c.cairo_pattern_add_color_stop_rgba(tp, 1.0, tf[0], tf[1], tf[2], a);
+    c.cairo_set_source(cr, tp);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(tp);
+    // THE PAVILION SEEN THROUGH THE TABLE (Barticus, 2026-12-19: "the ones i saw are still not good enough
+    // … they're better but not quite there yet"). What a real brilliant shows through its table is not a flat
+    // colour: it is the pavilion beneath, eight mains meeting at the culet, so the table reads as a bright
+    // centre with alternating light and dark wedges turning around it. That is the single cue that separates
+    // "coloured glass" from "cut stone", and it needs no line at all — only tone that alternates with angle.
+    // Drawn as soft petals under the table: no edges, so the one-inside-shape law survives.
+    c.cairo_save(cr);
+    c.cairo_new_path(cr);
+    k = 0;
+    while (k < n) : (k += 1) {
+        const ang = rot + @as(f64, @floatFromInt(k)) * step;
+        const pt = ringPoint(cx, cy, table_r, ang, sx);
+        if (k == 0) c.cairo_move_to(cr, pt[0], pt[1]) else c.cairo_line_to(cr, pt[0], pt[1]);
+    }
+    c.cairo_close_path(cr);
+    c.cairo_clip(cr);
+    {
+        var pi: usize = 0;
+        while (pi < n) : (pi += 1) {
+            const am = rot + (@as(f64, @floatFromInt(pi)) + 0.5) * step;
+            const ex = cx + @cos(am) * table_r * sx * 0.98;
+            const ey = cy + @sin(am) * table_r * 0.98;
+            const pm = c.cairo_pattern_create_radial(cx, cy, 0.0, cx, cy, table_r * 0.98);
+            const bright = (pi % 2) == 0;
+            const col = if (bright) [3]f64{ 1.0, 1.0, 1.0 } else [3]f64{ lo[0], lo[1], lo[2] };
+            const al = if (bright) 0.13 * a else 0.20 * a;
+            c.cairo_pattern_add_color_stop_rgba(pm, 0.0, col[0], col[1], col[2], al * 0.25);
+            c.cairo_pattern_add_color_stop_rgba(pm, 0.62, col[0], col[1], col[2], al);
+            c.cairo_pattern_add_color_stop_rgba(pm, 1.0, col[0], col[1], col[2], 0.0);
+            c.cairo_set_source(cr, pm);
+            c.cairo_move_to(cr, cx, cy);
+            c.cairo_line_to(cr, cx + @cos(am - step * 0.62) * table_r * sx, cy + @sin(am - step * 0.62) * table_r);
+            c.cairo_line_to(cr, ex, ey);
+            c.cairo_line_to(cr, cx + @cos(am + step * 0.62) * table_r * sx, cy + @sin(am + step * 0.62) * table_r);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_pattern_destroy(pm);
+        }
+    }
+    c.cairo_restore(cr);
+
+    // THE CAUSTIC — light that went into the table and pooled against the far wall, gone by the edge
+    c.cairo_save(cr);
+    c.cairo_new_path(cr);
+    k = 0;
+    while (k < n) : (k += 1) {
+        const ang = rot + @as(f64, @floatFromInt(k)) * step;
+        const pt = ringPoint(cx, cy, table_r, ang, sx);
+        if (k == 0) c.cairo_move_to(cr, pt[0], pt[1]) else c.cairo_line_to(cr, pt[0], pt[1]);
+    }
+    c.cairo_close_path(cr);
+    c.cairo_clip(cr);
+    {
+        const kx = cx + table_r * 0.46 * sx;
+        const ky = cy + table_r * 0.52;
+        const kr = table_r * 0.92;
+        const kc = c.cairo_pattern_create_radial(kx, ky, 0.0, kx, ky, kr);
+        const ch = mix3(hi, WHITE, 0.40);
+        c.cairo_pattern_add_color_stop_rgba(kc, 0.00, ch[0], ch[1], ch[2], 0.30 * a);
+        c.cairo_pattern_add_color_stop_rgba(kc, 0.60, ch[0], ch[1], ch[2], 0.10 * a);
+        c.cairo_pattern_add_color_stop_rgba(kc, 1.00, ch[0], ch[1], ch[2], 0.0);
+        c.cairo_set_source(cr, kc);
+        c.cairo_arc(cr, kx, ky, kr, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(kc);
+    }
+    c.cairo_restore(cr);
+    // THE TABLE'S HOT SPOT — a small hard catch, the reflection of the source almost straight back
+    c.cairo_save(cr);
+    c.cairo_new_path(cr);
+    k = 0;
+    while (k < n) : (k += 1) {
+        const ang = rot + @as(f64, @floatFromInt(k)) * step;
+        const pt = ringPoint(cx, cy, table_r, ang, sx);
+        if (k == 0) c.cairo_move_to(cr, pt[0], pt[1]) else c.cairo_line_to(cr, pt[0], pt[1]);
+    }
+    c.cairo_close_path(cr);
+    c.cairo_clip(cr);
+    {
+        const hx = cx - table_r * 0.40 * sx;
+        const hy = cy - table_r * 0.44;
+        const hot = c.cairo_pattern_create_radial(hx, hy, 0.0, hx, hy, table_r * 0.78);
+        c.cairo_pattern_add_color_stop_rgba(hot, 0.00, 1, 1, 1, 0.38 * a);
+        c.cairo_pattern_add_color_stop_rgba(hot, 0.42, 1, 1, 1, 0.10 * a);
+        c.cairo_pattern_add_color_stop_rgba(hot, 1.00, 1, 1, 1, 0.0);
+        c.cairo_set_source(cr, hot);
+        c.cairo_arc(cr, hx, hy, table_r * 0.78, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(hot);
+        // THE LEAN (Barticus, 2026-12-19: "maybe a slight lean on the gem, just something a little extra,
+        // but the stock standard shapes done well"). One thing, and it is the house: the catch-light in every
+        // table is cut in the KITE, not a round blob. At card size nobody can name it — the stone simply looks
+        // like it has our light on it — and a player who has seen the mark twice already knows the deck is ours.
+        {
+            const gs = table_r * 0.30;
+            const gx = hx + table_r * 0.06;
+            const gy = hy + table_r * 0.10;
+            for (KITE, 0..) |v, gi| {
+                const px = gx + v[0] * gs;
+                const py = gy + v[1] * gs;
+                if (gi == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+            }
+            c.cairo_close_path(cr);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.34 * a);
+            c.cairo_fill(cr);
+            // and the same shape a touch larger, at a whisper: the mark's own halo
+            c.cairo_new_path(cr);
+            for (KITE, 0..) |v, gi| {
+                const px = gx + v[0] * gs * 1.7;
+                const py = gy + v[1] * gs * 1.7;
+                if (gi == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+            }
+            c.cairo_close_path(cr);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.08 * a);
+            c.cairo_fill(cr);
+        }
+    }
+    c.cairo_restore(cr);
+    // THE LIT RIM — one bright run along the sunward girdle. This is the only line drawn on the stone besides
+    // its contour, and it is a reflection, not a facet edge.
+    {
+        c.cairo_set_line_width(cr, @max(s * 0.016, 0.6));
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.30 * a);
+        c.cairo_arc(cr, cx, cy, girdle_r * 0.995, std.math.pi * 1.02, std.math.pi * 1.62);
+        c.cairo_stroke(cr);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.12 * a);
+        c.cairo_arc(cr, cx, cy, girdle_r * 0.995, std.math.pi * 1.62, std.math.pi * 1.92);
+        c.cairo_stroke(cr);
+    }
+    // THE REFERENCE PASS (MISO "Gem 03 — Round Brilliant Ruby", Barticus: "the ruby has some nice vectors &
+    // colors"). Three things that stone has and ours did not, and none of them is a new silhouette:
+    //   (1) CHROMATIC FIRE — the light inside does not just get brighter, it changes HUE: ruby throws magenta,
+    //       sapphire throws cyan. Flat value ramps are what make a gem look like coloured glass.
+    //   (2) LIT SEAMS — facet joints drawn as thin bright chamfers instead of dark strokes, so the planes read
+    //       as cut and polished rather than outlined in ink.
+    //   (3) TWO GLINTS — a four-point star on the sunward shoulder and a smaller one opposite. A hard specular
+    //       point is the strongest "this is polished" cue there is at 96 px.
+    const fire = c.cairo_pattern_create_radial(cx + s * 0.10, cy + s * 0.34, 0.0, cx + s * 0.10, cy + s * 0.34, s * 0.86);
+    c.cairo_pattern_add_color_stop_rgba(fire, 0.0, hue2[0], hue2[1], hue2[2], 0.30 * a);
+    c.cairo_pattern_add_color_stop_rgba(fire, 1.0, hue2[0], hue2[1], hue2[2], 0.0);
+    c.cairo_set_source(cr, fire);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(fire);
+
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+    i = 0;
+    while (i < n) : (i += 1) {
+        const a0 = rot + @as(f64, @floatFromInt(i)) * step;
+        const am = a0 + step * 0.5;
+        const t0 = ringPoint(cx, cy, table_r, a0, sx);
+        const g0 = ringPoint(cx, cy, girdle_r * 0.98, a0, sx);
+        const lit = litAt(@cos(am), @sin(am));
+        if (lit > -0.05) seam(cr, t0[0], t0[1], g0[0], g0[1], @max(s * 0.008, 0.30), 0.10 + 0.24 * lit, a);
+    }
+    starFlare(cr, cx - table_r * sx * 0.86, cy - table_r * 0.86, s * 0.13, WHITE, a);
+    starFlare(cr, cx + girdle_r * sx * 0.52, cy + girdle_r * 0.40, s * 0.062, WHITE, 0.75 * a);
+
+}
+
+fn lineMeet(p: [2]f64, d: [2]f64, q: [2]f64, e: [2]f64) [2]f64 {
+    const den = d[0] * e[1] - d[1] * e[0];
+    if (@abs(den) < 1e-9) return q;
+    const t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / den;
+    return .{ p[0] + d[0] * t, p[1] + d[1] * t };
+}
+
+fn facetsKite(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // ONE INSIDE SHAPE. (Barticus, 2026-12-19: "take out the inside vectors & only have 1 inside shape …
+    // what you just produced there on the emerald is big player standard, with a few minor tweaks".)
+    //
+    // So the step cut's parallel courses are GONE — two rings only, the girdle and the table, and not one
+    // stroke drawn between them. What separates the crown's four planes is TONE, the way a rendered stone
+    // separates them: each plane carries a gradient across its own width (dark at the girdle, bright at the
+    // table) and the four are weighted by the one top-left light. The depth work that he called "big player
+    // standard" stays exactly as it was, because that is the part that carries over to the logo: the plane
+    // gradients, the caustic pooled against the far wall, and a specular that IS the sunward plane rather
+    // than a blob laid over the top of everything.
+    const kk = s * 1.12;
+    var P: [4][2]f64 = undefined;
+    for (KITE, 0..) |v, i| P[i] = .{ cx + v[0] * kk, cy + v[1] * kk };
+    var dv: [4][2]f64 = undefined; // edge direction, unit
+    var nv: [4][2]f64 = undefined; // inward normal, unit
+    for (0..4) |i| {
+        const n = (i + 1) % 4;
+        const dx = P[n][0] - P[i][0];
+        const dy = P[n][1] - P[i][1];
+        const len = @sqrt(dx * dx + dy * dy);
+        dv[i] = .{ dx / len, dy / len };
+        nv[i] = .{ -dy / len, dx / len };
+    }
+    // the table, one true polygon inset of the girdle (the same construction the courses used: push every
+    // edge in along its own normal, corners where the pushed edges cross — a kite cannot be scaled evenly)
+    const dp = 0.36 * kk;
+    var T: [4][2]f64 = undefined;
+    for (0..4) |j| {
+        const ea = (j + 3) % 4;
+        const eb = j;
+        T[j] = lineMeet(
+            .{ P[ea][0] + nv[ea][0] * dp, P[ea][1] + nv[ea][1] * dp }, dv[ea],
+            .{ P[eb][0] + nv[eb][0] * dp, P[eb][1] + nv[eb][1] * dp }, dv[eb],
+        );
+    }
+    // THE CROWN — four planes, no lines. Each runs girdle edge to table edge with the light falling across
+    // it, and the tone of the plane is its position under that light: the sunward shoulder is the brightest
+    // thing in the crown, the far one the deepest.
+    var e: usize = 0;
+    while (e < 4) : (e += 1) {
+        const n = (e + 1) % 4;
+        const o0 = P[e];
+        const o1 = P[n];
+        const in1 = T[n];
+        const in0 = T[e];
+        const mx = (o0[0] + o1[0]) * 0.5 - cx;
+        const my = (o0[1] + o1[1]) * 0.5 - cy;
+        const lit = litAt(mx / (kk * 0.95), my / (kk * 0.95));
+        const t = @min(0.94, 0.34 + 0.52 * lit);
+        const ex = (o0[0] + o1[0]) * 0.5;
+        const ey = (o0[1] + o1[1]) * 0.5;
+        const ix = (in0[0] + in1[0]) * 0.5;
+        const iy = (in0[1] + in1[1]) * 0.5;
+        const c_out = facetCol(lo, hi, @max(0.0, t * 0.62));
+        const c_in = facetCol(lo, hi, @min(0.97, t * 1.10));
+        const pg = c.cairo_pattern_create_linear(ex, ey, ix, iy);
+        c.cairo_pattern_add_color_stop_rgba(pg, 0.0, c_out[0], c_out[1], c_out[2], a);
+        c.cairo_pattern_add_color_stop_rgba(pg, 1.0, c_in[0], c_in[1], c_in[2], a);
+        c.cairo_move_to(cr, o0[0], o0[1]);
+        c.cairo_line_to(cr, o1[0], o1[1]);
+        c.cairo_line_to(cr, in1[0], in1[1]);
+        c.cairo_line_to(cr, in0[0], in0[1]);
+        c.cairo_close_path(cr);
+        c.cairo_set_source(cr, pg);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+    }
+    // THE TABLE — the one flat face: the brightest thing on the stone, lit from the point down to the tail.
+    const t = T[0];
+    const r = T[1];
+    const b = T[2];
+    const l = T[3];
+    const tlit = mix3(hi, WHITE, 0.16);
+    const tmid = mix3(mix3(lo, hi, 0.44), hi, 0.62);
+    const tfoot = mix3(lo, hi, 0.52);
+    const tab = c.cairo_pattern_create_linear(t[0], t[1], b[0], b[1]);
+    c.cairo_pattern_add_color_stop_rgba(tab, 0.0, tlit[0], tlit[1], tlit[2], a);
+    c.cairo_pattern_add_color_stop_rgba(tab, 0.55, tmid[0], tmid[1], tmid[2], a);
+    c.cairo_pattern_add_color_stop_rgba(tab, 1.0, tfoot[0], tfoot[1], tfoot[2], a);
+    c.cairo_move_to(cr, t[0], t[1]);
+    c.cairo_line_to(cr, r[0], r[1]);
+    c.cairo_line_to(cr, b[0], b[1]);
+    c.cairo_line_to(cr, l[0], l[1]);
+    c.cairo_close_path(cr);
+    c.cairo_set_source(cr, tab);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(tab);
+    // THE CAUSTIC — light that went in at the top left and pooled against the lower right wall.
+    c.cairo_save(cr);
+    c.cairo_move_to(cr, t[0], t[1]);
+    c.cairo_line_to(cr, r[0], r[1]);
+    c.cairo_line_to(cr, b[0], b[1]);
+    c.cairo_line_to(cr, l[0], l[1]);
+    c.cairo_close_path(cr);
+    c.cairo_clip(cr);
+    {
+        const kx = cx + kk * 0.12;
+        const ky = cy + kk * 0.30;
+        const kr = kk * 0.34;
+        const kc = c.cairo_pattern_create_radial(kx, ky, 0.0, kx, ky, kr);
+        const ch = mix3(hi, WHITE, 0.50);
+        c.cairo_pattern_add_color_stop_rgba(kc, 0.00, ch[0], ch[1], ch[2], 0.38 * a);
+        c.cairo_pattern_add_color_stop_rgba(kc, 0.55, ch[0], ch[1], ch[2], 0.13 * a);
+        c.cairo_pattern_add_color_stop_rgba(kc, 1.00, ch[0], ch[1], ch[2], 0.0);
+        c.cairo_set_source(cr, kc);
+        c.cairo_arc(cr, kx, ky, kr, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(kc);
+    }
+    c.cairo_restore(cr);
+
+    // THE SPECULAR — the sunward plane, bright at the girdle and gone by the table, plus the lit girdle run.
+    {
+        const o0 = P[3];
+        const o1 = P[0];
+        const in1 = T[0];
+        const in0 = T[3];
+        const gl = c.cairo_pattern_create_linear(o0[0], o0[1], in1[0], in1[1]);
+        c.cairo_pattern_add_color_stop_rgba(gl, 0.0, 1, 1, 1, 0.40 * a);
+        c.cairo_pattern_add_color_stop_rgba(gl, 0.55, 1, 1, 1, 0.10 * a);
+        c.cairo_pattern_add_color_stop_rgba(gl, 1.0, 1, 1, 1, 0.0);
+        c.cairo_move_to(cr, o0[0], o0[1]);
+        c.cairo_line_to(cr, o1[0], o1[1]);
+        c.cairo_line_to(cr, in1[0], in1[1]);
+        c.cairo_line_to(cr, in0[0], in0[1]);
+        c.cairo_close_path(cr);
+        c.cairo_set_source(cr, gl);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(gl);
+        c.cairo_set_line_width(cr, @max(1.2, kk * 0.018));
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.34 * a);
+        c.cairo_move_to(cr, P[3][0], P[3][1]);
+        c.cairo_line_to(cr, P[0][0], P[0][1]);
+        c.cairo_stroke(cr);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.16 * a);
+        c.cairo_move_to(cr, P[0][0], P[0][1]);
+        c.cairo_line_to(cr, P[1][0], P[1][1]);
+        c.cairo_stroke(cr);
+    }
+}
+
+fn facetsStep(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // three concentric octagons, each a band, each split radially so the light falls across it. The most
+    // convincing stone of the first pass, so it is kept and only lifted.
+    inline for (.{ 0.88, 0.66, 0.44 }) |k| {
+        const w = s * 0.92 * k;
+        const h = s * 0.96 * k;
+        const kk = 0.34;
+        const eight = [8][2]f64{
+            .{ cx - w * (1 - kk), cy - h }, .{ cx + w * (1 - kk), cy - h },
+            .{ cx + w, cy - h * (1 - kk) }, .{ cx + w, cy + h * (1 - kk) },
+            .{ cx + w * (1 - kk), cy + h }, .{ cx - w * (1 - kk), cy + h },
+            .{ cx - w, cy + h * (1 - kk) }, .{ cx - w, cy - h * (1 - kk) },
+        };
+        var i: usize = 0;
+        while (i < 8) : (i += 1) {
+            const p0 = eight[i];
+            const p1 = eight[(i + 1) % 8];
+            const dx = (p0[0] + p1[0]) * 0.5 - cx;
+            const dy = (p0[1] + p1[1]) * 0.5 - cy;
+            const norm = @max(@sqrt(dx * dx + dy * dy), 1e-6);
+            const t = litAt(dx / norm, dy / norm) * (0.50 + 0.50 * k) + 0.04 * jitter(i);
+            facet(cr, &.{ .{ cx, cy }, p0, p1 }, facetCol(lo, hi, t), a);
+        }
+    }
+}
+
+fn facetsNugget(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // GOLD, THE FIFTH PASS. Third was a potato, fourth was a crystal. The review of the fourth named the
+    // three causes exactly: the dark faces had been desaturated into grey-olive (so the lump read as clear
+    // quartz with a yellow core), the speculars CURVED across flat faces (a flat metal face shows a
+    // STRAIGHT band), and the little white flecks sat there like air bubbles in resin. So:
+    //   * every face is GOLD at its own brightness — value comes from scaling the gold, never from greying it
+    //   * every specular is STRAIGHT, hard, and lives inside ONE face
+    //   * the crevices are hard-edged dark WEDGES at the joins, which is what a geometric occlusion is
+    //   * no flecks of any kind, and one warm bounce at the bottom, because gold in a lit room is never dead
+    _ = lo;
+    _ = hi;
+
+    // the value ramp: gold that keeps its saturation all the way down
+    // IN-SITU MEASUREMENT, 2026-12-19: on the real cabinet the gold's mean luminance came in at 0.61
+    // against 0.74 for the sapphire and 0.78 for a number symbol — the nugget was the darkest thing on the
+    // board and read as a brown rock. Saturated-but-dark is exactly how gold goes MUDDY. So the ramp now
+    // starts at 0.32 of full value instead of 0.0: the darkest face is a deep gold, never a brown, and the
+    // whole lump sits up at the luminance the rest of the deck lives at.
+    const ramp = struct {
+        fn col(v: f64) [3]f64 {
+            const t = 0.32 + 0.68 * @max(0.0, @min(1.0, v));
+            return .{ @min(1.0, 0.99 * t + 0.01), 0.87 * t, 0.19 * t };
+        }
+    };
+
+    const faces = [_]struct { v: f64, pts: []const [2]f64, dx: f64, dy: f64 }{
+        .{ .v = 1.00, .dx = -0.30, .dy = -0.42, .pts = &.{ .{ -0.60, -0.90 }, .{ -0.02, -1.05 }, .{ 0.14, -0.30 }, .{ -0.44, -0.22 }, .{ -0.88, -0.52 } } },
+        .{ .v = 0.78, .dx = 0.30, .dy = -0.34, .pts = &.{ .{ -0.02, -1.05 }, .{ 0.50, -0.84 }, .{ 0.56, -0.18 }, .{ 0.14, -0.30 } } },
+        .{ .v = 0.52, .dx = 0.40, .dy = 0.10, .pts = &.{ .{ 0.50, -0.84 }, .{ 0.88, -0.36 }, .{ 1.06, 0.22 }, .{ 0.56, -0.18 } } },
+        .{ .v = 0.32, .dx = 0.10, .dy = 0.40, .pts = &.{ .{ 1.06, 0.22 }, .{ 0.74, 0.70 }, .{ 0.26, 1.00 }, .{ 0.16, 0.34 }, .{ 0.56, -0.18 } } },
+        .{ .v = 0.18, .dx = -0.10, .dy = 0.40, .pts = &.{ .{ 0.26, 1.00 }, .{ -0.30, 0.92 }, .{ -0.44, 0.34 }, .{ 0.16, 0.34 } } },
+        .{ .v = 0.46, .dx = -0.34, .dy = 0.06, .pts = &.{ .{ -0.30, 0.92 }, .{ -0.82, 0.58 }, .{ -1.04, 0.06 }, .{ -0.88, -0.52 }, .{ -0.44, -0.22 }, .{ -0.44, 0.34 } } },
+        .{ .v = 0.88, .dx = -0.24, .dy = -0.30, .pts = &.{ .{ -0.88, -0.52 }, .{ -0.60, -0.90 }, .{ -0.44, -0.22 } } },
+    };
+    inline for (faces) |f| {
+        const base = ramp.col(f.v);
+        const top = ramp.col(@min(1.0, f.v * 1.16));
+        const bot = ramp.col(f.v * 0.74);
+        const fp = c.cairo_pattern_create_linear(cx + (f.dx - 0.42) * s, cy + (f.dy - 0.42) * s, cx + (f.dx + 0.46) * s, cy + (f.dy + 0.46) * s);
+        c.cairo_pattern_add_color_stop_rgba(fp, 0.00, top[0], top[1], top[2], a);
+        c.cairo_pattern_add_color_stop_rgba(fp, 0.55, base[0], base[1], base[2], a);
+        c.cairo_pattern_add_color_stop_rgba(fp, 1.00, bot[0], bot[1], bot[2], a);
+        c.cairo_set_source(cr, fp);
+        for (f.pts, 0..) |pt, vi| {
+            const px = cx + pt[0] * s;
+            const py = cy + pt[1] * s;
+            if (vi == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+        }
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(fp);
+    }
+
+    // THE JOINS — a hard-edged dark wedge along each concave junction. A soft round shadow reads as a
+    // refraction; a wedge reads as two planes meeting and losing the light between them.
+    inline for (.{
+        .{ .pts = [_][2]f64{ .{ -0.52, -0.28 }, .{ -0.36, 0.10 }, .{ -0.20, 0.04 }, .{ -0.40, -0.30 } }, .al = @as(f64, 0.80) },
+        .{ .pts = [_][2]f64{ .{ 0.30, 0.98 }, .{ 0.14, 0.40 }, .{ 0.40, 0.44 }, .{ 0.50, 0.90 } }, .al = @as(f64, 0.62) },
+    }) |join| {
+        c.cairo_set_source_rgba(cr, 0.09, 0.045, 0.008, join.al * a);
+        for (join.pts, 0..) |pt, vi| {
+            const px = cx + pt[0] * s;
+            const py = cy + pt[1] * s;
+            if (vi == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+        }
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+    }
+
+    // THE SPECULARS — straight, hard, and each one inside a single face: on a flat plane a reflected light
+    // is a band with straight sides, and the ends fall off over a few percent, not over the whole stroke.
+    const bands = [4]struct { ax: f64, ay: f64, bx: f64, by: f64, w: f64, al: f64 }{
+        .{ .ax = -0.62, .ay = -0.66, .bx = -0.10, .by = -0.80, .w = 0.030, .al = 1.00 },
+        .{ .ax = 0.02, .ay = -0.72, .bx = 0.40, .by = -0.44, .w = 0.024, .al = 0.90 },
+        .{ .ax = 0.50, .ay = -0.62, .bx = 0.80, .by = -0.24, .w = 0.018, .al = 0.62 },
+        .{ .ax = -0.62, .ay = -0.34, .bx = -0.44, .by = -0.06, .w = 0.016, .al = 0.50 },
+    };
+    inline for (bands) |bd| {
+        const ax = cx + bd.ax * s;
+        const ay = cy + bd.ay * s;
+        const bx = cx + bd.bx * s;
+        const by = cy + bd.by * s;
+        const sp = c.cairo_pattern_create_linear(ax, ay, bx, by);
+        c.cairo_pattern_add_color_stop_rgba(sp, 0.00, 1, 1, 0.97, 0.0);
+        c.cairo_pattern_add_color_stop_rgba(sp, 0.10, 1, 1, 0.99, bd.al * a);
+        c.cairo_pattern_add_color_stop_rgba(sp, 0.90, 1, 1, 0.96, bd.al * a);
+        c.cairo_pattern_add_color_stop_rgba(sp, 1.00, 1, 0.98, 0.88, 0.0);
+        c.cairo_set_source(cr, sp);
+        c.cairo_set_line_cap(cr, c.LINE_CAP_BUTT);
+        c.cairo_set_line_width(cr, @max(bd.w * s, 0.9));
+        c.cairo_move_to(cr, ax, ay);
+        c.cairo_line_to(cr, bx, by);
+        c.cairo_stroke(cr);
+        c.cairo_pattern_destroy(sp);
+    }
+
+    // THE BOUNCE — gold in a lit room picks up the room's floor on its shadow side. Without this the dark
+    // faces go to mud; with it they go to bronze, which is what gold does.
+    const bounce = c.cairo_pattern_create_linear(cx + s * 0.10, cy + s * 0.20, cx + s * 0.70, cy + s * 0.80);
+    c.cairo_pattern_add_color_stop_rgba(bounce, 0.0, 0.62, 0.36, 0.06, 0.0);
+    c.cairo_pattern_add_color_stop_rgba(bounce, 1.0, 0.72, 0.42, 0.07, 0.34 * a);
+    c.cairo_set_source(cr, bounce);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(bounce);
+
+    // THE RIM — all the way round, warm white, and the sunward side doubled. On a dark green reel a lump of
+    // metal needs an edge of its own or it sinks into the background; the rim is what the other symbols have
+    // (they are bright fills on dark glass) and this is the metal's equivalent.
+    path(cr, .nugget, cx, cy, s);
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, 1.0, 0.88, 0.46, 0.34 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.055, 1.5));
+    c.cairo_stroke(cr);
+    path(cr, .nugget, cx, cy, s);
+    c.cairo_set_source_rgba(cr, 1.0, 0.97, 0.82, 0.46 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.026, 0.9));
+    c.cairo_stroke(cr);
+}
+
+fn facetsCabochon(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // AMBER, THE THIRD PASS (Barticus, 2026-12-19: "amber bad"). What was wrong was not the colour: it was
+    // that the body was bright in the middle and brightest at the RIM all the way round, which is the shading
+    // of a plastic bead. Resin is TRANSLUCENT, and translucency is not a rim glow — it is DIRECTION: light
+    // comes through from one side, so the thin far edge burns, the thick middle goes dark honey, and the lit
+    // side is lit by the surface and not by the interior. So the stone is built as three weights — thick
+    // core, thin burning edge, polished face — plus flow bands, an inclusion, and one wet streak.
+    // IN-SITU MEASUREMENT, 2026-12-19: amber and gold were within two degrees of hue and within 0.06 of
+    // luminance on the cabinet, so at spinning speed they were the same brown smudge. Amber is now pushed
+    // toward COPPER (its red is up and its green down) and lifted: it is the warm bright symbol of the pair,
+    // and the nugget is the yellow one. Different hue, different value, same family.
+    const amp_hi = [3]f64{ 1.00, 0.56, 0.16 };
+    const amp_lo = [3]f64{ 0.50, 0.17, 0.02 };
+    const deep = mix3(amp_lo, amp_hi, 0.30);
+    const glow = mix3(amp_hi, [3]f64{ 1.0, 0.78, 0.30 }, 0.60);
+    const dark = mix3(deep, [3]f64{ 0.22, 0.07, 0.0 }, 0.40);
+    _ = lo;
+    _ = hi;
+
+    // 1 THE THICK CORE — dark honey, off-centre, low. Thickness is the only source of darkness in resin.
+    const body = c.cairo_pattern_create_radial(cx - s * 0.06, cy + s * 0.10, s * 0.02, cx - s * 0.06, cy + s * 0.10, s * 1.30);
+    c.cairo_pattern_add_color_stop_rgba(body, 0.00, dark[0], dark[1], dark[2], a);
+    c.cairo_pattern_add_color_stop_rgba(body, 0.34, deep[0], deep[1], deep[2], a);
+    c.cairo_pattern_add_color_stop_rgba(body, 0.70, amp_hi[0], amp_hi[1], amp_hi[2], a);
+    c.cairo_pattern_add_color_stop_rgba(body, 1.00, glow[0], glow[1], glow[2], a);
+    c.cairo_set_source(cr, body);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(body);
+
+    // 2 THE TRANSMISSION — one side of the stone is burning, and it is the side away from the key light.
+    //   A tight hot spot where the resin is thinnest, inside a much wider warm bleed.
+    {
+        const tx = cx + s * 0.52;
+        const ty = cy + s * 0.50;
+        const wide = c.cairo_pattern_create_radial(tx, ty, s * 0.02, tx, ty, s * 0.86);
+        c.cairo_pattern_add_color_stop_rgba(wide, 0.00, 1.0, 0.80, 0.28, 0.52 * a);
+        c.cairo_pattern_add_color_stop_rgba(wide, 0.55, 1.0, 0.72, 0.26, 0.16 * a);
+        c.cairo_pattern_add_color_stop_rgba(wide, 1.00, 1.0, 0.66, 0.22, 0.0);
+        c.cairo_set_source(cr, wide);
+        c.cairo_paint(cr);
+        c.cairo_pattern_destroy(wide);
+        const hot = c.cairo_pattern_create_radial(tx, ty, 0.0, tx, ty, s * 0.30);
+        c.cairo_pattern_add_color_stop_rgba(hot, 0.00, 1.0, 0.94, 0.66, 0.70 * a);
+        c.cairo_pattern_add_color_stop_rgba(hot, 1.00, 1.0, 0.80, 0.34, 0.0);
+        c.cairo_set_source(cr, hot);
+        c.cairo_paint(cr);
+        c.cairo_pattern_destroy(hot);
+    }
+
+    // 3 THE THICK FOOT — a heavier shadow low and left, so the lump has a bottom that is not a rim
+    const term = c.cairo_pattern_create_radial(cx - s * 0.34, cy + s * 0.46, s * 0.04, cx - s * 0.34, cy + s * 0.46, s * 0.92);
+    c.cairo_pattern_add_color_stop_rgba(term, 0.00, dark[0], dark[1], dark[2], 0.52 * a);
+    c.cairo_pattern_add_color_stop_rgba(term, 0.70, deep[0], deep[1], deep[2], 0.22 * a);
+    c.cairo_pattern_add_color_stop_rgba(term, 1.00, deep[0], deep[1], deep[2], 0.0);
+    c.cairo_set_source(cr, term);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(term);
+
+    // 4 THE FLOW BANDS — resin cooled in waves. Two broad, soft, curved bands of deeper colour, wide and at
+    //   low alpha so they have no edge: this is the texture that says "fossil" and no plastic has it.
+    inline for (.{ .{ @as(f64, -0.66), @as(f64, -0.20), @as(f64, -0.10), @as(f64, 0.06), @as(f64, 0.40), @as(f64, 0.34) }, .{ @as(f64, 0.02), @as(f64, 0.46), @as(f64, 0.44), @as(f64, 0.16), @as(f64, 0.24), @as(f64, -0.10) } }) |fb| {
+        c.cairo_new_path(cr);
+        c.cairo_move_to(cr, cx + fb[0] * s, cy + fb[1] * s);
+        c.cairo_curve_to(cr, cx + (fb[0] + fb[2] * 0.5) * s, cy + (fb[1] + fb[3] * 0.6) * s, cx + (fb[0] + fb[2]) * s, cy + (fb[1] + fb[3] * 0.4) * s, cx + (fb[0] + fb[2] + fb[4] * 0.6) * s, cy + (fb[1] + fb[3] + fb[5]) * s);
+        c.cairo_set_source_rgba(cr, deep[0] * 0.85, deep[1] * 0.80, deep[2] * 0.75, 0.16 * a);
+        c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+        c.cairo_set_line_width(cr, @max(s * 0.17, 2.0));
+        c.cairo_stroke(cr);
+        c.cairo_set_line_width(cr, @max(s * 0.07, 1.2));
+        c.cairo_set_source_rgba(cr, glow[0], glow[1] * 0.92, glow[2] * 0.80, 0.10 * a);
+        c.cairo_stroke(cr);
+    }
+
+    // 5 THE INCLUSION — a speck of the forest, off-centre, the way everything trapped in amber is. It reads
+    //   as inside the stone only if the resin immediately around it is lifted: a dark dot on dark honey is a
+    //   smudge, a dark dot in a small pool of light is a thing suspended in resin.
+    const ix = cx + s * 0.08;
+    const iy = cy - s * 0.10;
+    const halo = c.cairo_pattern_create_radial(ix, iy, 0.0, ix, iy, s * 0.24);
+    c.cairo_pattern_add_color_stop_rgba(halo, 0.00, glow[0], glow[1], glow[2], 0.30 * a);
+    c.cairo_pattern_add_color_stop_rgba(halo, 1.00, glow[0], glow[1], glow[2], 0.0);
+    c.cairo_set_source(cr, halo);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(halo);
+    // THE BUG IS THE SYMBOL (downscale review, 2026-12-19: "the mosquito becomes an illegible speck … the
+    // embedded insect is the primary visual storytelling element that separates amber from generic orange
+    // jelly"). So it is bigger and simpler: an oval abdomen, a round head, two swept wings and three legs —
+    // a silhouette that survives being 18 pixels wide. Detail inside it is wasted at card size, so there is
+    // none: just the shape, dark, in its pool of light.
+    {
+        const bugDark = [3]f64{ 0.12, 0.075, 0.025 };
+        // wings first, so the body sits on them: two soft light ovals
+        inline for (.{ .{ @as(f64, 0.030), @as(f64, -0.052), @as(f64, 0.86), @as(f64, -0.42) }, .{ @as(f64, 0.086), @as(f64, 0.052), @as(f64, 0.72), @as(f64, 0.38) } }) |wg| {
+            c.cairo_save(cr);
+            c.cairo_translate(cr, ix + wg[0] * s, iy + wg[1] * s);
+            c.cairo_rotate(cr, wg[3]);
+            c.cairo_scale(cr, s * 0.070, s * 0.036);
+            c.cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, std.math.tau);
+            c.cairo_restore(cr);
+            c.cairo_set_source_rgba(cr, glow[0], glow[1], glow[2], 0.20 * a * wg[2]);
+            c.cairo_fill(cr);
+        }
+        // abdomen
+        c.cairo_save(cr);
+        c.cairo_translate(cr, ix + s * 0.052, iy + s * 0.014);
+        c.cairo_scale(cr, s * 0.106, s * 0.070);
+        c.cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, std.math.tau);
+        c.cairo_restore(cr);
+        c.cairo_set_source_rgba(cr, bugDark[0], bugDark[1], bugDark[2], 0.82 * a);
+        c.cairo_fill(cr);
+        // head
+        c.cairo_arc(cr, ix - s * 0.062, iy - s * 0.008, s * 0.052, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        // antennae and legs: short, straight, the same ink as the body
+        c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+        c.cairo_set_line_width(cr, @max(s * 0.019, 0.8));
+        c.cairo_set_source_rgba(cr, bugDark[0], bugDark[1], bugDark[2], 0.80 * a);
+        c.cairo_move_to(cr, ix - s * 0.072, iy - s * 0.028);
+        c.cairo_line_to(cr, ix - s * 0.116, iy - s * 0.070);
+        c.cairo_stroke(cr);
+        c.cairo_move_to(cr, ix - s * 0.060, iy + s * 0.030);
+        c.cairo_line_to(cr, ix - s * 0.094, iy + s * 0.082);
+        c.cairo_stroke(cr);
+        c.cairo_move_to(cr, ix + s * 0.010, iy + s * 0.052);
+        c.cairo_line_to(cr, ix - s * 0.010, iy + s * 0.114);
+        c.cairo_stroke(cr);
+        c.cairo_move_to(cr, ix + s * 0.086, iy + s * 0.054);
+        c.cairo_line_to(cr, ix + s * 0.108, iy + s * 0.112);
+        c.cairo_stroke(cr);
+        // a faint light line down the abdomen: the only interior detail the bug gets
+        c.cairo_set_source_rgba(cr, glow[0], glow[1], glow[2], 0.22 * a);
+        c.cairo_set_line_width(cr, @max(s * 0.010, 0.5));
+        c.cairo_move_to(cr, ix + s * 0.020, iy - s * 0.024);
+        c.cairo_line_to(cr, ix + s * 0.086, iy - s * 0.006);
+        c.cairo_stroke(cr);
+    }
+
+    // 6 THE FACE — a polished surface is a big SOFT glare plus one small HARD catch. The soft one is the
+    //   room; the hard one is the window. Amber without both reads as wax.
+    {
+        const sx = cx - s * 0.34;
+        const sy = cy - s * 0.44;
+        const soft = c.cairo_pattern_create_radial(sx, sy, 0.0, sx, sy, s * 0.74);
+        c.cairo_pattern_add_color_stop_rgba(soft, 0.00, 1.0, 0.99, 0.92, 0.30 * a);
+        c.cairo_pattern_add_color_stop_rgba(soft, 0.45, 1.0, 0.97, 0.86, 0.11 * a);
+        c.cairo_pattern_add_color_stop_rgba(soft, 1.00, 1.0, 0.95, 0.80, 0.0);
+        c.cairo_set_source(cr, soft);
+        c.cairo_paint(cr);
+        c.cairo_pattern_destroy(soft);
+    }
+    const st = c.cairo_pattern_create_linear(cx - s * 0.62, cy - s * 0.66, cx + s * 0.06, cy - s * 0.12);
+    c.cairo_pattern_add_color_stop_rgba(st, 0.0, 1.0, 0.99, 0.94, 0.0);
+    c.cairo_pattern_add_color_stop_rgba(st, 0.45, 1.0, 0.99, 0.94, 0.62 * a);
+    c.cairo_pattern_add_color_stop_rgba(st, 1.0, 1.0, 0.99, 0.94, 0.0);
+    c.cairo_set_source(cr, st);
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+    // The streak is TWO strokes of unequal width and length, offset by a hair: a mirror on a hand-polished
+    // surface never gives one perfect rounded bar (review: "overly uniform, synthetic specular highlight
+    // bar … hints at moulded plastic").
+    c.cairo_set_line_width(cr, @max(s * 0.058, 1.2));
+    c.cairo_move_to(cr, cx - s * 0.54, cy - s * 0.32);
+    c.cairo_curve_to(cr, cx - s * 0.36, cy - s * 0.58, cx - s * 0.10, cy - s * 0.68, cx + s * 0.07, cy - s * 0.62);
+    c.cairo_stroke(cr);
+    c.cairo_pattern_destroy(st);
+    {
+        const st2 = c.cairo_pattern_create_linear(cx - s * 0.50, cy - s * 0.40, cx - s * 0.02, cy - s * 0.56);
+        c.cairo_pattern_add_color_stop_rgba(st2, 0.0, 1.0, 0.99, 0.94, 0.0);
+        c.cairo_pattern_add_color_stop_rgba(st2, 0.40, 1.0, 0.99, 0.94, 0.34 * a);
+        c.cairo_pattern_add_color_stop_rgba(st2, 1.0, 1.0, 0.99, 0.94, 0.0);
+        c.cairo_set_source(cr, st2);
+        c.cairo_set_line_width(cr, @max(s * 0.024, 0.8));
+        c.cairo_move_to(cr, cx - s * 0.46, cy - s * 0.44);
+        c.cairo_curve_to(cr, cx - s * 0.30, cy - s * 0.64, cx - s * 0.10, cy - s * 0.72, cx + s * 0.01, cy - s * 0.68);
+        c.cairo_stroke(cr);
+        c.cairo_pattern_destroy(st2);
+    }
+    c.cairo_set_source_rgba(cr, 1.0, 0.99, 0.95, 0.88 * a);
+    c.cairo_arc(cr, cx - s * 0.30, cy - s * 0.20, s * 0.032, 0.0, std.math.tau);
+    c.cairo_fill(cr);
+
+    // 7 THE THIN EDGE — where the resin is a millimetre thick it stops being amber and becomes light. A
+    //   narrow burning run along the lower-right contour, clipped to the stone so it hugs the edge.
+    path(cr, .cabochon, cx, cy, s);
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, 1.0, 0.74, 0.28, 0.30 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.045, 1.2));
+    c.cairo_stroke(cr);
+    // and a warm-white edge all round, like the gold's: on the dark reel a translucent stone has to own its
+    // outline or it reads as a hole in the glass. This is the number symbols' trick, applied to resin.
+    path(cr, .cabochon, cx, cy, s);
+    c.cairo_set_source_rgba(cr, 1.0, 0.92, 0.66, 0.44 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.022, 0.8));
+    c.cairo_stroke(cr);
+}
+
+fn bodyFill(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // THE SUBSTANCE: the stone's own colour, lit at the top-left and deep at the foot. Every facet sits on
+    // this, so no cut can be missing a body and none can leak outside its outline.
+    const cap = mix3(hi, WHITE, 0.22);
+    const foot = mix3(lo, hi, 0.30);
+    const p = c.cairo_pattern_create_linear(cx - s * 0.7, cy - s * 0.9, cx + s * 0.6, cy + s * 0.9);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, cap[0], cap[1], cap[2], a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.38, hi[0], hi[1], hi[2], a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, foot[0], foot[1], foot[2], a);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(p);
+}
+
+/// A whole stone: body, facets (clipped to the cut), caustic, bloom, depth, sparkle, girdle. `lo`/`hi` are
+/// the same two stops the card's hue ramp gives, so a gem is the same colour as the rest of its card and
+/// reads as that symbol and no other.
+pub fn paint(cr: *c.cairo_t, cut: Cut, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // 0 THE BODY — the outline is built here and filled once, so every cut starts from a solid stone
+    path(cr, cut, cx, cy, s);
+    // A COLOURLESS STONE HAS NO WARM UNDERLAY. bodyFill paints the slot's own ramp, and on the diamonds that
+    // ramp is still the warm figure's: every seam between facets leaked a gold hairline. The front gem gets a
+    // cool underlay so a seam reads as a seam, not as gold showing through.
+    if (cut == .gem) {
+        bodyFill(cr, cx, cy, s, .{ 0.24, 0.26, 0.34 }, .{ 0.86, 0.90, 0.98 }, a);
+    } else {
+        bodyFill(cr, cx, cy, s, lo, hi, a);
+    }
+
+    // 1 THE FACETS AND THE THREE GLOBAL PASSES, all clipped to the cut
+    c.cairo_save(cr);
+    path(cr, cut, cx, cy, s);
+    c.cairo_clip(cr);
+    switch (cut) {
+        // the two cut stones take the crown lattice: a real crown reads as a real stone
+        .brilliant => facetsCrown(cr, cx, cy, s, 1.00, lo, hi, .{ 0.30, 0.92, 1.00 }, a),
+        .oval => facetsCrown(cr, cx, cy, s, 0.80, lo, hi, .{ 1.00, 0.30, 0.55 }, a),
+        .kite => facetsKite(cr, cx, cy, s, lo, hi, a),
+        .step => facetsStep(cr, cx, cy, s, lo, hi, a),
+        .nugget => facetsNugget(cr, cx, cy, s, lo, hi, a),
+        .cabochon => facetsCabochon(cr, cx, cy, s, lo, hi, a),
+        .coin => facetsCoin(cr, cx, cy, s, lo, hi, a),
+        .pear => facetsPear(cr, cx, cy, s, lo, hi, a),
+        .princess => facetsPrincess(cr, cx, cy, s, lo, hi, a),
+        .opal => facetsOpal(cr, cx, cy, s, lo, hi, a),
+        .gem => facetsGem(cr, cx, cy, s, lo, hi, a),
+        .emerald => kiteCut(cr, cx, cy, s, a, false),
+        .keygem => kiteCut(cr, cx, cy, s, a, true),
+        .marquise => facetsMarquise(cr, cx, cy, s, lo, hi, a),
+    }
+
+    // METAL IS NOT TRANSPARENT (Barticus, 2026-12-19: "the gold nugget looks like 'gold glass'"). The caustic
+    // and the table bloom are what make glass look like glass; over raw gold they made gold-coloured glass,
+    // which is the exact fault he named. Gold keeps the depth and the contour and loses both glass passes.
+    if (cut == .nugget or cut == .coin) {
+        c.cairo_restore(cr);
+        path(cr, cut, cx, cy, s);
+        c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+        const rim_g = mix3(lo, hi, 0.08);
+        c.cairo_set_source_rgba(cr, rim_g[0], rim_g[1], rim_g[2], 0.80 * a);
+        c.cairo_set_line_width(cr, @max(s * 0.028, 1.0));
+        c.cairo_stroke(cr);
+        path(cr, cut, cx, cy, s);
+        // the kite takes the lightest contour on the board: it is the one stone carrying a full facet diagram, and
+    // a heavy outline over it flattens the work (reviewer's note, 2026-12-19)
+    const contour_a: f64 = if (cut == .kite) 0.34 * a else 0.55 * a;
+    c.cairo_set_source_rgba(cr, 0.035, 0.045, 0.040, contour_a);
+        c.cairo_set_line_width(cr, @max(s * 0.020, 1.0));
+        c.cairo_stroke(cr);
+        return;
+    }
+
+    // A CUT DIAMOND HAS NO DOME TO BLOOM. The soft caustic and the wide table bloom are what make a cabochon
+    // or a polished face read as glass — laid over a faceted stone they say "smooth curved surface with lines
+    // drawn on it", which is the exact review every pass of the pear came back with. The faceted cuts skip
+    // both and flash inside their own planes instead (see facetsPear / facetsPrincess).
+    const flat_facet = cut == .pear or cut == .princess or cut == .gem or cut == .emerald or cut == .keygem;
+
+    // 2 THE CAUSTIC — light that came back out of the middle of the stone. Every real stone has it, and no
+    //   illustration of one is convincing without it: it is the difference between coloured glass and a
+    //   coloured shape.
+    if (!flat_facet) {
+    const caustic = c.cairo_pattern_create_radial(cx + s * 0.06, cy + s * 0.30, s * 0.02, cx + s * 0.06, cy + s * 0.30, s * 0.80);
+    const lit = mix3(hi, WHITE, 0.35);
+    c.cairo_pattern_add_color_stop_rgba(caustic, 0.0, lit[0], lit[1], lit[2], 0.30 * a);
+    c.cairo_pattern_add_color_stop_rgba(caustic, 1.0, lit[0], lit[1], lit[2], 0.0);
+    c.cairo_set_source(cr, caustic);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(caustic);
+
+    // 3 THE TABLE'S BLOOM — the wide glare of a polished face, in the light's own corner
+    const bloom = c.cairo_pattern_create_radial(cx - s * 0.34, cy - s * 0.44, 0.0, cx - s * 0.34, cy - s * 0.44, s * 1.02);
+    c.cairo_pattern_add_color_stop_rgba(bloom, 0.00, 1.0, 1.0, 1.0, 0.26 * a);
+    c.cairo_pattern_add_color_stop_rgba(bloom, 0.28, 1.0, 1.0, 1.0, 0.06 * a);
+    c.cairo_pattern_add_color_stop_rgba(bloom, 1.00, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_set_source(cr, bloom);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(bloom);
+    }
+
+    // 4 THE DEPTH — the foot of a stone is its darkest part. This is the pass the first iteration overdid:
+    //   0.46 of black at the foot turned every stone into a silhouette. A quarter, in the stone's own deep
+    //   tone rather than black.
+    const deep = mix3(lo, hi, 0.12);
+    const depth = c.cairo_pattern_create_linear(cx, cy + s * 0.05, cx, cy + s);
+    c.cairo_pattern_add_color_stop_rgba(depth, 0.0, deep[0], deep[1], deep[2], 0.0);
+    c.cairo_pattern_add_color_stop_rgba(depth, 1.0, deep[0], deep[1], deep[2], 0.40 * a);
+    c.cairo_set_source(cr, depth);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(depth);
+    c.cairo_restore(cr);
+
+    // 5 THE SPECULAR — and it belongs to the CUT. A board of six identical four-point stars is a sticker
+    //   sheet: a brilliant throws a star, a step cut throws a quiet short glint, a cabochon throws a dot (in
+    //   its facet pass), and raw gold throws none at all.
+    // THE RUBY KEEPS ITS MOUTH SHUT: the dark stone of the set throws no flash. A reviewer counted the same
+    // four-point star on seven of thirteen symbols in the same corner at the same size — a watermark, not
+    // light. Now the kite and the brilliant flash, the step and the nugget glint, the ruby and the dome stay
+    // quiet, and the wild (outside this module) owns the only big star.
+    // A SOFT BLOOM, NOT A CLIPART STAR. The four-point cross was read — correctly — as the single most
+    // cartoonish mark on the board: a rigid white asterisk. Real light on a polished stone is a soft bloom
+    // with one short streak along a facet edge, so that is what the stones throw now. The ruby and the dome
+    // keep their mouths shut; the kite, the sapphire and the step catch the light.
+    // THE KITE OPTED OUT (2026-12-19): its flash is painted INSIDE its facets — a wedge on the top-left
+    // course — because a soft blob over step-cut planes was the one thing a reviewer could name as "not light".
+    const star = cut != .cabochon and cut != .oval and cut != .kite and !flat_facet;
+    if (star) {
+        const sx = cx - s * 0.30;
+        const sy = cy - s * 0.40;
+        const r = if (cut == .step) s * 0.16 else s * 0.26;
+        const dot = c.cairo_pattern_create_radial(sx, sy, 0.0, sx, sy, r);
+        c.cairo_pattern_add_color_stop_rgba(dot, 0.00, 1, 1, 1, if (cut == .step) 0.62 * a else 0.72 * a);
+        c.cairo_pattern_add_color_stop_rgba(dot, 0.35, 1, 1, 1, 0.26 * a);
+        c.cairo_pattern_add_color_stop_rgba(dot, 1.00, 1, 1, 1, 0.0);
+        c.cairo_set_source(cr, dot);
+        c.cairo_arc(cr, sx, sy, r, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(dot);
+        // one short streak, along the facet edge the light is running down
+        c.cairo_save(cr);
+        c.cairo_translate(cr, sx, sy);
+        c.cairo_rotate(cr, -0.62);
+        const st = c.cairo_pattern_create_linear(-r * 0.9, 0.0, r * 0.9, 0.0);
+        c.cairo_pattern_add_color_stop_rgba(st, 0.0, 1, 1, 1, 0.0);
+        c.cairo_pattern_add_color_stop_rgba(st, 0.5, 1, 1, 1, if (cut == .step) @as(f64, 0.50 * a) else @as(f64, 0.66 * a));
+        c.cairo_pattern_add_color_stop_rgba(st, 1.0, 1, 1, 1, 0.0);
+        c.cairo_set_source(cr, st);
+        c.cairo_scale(cr, 1.0, 0.20);
+        c.cairo_arc(cr, 0.0, 0.0, r * 0.95, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(st);
+        c.cairo_restore(cr);
+    }
+
+    // 6 THE GIRDLE — the cut's own edge, so the stone sits ON the card instead of floating on it
+    path(cr, cut, cx, cy, s);
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    // A COLOURLESS STONE HAS NO WARM RIM. The girdle colour is taken from the slot's ramp, and the slot's
+    // ramp is still the amber figure's — which put a bronze outline round a silver diamond and made it look
+    // like a different family of object. The diamonds take a neutral dark edge instead.
+    const rim = if (flat_facet) [3]f64{ 0.11, 0.12, 0.14 } else mix3(lo, hi, 0.08);
+    c.cairo_set_source_rgba(cr, rim[0], rim[1], rim[2], 0.80 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.028, 1.0));
+    c.cairo_stroke(cr);
+
+    // 7 THE CONTOUR — everything on this deck is drawn on a dark card, and every object needs its own edge
+    //   or it reads as a hole punched in the glass. The dome was the one symbol without one (a reviewer:
+    //   "the only borderless symbol in the set") because its own rim is a soft colour, not an edge. One
+    //   hairline, the same weight for all six, so the stones share an outline the way the letters do.
+    path(cr, cut, cx, cy, s);
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, 0.035, 0.045, 0.040, 0.55 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.020, 1.0));
+    c.cairo_stroke(cr);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// THE PEAR — a champagne diamond
+// ---------------------------------------------------------------------------------------------
+
+const PEAR_HEAD_DY: f64 = -0.20;
+const PEAR_HEAD_R: f64 = 0.72;
+const PEAR_TIP_DY: f64 = 0.90;
+/// the head arc runs from the left tangent point, over the top, to the right one: 150 degrees to 390
+const PEAR_A0: f64 = std.math.pi * (150.0 / 180.0);
+const PEAR_SWEEP: f64 = std.math.pi * (240.0 / 180.0);
+
+/// A teardrop: a round head and a point, joined by two straight sides. The sides are TANGENT to the head,
+/// not aimed at its centre — a pear that just tapers from a circle reads as a balloon, and the tangency is
+/// what gives the shoulders their long straight run.
+fn outlinePear(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    const hy = cy + s * PEAR_HEAD_DY;
+    const r = s * PEAR_HEAD_R;
+    c.cairo_move_to(cr, cx, cy + s * PEAR_TIP_DY);
+    const n: usize = 56;
+    var i: usize = 0;
+    while (i <= n) : (i += 1) {
+        const th = PEAR_A0 + PEAR_SWEEP * (@as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n)));
+        c.cairo_line_to(cr, cx + @cos(th) * r, hy + @sin(th) * r);
+    }
+    c.cairo_close_path(cr);
+}
+
+fn facetsPear(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    const hy = cy + s * PEAR_HEAD_DY;
+    const r = s * PEAR_HEAD_R;
+    // ITS OWN PALETTE, AND DELIBERATELY A NEAR-COLOURLESS ONE (Barticus: "we can change the f-values for each
+    // to suit the design"). The amber slot's warm ramp made a champagne stone read as tan clay — the review
+    // said "plastic" — so the pear keeps a warm spark high up but takes cool grey shadows and a white table.
+    // A colourless stone with a warm flash is what a good diamond looks like, and it separates the stone from
+    // the gold coin it will sit beside on the glass.
+    _ = lo;
+    _ = hi;
+    const plo = [3]f64{ 0.38, 0.37, 0.42 };
+    const phi = [3]f64{ 1.00, 1.00, 1.00 };
+    const hubx = cx;
+    const huby = cy + s * (-0.16);
+
+    // THE GIRDLE, SAMPLED — a coarse loop on purpose. The first pass sampled it finely and fanned every
+    // sample from one hub, which is a pinwheel: forty long slivers all meeting at a point read as a map pin,
+    // not a stone. A cut stone is a SMALL number of large planes, so this loop is eighteen points and every
+    // facet it makes is bigger than the ones beside it.
+    const na: usize = 10; // head arc samples
+    const ns: usize = 4; // per straight side
+    const m = 1 + ns + na + (ns - 1);
+    var G: [20][2]f64 = undefined;
+    const tipx = cx;
+    const tipy = cy + s * PEAR_TIP_DY;
+    const ltx = cx + @cos(PEAR_A0) * r;
+    const lty = hy + @sin(PEAR_A0) * r;
+    const rtx = cx + @cos(PEAR_A0 + PEAR_SWEEP) * r;
+    const rty = hy + @sin(PEAR_A0 + PEAR_SWEEP) * r;
+    G[0] = .{ tipx, tipy };
+    var i: usize = 1;
+    while (i <= ns) : (i += 1) {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(ns));
+        G[i] = .{ tipx + (ltx - tipx) * t, tipy + (lty - tipy) * t };
+    }
+    i = 1;
+    while (i <= na) : (i += 1) {
+        const th = PEAR_A0 + PEAR_SWEEP * (@as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(na)));
+        G[ns + i] = .{ cx + @cos(th) * r, hy + @sin(th) * r };
+    }
+    i = 1;
+    while (i < ns) : (i += 1) {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(ns));
+        G[ns + na + i] = .{ rtx + (tipx - rtx) * t, rty + (tipy - rty) * t };
+    }
+
+    // THE TABLE
+    var T: [8][2]f64 = undefined;
+    var j: usize = 0;
+    while (j < 8) : (j += 1) {
+        const th = -std.math.pi / 2.0 + std.math.pi / 8.0 + @as(f64, @floatFromInt(j)) * (std.math.pi / 4.0);
+        T[j] = .{ cx + @cos(th) * s * 0.170, cy + s * (-0.215) + @sin(th) * s * 0.225 };
+    }
+    // THE CROWN RING — the girdle pushed 40% toward the culet: the ring every crown facet is measured from
+    var R1: [20][2]f64 = undefined;
+    i = 0;
+    while (i < m) : (i += 1) {
+        R1[i] = .{ hubx + (G[i][0] - hubx) * 0.60, huby + (G[i][1] - huby) * 0.60 };
+    }
+
+    // 1 THE UPPER GIRDLE — a band of thin facets from the edge in to the crown ring. Tone by orientation, one
+    //   gradient per facet: dark at the girdle, light at the ring.
+    i = 0;
+    while (i < m) : (i += 1) {
+        const n2 = (i + 1) % m;
+        const mx = (G[i][0] + G[n2][0]) * 0.5 - cx;
+        const my = (G[i][1] + G[n2][1]) * 0.5 - cy;
+        const ln = @sqrt(mx * mx + my * my);
+        const lit = litAt(mx / @max(ln, 0.000001), my / @max(ln, 0.000001));
+        const t = @min(1.0, 0.26 + 0.60 * lit);
+        const co = facetCol(plo, phi, @max(0.0, t * 0.26));
+        const ci = facetCol(plo, phi, @min(1.0, t * 1.16));
+        const pg = c.cairo_pattern_create_linear((G[i][0] + G[n2][0]) * 0.5, (G[i][1] + G[n2][1]) * 0.5, (R1[i][0] + R1[n2][0]) * 0.5, (R1[i][1] + R1[n2][1]) * 0.5);
+        c.cairo_pattern_add_color_stop_rgba(pg, 0.0, co[0], co[1], co[2], a);
+        c.cairo_pattern_add_color_stop_rgba(pg, 1.0, ci[0], ci[1], ci[2], a);
+        c.cairo_set_source(cr, pg);
+        c.cairo_move_to(cr, G[i][0], G[i][1]);
+        c.cairo_line_to(cr, G[n2][0], G[n2][1]);
+        c.cairo_line_to(cr, R1[n2][0], R1[n2][1]);
+        c.cairo_line_to(cr, R1[i][0], R1[i][1]);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+        c.cairo_set_source_rgba(cr, plo[0], plo[1], plo[2], 0.42 * a);
+        c.cairo_set_line_width(cr, @max(s * 0.008, 0.35));
+        c.cairo_move_to(cr, G[i][0], G[i][1]);
+        c.cairo_line_to(cr, R1[i][0], R1[i][1]);
+        c.cairo_stroke(cr);
+    }
+
+    // 2 THE STAR FACETS — crown ring in to the table, two ring points per table edge, so the planes are
+    //   quadrilaterals that lean into the table instead of spokes that ignore it.
+    i = 0;
+    while (i < m) : (i += 1) {
+        const n2 = (i + 1) % m;
+        const ja = (i * 8) / m;
+        const jb = (n2 * 8) / m;
+        const mx = (R1[i][0] + R1[n2][0]) * 0.5 - cx;
+        const my = (R1[i][1] + R1[n2][1]) * 0.5 - cy;
+        const ln = @sqrt(mx * mx + my * my);
+        const lit = litAt(mx / @max(ln, 0.000001), my / @max(ln, 0.000001));
+        const t = @min(1.0, 0.30 + 0.58 * lit);
+        const co = facetCol(plo, phi, @max(0.0, t * 0.46));
+        const ci = facetCol(plo, phi, @min(1.0, t * 1.14));
+        const pg = c.cairo_pattern_create_linear((R1[i][0] + R1[n2][0]) * 0.5, (R1[i][1] + R1[n2][1]) * 0.5, (T[ja][0] + T[jb][0]) * 0.5, (T[ja][1] + T[jb][1]) * 0.5);
+        c.cairo_pattern_add_color_stop_rgba(pg, 0.0, co[0], co[1], co[2], a);
+        c.cairo_pattern_add_color_stop_rgba(pg, 1.0, ci[0], ci[1], ci[2], a);
+        c.cairo_set_source(cr, pg);
+        c.cairo_move_to(cr, R1[i][0], R1[i][1]);
+        c.cairo_line_to(cr, R1[n2][0], R1[n2][1]);
+        c.cairo_line_to(cr, T[jb][0], T[jb][1]);
+        c.cairo_line_to(cr, T[ja][0], T[ja][1]);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+    }
+
+    // 2b THE FLAT FLASH — the sunward crown planes re-lit hard, the far ones pressed down. Hard edges, no
+    //    falloff past each facet's own girdle: that is what a cut stone does with light, and it is the whole
+    //    difference between this and a glass button.
+    i = 0;
+    while (i < m) : (i += 1) {
+        const n2 = (i + 1) % m;
+        const ja = (i * 8) / m;
+        const jb = (n2 * 8) / m;
+        const mx = (R1[i][0] + R1[n2][0]) * 0.5 - cx;
+        const my = (R1[i][1] + R1[n2][1]) * 0.5 - cy;
+        const ln = @sqrt(mx * mx + my * my);
+        const lit = litAt(mx / @max(ln, 0.000001), my / @max(ln, 0.000001));
+        // SCINTILLATION — a cut stone does not light up smoothly from top to bottom; neighbouring facets
+        // throw wildly different values because each one either returns light to the eye or sends it off into
+        // the stone. Two or three facets on the shaded side flash bright and a couple of sunward ones stay
+        // dark, and the whole thing stops being a gradient with lines on it. Deterministic per facet, so the
+        // symbol is the same on every frame.
+        const jz = jitter(i + 17);
+        const hot = lit > 0.26 or jz > 0.74;
+        const cold = lit < -0.62 or (jz < 0.20 and lit < 0.30);
+        if (hot) {
+            // a diamond's flash runs ice-blue at the top end and paper-white below it
+            if (jz > 0.88) {
+                c.cairo_set_source_rgba(cr, 0.72, 0.94, 1.0, 0.50 * a);
+            } else {
+                c.cairo_set_source_rgba(cr, 1.0, 1.0, 0.98, (if (lit > 0.66) @as(f64, 0.62) else @as(f64, 0.28)) * a);
+            }
+        } else if (cold) {
+            c.cairo_set_source_rgba(cr, plo[0] * 0.45, plo[1] * 0.45, plo[2] * 0.50, 0.34 * a);
+        }
+        if (hot or cold) {
+        c.cairo_move_to(cr, R1[i][0], R1[i][1]);
+        c.cairo_line_to(cr, R1[n2][0], R1[n2][1]);
+        c.cairo_line_to(cr, T[jb][0], T[jb][1]);
+        c.cairo_line_to(cr, T[ja][0], T[ja][1]);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        }
+    }
+
+    // 2c THE GIRDLE'S OWN LIGHT — the thin bright edge where the stone's widest point meets the air. The
+    //    sapphire has it and the diamond did not, which is most of why the diamond read flat and smaller.
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 0.99, 0.62 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.018, 0.6));
+    var gi: usize = 1;
+    while (gi < ns + na) : (gi += 1) {
+        c.cairo_move_to(cr, G[gi][0], G[gi][1]);
+        c.cairo_line_to(cr, G[gi + 1][0], G[gi + 1][1]);
+        c.cairo_stroke(cr);
+    }
+    c.cairo_set_line_cap(cr, c.LINE_CAP_BUTT);
+
+    // 3 THE TABLE — the plate the crown rises to, and the brightest plane on the board
+    c.cairo_move_to(cr, T[0][0], T[0][1]);
+    for (T[1..]) |v| c.cairo_line_to(cr, v[0], v[1]);
+    c.cairo_close_path(cr);
+    const tbl = c.cairo_pattern_create_linear(cx - s * 0.20, cy - s * 0.44, cx + s * 0.20, cy + s * 0.02);
+    c.cairo_pattern_add_color_stop_rgba(tbl, 0.00, 1.0, 1.0, 0.98, a);
+    c.cairo_pattern_add_color_stop_rgba(tbl, 0.40, @min(1.0, phi[0] + 0.26), @min(1.0, phi[1] + 0.24), @min(1.0, phi[2] + 0.18), a);
+    c.cairo_pattern_add_color_stop_rgba(tbl, 1.00, phi[0], phi[1], phi[2], a);
+    c.cairo_set_source(cr, tbl);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(tbl);
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, plo[0], plo[1], plo[2], 0.38 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.009, 0.4));
+    c.cairo_stroke(cr);
+
+    // 4 THE CULET'S POOL — a diamond gathers light at its bottom point and throws it back up
+    const pool = c.cairo_pattern_create_radial(cx, cy + s * 0.50, 0.0, cx, cy + s * 0.50, s * 0.54);
+    c.cairo_pattern_add_color_stop_rgba(pool, 0.0, 1.0, 1.0, 0.96, 0.26 * a);
+    c.cairo_pattern_add_color_stop_rgba(pool, 1.0, 1.0, 1.0, 0.96, 0.0);
+    c.cairo_set_source(cr, pool);
+    c.cairo_arc(cr, cx, cy + s * 0.50, s * 0.54, 0.0, std.math.tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(pool);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE KEY GEM — the emerald's kite cut, inverted, with the keyhole cut clean through it.
+// Flat edge at the foot (the key's USB end), shoulders, then the long taper up to a single point.
+// ---------------------------------------------------------------------------------------------
+
+const KG_TOP_Y: f64 = -1.00; // the point, UP
+const KG_SHOULDER_HW: f64 = 0.66;
+const KG_SHOULDER_Y: f64 = 0.42;
+const KG_BASE_HW: f64 = 0.30;
+const KG_BASE_Y: f64 = 0.92;
+
+fn outlineKeygem(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    c.cairo_move_to(cr, cx, cy + s * KG_TOP_Y);
+    c.cairo_line_to(cr, cx + s * KG_SHOULDER_HW, cy + s * KG_SHOULDER_Y);
+    c.cairo_line_to(cr, cx + s * KG_BASE_HW, cy + s * KG_BASE_Y);
+    c.cairo_line_to(cr, cx - s * KG_BASE_HW, cy + s * KG_BASE_Y);
+    c.cairo_line_to(cr, cx - s * KG_SHOULDER_HW, cy + s * KG_SHOULDER_Y);
+    c.cairo_close_path(cr);
+}
+
+/// the keyhole: a ring at the head and a trapezoid slot flaring to a flat foot, its centre on the axis
+///
+/// BIGGER AND TRULY CENTRED (Barticus, 2026-12-19): "try with a bigger keyhole 'not huge' BUT bigger & make
+/// sure it is 'centered-up/down/left/right' ... it looks a little funny now at the smaller sizes BUT if the
+/// keyhole is more dominant 'not too much' but is more obvious at a small size 'it could be a keeper'".
+///
+/// The stone runs KG_TOP_Y..KG_BASE_Y, so its own centre is (KG_TOP_Y + KG_BASE_Y) / 2 = -0.04 s, and the old
+/// hole was centred at +0.171 s — a fifth of the stone's height LOW, which is what read as "funny". The hole
+/// is now built as a SPAN about that centre: height 0.618 s (was 0.458), so it is 35% taller, and the walk
+/// down from the head to the flat foot is symmetric within it. Widths are scaled by the same 1.35 so the
+/// slot keeps its taper instead of just getting long.
+const KH_H: f64 = 0.618; // total span, head crown to foot
+const KH_HR: f64 = 0.159; // head radius (was 0.118)
+const KH_MID: f64 = (KG_TOP_Y + KG_BASE_Y) * 0.5; // -0.04: the stone's own vertical centre
+const KH_W0: f64 = 0.070; // the neck (was 0.052)
+const KH_W1: f64 = 0.132; // the flare (was 0.098)
+
+fn keyholePath(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    const hr = s * KH_HR; // the head's radius
+    const hx = cx;
+    const hy = cy + s * (KH_MID - KH_H * 0.5 + KH_HR); // the head sits KH_HR under the span's top
+    const slot_top = hy + hr * 0.35;
+    const slot_bot = cy + s * (KH_MID + KH_H * 0.5); // the flat foot
+    const w0 = s * KH_W0;
+    const w1 = s * KH_W1;
+    c.cairo_new_path(cr);
+    // the ring, and the slot's walls continuing out of it
+    c.cairo_arc(cr, hx, hy, hr, 0.0, std.math.tau);
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, hx - w0, slot_top);
+    c.cairo_line_to(cr, hx + w0, slot_top);
+    c.cairo_line_to(cr, hx + w1, slot_bot);
+    c.cairo_line_to(cr, hx - w1, slot_bot);
+    c.cairo_close_path(cr);
+}
+
+fn kiteCut(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, a: f64, hole: bool) void {
+    // the emerald's ramp, and its step cut, run the other way up
+    // THE REFERENCE'S RAMPS, SAMPLED — #033B10 / #067F1B / #12BB33 / #3FEA4B / #8FF96F, plus its white.
+    const shadow = [3]f64{ 0.008, 0.110, 0.033 };
+    const mid = [3]f64{ 0.071, 0.733, 0.200 };
+    const glow = [3]f64{ 0.561, 0.976, 0.435 };
+    const white = [3]f64{ 0.882, 1.000, 0.850 };
+
+    const band_y = [7]f64{ -1.00, -0.42, -0.02, 0.42, 0.60, 0.76, 0.92 };
+    const band_hw = [7]f64{ 0.0, 0.120, 0.170, 0.185, 0.175, 0.150, 0.130 };
+    const edges = [2]f64{ -1.0, 1.0 };
+
+    // 1 THE SPINE — the ladder, from the point down to the flat foot
+    var b: usize = 0;
+    while (b < 6) : (b += 1) {
+        const y0 = cy + s * band_y[b];
+        const y1 = cy + s * band_y[b + 1];
+        const w0 = s * band_hw[b];
+        const w1 = s * band_hw[b + 1];
+        // THE LIGHT IS TOP-LEFT, SO THE POINT IS THE CROWN. In the reference the flat edge is at the top and
+        // takes the white; inverted, the point is at the top, so the white moves up there and the foot goes to
+        // forest. Without this the stone lit the wrong way round and read as a flat green shield.
+        const t = 0.94 - 0.60 * (@as(f64, @floatFromInt(b)) / 6.0);
+        const c0 = blend3(shadow, mid, glow, @min(1.0, t + 0.26));
+        const c1 = blend3(shadow, mid, glow, @max(0.0, t - 0.22));
+        const pg = c.cairo_pattern_create_linear(cx, y0, cx, y1);
+        c.cairo_pattern_add_color_stop_rgba(pg, 0.0, c0[0], c0[1], c0[2], a);
+        c.cairo_pattern_add_color_stop_rgba(pg, 1.0, c1[0], c1[1], c1[2], a);
+        c.cairo_set_source(cr, pg);
+        // THE STEP LINES ARE VEE'D, NOT LEVEL (the review of every pass: "the horizontal step lines are
+        // completely straight across the shape … the mind reads a flat plane divided into squares"). A step cut
+        // running round a solid wraps: each course dips at the spine and rises at the girdle. Four points per
+        // course instead of two, and the stone stops being a louvre blind.
+        const dip = s * 0.032;
+        c.cairo_move_to(cr, cx - w0, y0);
+        c.cairo_line_to(cr, cx, y0 + dip);
+        c.cairo_line_to(cr, cx + w0, y0);
+        c.cairo_line_to(cr, cx + w1, y1);
+        c.cairo_line_to(cr, cx, y1 + dip);
+        c.cairo_line_to(cr, cx - w1, y1);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+    }
+
+    // 2 THE WINGS — out to the silhouette, lit on the left, sunk on the right
+    for (edges) |side| {
+        b = 0;
+        while (b < 6) : (b += 1) {
+            const y0 = cy + s * band_y[b];
+            const y1 = cy + s * band_y[b + 1];
+            const w0 = s * band_hw[b];
+            const w1 = s * band_hw[b + 1];
+            const o0 = keygemHalfWidth(s, band_y[b]);
+            const o1 = keygemHalfWidth(s, band_y[b + 1]);
+            // PLANE-BY-PLANE, NOT ONE SHEET: neighbouring facets must disagree or the stone reads as a smooth
+            // surface with lines drawn on it. Each wing takes its own value from the light, then a parity nudge
+            // and a little scintillation, exactly as the diamond's mains do — twelve planes, twelve angles.
+            const t: f64 = if (side < 0) 0.90 else 0.44;
+            const jz = jitter(b * 7 + @as(usize, if (side < 0) @as(usize, 1) else @as(usize, 2)));
+            const par: f64 = if (b % 2 == 0) 0.18 else -0.11;
+            var tt = t - 0.14 * (@as(f64, @floatFromInt(b)) / 6.0) + par;
+            if (jz > 0.78) tt += 0.16;
+            if (jz < 0.20) tt -= 0.14;
+            const c0 = blend3(shadow, mid, glow, tt);
+            const c1 = blend3(shadow, mid, glow, @max(0.0, tt - 0.24));
+            const pg = c.cairo_pattern_create_linear(cx, y0, cx, y1);
+            c.cairo_pattern_add_color_stop_rgba(pg, 0.0, c0[0], c0[1], c0[2], a);
+            c.cairo_pattern_add_color_stop_rgba(pg, 1.0, c1[0], c1[1], c1[2], a);
+            c.cairo_set_source(cr, pg);
+            c.cairo_move_to(cr, cx + side * w0, y0);
+            c.cairo_line_to(cr, cx + side * o0, y0);
+            c.cairo_line_to(cr, cx + side * o1, y1);
+            c.cairo_line_to(cr, cx + side * w1, y1);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_pattern_destroy(pg);
+        }
+    }
+
+    // 3 ONE CLEAN CUT — bright chamfers down the spine's lit edge and the crown's white at the foot. No
+    //   glint, no side flare: a logo has to survive being stamped at 16 px, and a sparkle does not.
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+    b = 0;
+    while (b < 6) : (b += 1) {
+        const y0 = cy + s * band_y[b];
+        const y1 = cy + s * band_y[b + 1];
+        seam(cr, cx - s * band_hw[b], y0, cx - s * band_hw[b + 1], y1, @max(s * 0.009, 0.30), 0.26, a);
+    }
+    // THE CROWN'S WHITE, at the point: the reference's brightest value, on the tip that faces the light
+    const crown = c.cairo_pattern_create_linear(cx, cy + s * KG_TOP_Y, cx, cy - s * 0.10);
+    c.cairo_pattern_add_color_stop_rgba(crown, 0.0, white[0], white[1], white[2], 0.62 * a);
+    c.cairo_pattern_add_color_stop_rgba(crown, 0.55, white[0], white[1], white[2], 0.22 * a);
+    c.cairo_pattern_add_color_stop_rgba(crown, 1.0, white[0], white[1], white[2], 0.0);
+    c.cairo_set_source(cr, crown);
+    c.cairo_move_to(cr, cx, cy + s * KG_TOP_Y - s * 0.02);
+    c.cairo_line_to(cr, cx + s * 0.13, cy - s * 0.34);
+    c.cairo_line_to(cr, cx - s * 0.13, cy - s * 0.34);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(crown);
+    // THE EDGE CATCHES LIGHT: a crisp bright line down the sunward silhouette is the cheapest honest
+    // specular there is, and it is what tells the eye the stone has a hard polished boundary rather than a
+    // drawn one. Two strokes: the lit flank, and the shoulder-to-foot run beneath it.
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 0.97, 0.42 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.011, 0.4));
+    c.cairo_move_to(cr, cx, cy + s * KG_TOP_Y);
+    c.cairo_line_to(cr, cx - s * KG_SHOULDER_HW, cy + s * KG_SHOULDER_Y);
+    c.cairo_line_to(cr, cx - s * KG_BASE_HW, cy + s * KG_BASE_Y);
+    c.cairo_stroke(cr);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 0.97, 0.20 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.007, 0.3));
+    c.cairo_move_to(cr, cx, cy + s * KG_TOP_Y);
+    c.cairo_line_to(cr, cx + s * KG_SHOULDER_HW, cy + s * KG_SHOULDER_Y);
+    c.cairo_line_to(cr, cx + s * KG_BASE_HW, cy + s * KG_BASE_Y);
+    c.cairo_stroke(cr);
+
+    // and the foot keeps the reference's deepest forest, so the base reads as the key's body, not a shadow
+    const footd = c.cairo_pattern_create_linear(cx, cy + s * 0.44, cx, cy + s * KG_BASE_Y);
+    c.cairo_pattern_add_color_stop_rgba(footd, 0.0, shadow[0], shadow[1], shadow[2], 0.0);
+    c.cairo_pattern_add_color_stop_rgba(footd, 1.0, shadow[0], shadow[1], shadow[2], 0.55 * a);
+    c.cairo_set_source(cr, footd);
+    c.cairo_move_to(cr, cx - s * 0.30, cy + s * KG_BASE_Y);
+    c.cairo_line_to(cr, cx + s * 0.30, cy + s * KG_BASE_Y);
+    c.cairo_line_to(cr, cx + s * 0.24, cy + s * 0.44);
+    c.cairo_line_to(cr, cx - s * 0.24, cy + s * 0.44);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(footd);
+
+    if (hole) {
+        // 4 THE KEYHOLE, CUT THROUGH. Two offset copies under the black: the shadowed wall up-left and the lit
+        //   wall down-right. The first attempt stroked the path instead, which drew a ring round the ring — a
+        //   double circle, and exactly the kind of smudge that kills a mark at 16 px.
+        const kdx = s * 0.013;
+        c.cairo_set_source_rgba(cr, 0.0, 0.10, 0.03, 0.85 * a);
+        c.cairo_save(cr);
+        c.cairo_translate(cr, -kdx, -kdx);
+        keyholePath(cr, cx, cy, s);
+        c.cairo_fill(cr);
+        c.cairo_restore(cr);
+        c.cairo_save(cr);
+        c.cairo_translate(cr, kdx, kdx);
+        keyholePath(cr, cx, cy, s);
+        c.cairo_set_source_rgba(cr, 0.86, 1.0, 0.84, 0.55 * a);
+        c.cairo_fill(cr);
+        c.cairo_restore(cr);
+        keyholePath(cr, cx, cy, s);
+        c.cairo_set_source_rgba(cr, 0.004, 0.028, 0.012, a);
+        c.cairo_fill(cr);
+    }
+
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE MARQUISE — the blue stone's cut.
+// ---------------------------------------------------------------------------------------------
+
+const MQ_HW: f64 = 0.62;
+
+fn outlineMarquise(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    const hw = s * MQ_HW;
+    c.cairo_move_to(cr, cx, cy - s);
+    c.cairo_curve_to(cr, cx + hw * 0.50, cy - s * 0.74, cx + hw, cy - s * 0.30, cx + hw, cy);
+    c.cairo_curve_to(cr, cx + hw, cy + s * 0.30, cx + hw * 0.50, cy + s * 0.74, cx, cy + s);
+    c.cairo_curve_to(cr, cx - hw * 0.50, cy + s * 0.74, cx - hw, cy + s * 0.30, cx - hw, cy);
+    c.cairo_curve_to(cr, cx - hw, cy - s * 0.30, cx - hw * 0.50, cy - s * 0.74, cx, cy - s);
+    c.cairo_close_path(cr);
+}
+
+fn marquiseEdge(side: f64, t: f64, s: f64) [2]f64 {
+    // sin bulges the outline, so the facet fans land on the real edge instead of on a chord of it
+    return .{ side * s * MQ_HW * @sin(std.math.pi * t), s * (-1.0 + 2.0 * t) };
+}
+
+fn facetsMarquise(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // A MARQUISE IS CUT IN LONG FACETS TIP TO TIP — that is the whole read of the shape: one keel down the
+    // middle and wings sweeping to each point. So the fan runs top-tip to foot-tip, and the light walks
+    // across it; nothing is drawn on the waist.
+    const fire = [3]f64{ 0.42, 0.90, 1.00 }; // the cyan a blue stone throws when light crosses it
+    const white = [3]f64{ 0.96, 1.00, 1.00 };
+    const spans: usize = 7;
+    const sides = [2]f64{ -1.0, 1.0 };
+    for (sides) |side| {
+        var i: usize = 0;
+        while (i < spans) : (i += 1) {
+            const t0 = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spans));
+            const t1 = @as(f64, @floatFromInt(i + 1)) / @as(f64, @floatFromInt(spans));
+            const p0 = marquiseEdge(side, t0, s);
+            const p1 = marquiseEdge(side, t1, s);
+            const mx = (p0[0] + p1[0]) * 0.5;
+            const lit = litAt(mx / @max(s * MQ_HW, 0.000001), 0.42);
+            const t = @min(0.98, 0.22 + 0.78 * lit);
+            const c0 = blend3(lo, mix3(lo, hi, 0.55), hi, t);
+            const c1 = blend3(lo, mix3(lo, hi, 0.55), hi, @max(0.0, t - 0.28));
+            const pg = c.cairo_pattern_create_linear(cx, p0[1], cx, p1[1]);
+            c.cairo_pattern_add_color_stop_rgba(pg, 0.0, c0[0], c0[1], c0[2], a);
+            c.cairo_pattern_add_color_stop_rgba(pg, 1.0, c1[0], c1[1], c1[2], a);
+            c.cairo_set_source(cr, pg);
+            c.cairo_move_to(cr, cx, cy - s);
+            c.cairo_line_to(cr, cx + p0[0], cy + p0[1]);
+            c.cairo_line_to(cr, cx + p1[0], cy + p1[1]);
+            c.cairo_line_to(cr, cx, cy + s);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_pattern_destroy(pg);
+        }
+    }
+    // the keel: the one bright line a marquise always has, and the reason the shape reads as a cut
+    seam(cr, cx, cy - s * 0.96, cx, cy + s * 0.96, @max(s * 0.014, 0.45), 0.30, a);
+    // fire and glints
+    const fg = c.cairo_pattern_create_radial(cx + s * 0.16, cy + s * 0.22, 0.0, cx + s * 0.16, cy + s * 0.22, s * 0.80);
+    c.cairo_pattern_add_color_stop_rgba(fg, 0.0, fire[0], fire[1], fire[2], 0.34 * a);
+    c.cairo_pattern_add_color_stop_rgba(fg, 1.0, fire[0], fire[1], fire[2], 0.0);
+    c.cairo_set_source(cr, fg);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(fg);
+    starFlare(cr, cx - s * 0.30, cy - s * 0.52, s * 0.15, white, a);
+    starFlare(cr, cx + s * 0.34, cy + s * 0.46, s * 0.075, white, 0.8 * a);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MEASURE — a stone is fitted to its card by its own silhouette.
+// ---------------------------------------------------------------------------------------------
+
+pub const Bounds = struct { hw: f64, hh_top: f64, hh_bot: f64 };
+
+/// Barticus, 2026-12-19: *"make sure it fills the card"*, and *"make the diamond bigger"*, and *"make the
+/// compass max out the card size"*. One constant cannot do that for six different silhouettes: 0.36 is right
+/// for a round brilliant and leaves a kite floating. So the fit is measured, not guessed — run the REAL
+/// outline into a throwaway surface and ask cairo for its extents. A number written beside six constants
+/// drifts the first time a cut is retuned; this cannot, because it is the same code the painter runs.
+pub fn measure(cut: Cut) Bounds {
+    const srf = c.cairo_image_surface_create(c.FORMAT_ARGB32, 8, 8);
+    defer c.cairo_surface_destroy(srf);
+    const cr = c.cairo_create(srf);
+    defer c.cairo_destroy(cr);
+    path(cr, cut, 0.0, 0.0, 1.0);
+    var x0: f64 = 0.0;
+    var y0: f64 = 0.0;
+    var x1: f64 = 0.0;
+    var y1: f64 = 0.0;
+    c.cairo_path_extents(cr, &x0, &y0, &x1, &y1);
+    const rim = 0.055; // the moulding sits outside the path; the fit must leave room for it
+    return .{
+        .hw = @max(@abs(x0), @abs(x1)) + rim,
+        .hh_top = @max(0.0, -y0) + rim,
+        .hh_bot = @max(0.0, y1) + rim,
+    };
+}
+
+fn keygemHalfWidth(s: f64, y: f64) f64 {
+    if (y <= KG_TOP_Y) return 0.0;
+    if (y <= KG_SHOULDER_Y) {
+        const t = (y - KG_TOP_Y) / (KG_SHOULDER_Y - KG_TOP_Y);
+        return s * KG_SHOULDER_HW * t;
+    }
+    const t = (y - KG_SHOULDER_Y) / (KG_BASE_Y - KG_SHOULDER_Y);
+    return s * (KG_SHOULDER_HW + (KG_BASE_HW - KG_SHOULDER_HW) * t);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE KITE-CUT EMERALD — from the reference sheet (MISO/kidulStuff "Gem 02 — Kite-Cut Emerald"): a short
+// flat top edge, two slopes out to the shoulders, long steep sides down to one point, and a STEP-CUT spine.
+// Tall on purpose (1 : 1.7), because that proportion is what makes it read as a kite and not as a shield.
+// ---------------------------------------------------------------------------------------------
+
+const EM_TOP_HW: f64 = 0.30; // the flat top edge
+const EM_TOP_Y: f64 = -0.92;
+const EM_SHOULDER_HW: f64 = 0.66;
+const EM_SHOULDER_Y: f64 = -0.42;
+const EM_TIP_Y: f64 = 1.00;
+
+fn outlineEmerald(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // UPSIDE DOWN (Barticus: "the flat section is to represent the USB of Key & our keys can have the emerald
+    // on the key >>> so it needs to upside down"). The flat edge is the key's USB end, so it sits at the FOOT
+    // and the point goes up: the reef's emerald and the house key are now the same silhouette.
+    outlineKeygem(cr, cx, cy, s);
+}
+
+
+/// the silhouette's half-width at a given height, so the wings land exactly on the edge
+fn outlineHalfWidth(s: f64, y: f64) f64 {
+    if (y <= EM_TOP_Y) return s * EM_TOP_HW;
+    if (y <= EM_SHOULDER_Y) {
+        const t = (y - EM_TOP_Y) / (EM_SHOULDER_Y - EM_TOP_Y);
+        return s * (EM_TOP_HW + (EM_SHOULDER_HW - EM_TOP_HW) * t);
+    }
+    const t = (y - EM_SHOULDER_Y) / (EM_TIP_Y - EM_SHOULDER_Y);
+    return s * EM_SHOULDER_HW * (1.0 - t);
+}
+
+/// three-stop blend: shadow -> saturated -> glow. The gem ramps are not two-colour fades.
+fn blend3(c0: [3]f64, c1: [3]f64, c2: [3]f64, t: f64) [3]f64 {
+    const tt = @max(0.0, @min(1.0, t));
+    if (tt < 0.5) return mix3(c0, c1, tt * 2.0);
+    return mix3(c1, c2, (tt - 0.5) * 2.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE GEM — SIDE ELEVATION. A flat table on top, two crown wings, a girdle line, and a pavilion that
+// fans to one point. Every measurement is in `s`, and the shape is deliberately TALLER than wide: at reel
+// size a side view reads by the point, and the point needs room.
+// ---------------------------------------------------------------------------------------------
+
+const GEM_TABLE_HW: f64 = 0.42; // half the table's width
+const GEM_TABLE_Y: f64 = -0.66; // the table sits HIGH on the stone, so the crown is a short band
+const GEM_GIRDLE_HW: f64 = 0.80;
+const GEM_GIRDLE_Y: f64 = -0.30;
+const GEM_CULET_Y: f64 = 0.94;
+
+fn outlineGem(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    const ta = s * GEM_TABLE_HW;
+    const ty = cy + s * GEM_TABLE_Y;
+    const hw = s * GEM_GIRDLE_HW;
+    const gy = cy + s * GEM_GIRDLE_Y;
+    c.cairo_move_to(cr, cx - hw, gy);
+    c.cairo_line_to(cr, cx - ta, ty);
+    c.cairo_line_to(cr, cx + ta, ty); // the flat top — the whole reason for this cut
+    c.cairo_line_to(cr, cx + hw, gy);
+    c.cairo_line_to(cr, cx, cy + s * GEM_CULET_Y);
+    c.cairo_close_path(cr);
+}
+
+fn facetsGem(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // A colourless front-face diamond: cool shadows, warm white light, ice-blue in the flash
+    _ = lo;
+    _ = hi;
+    const plo = [3]f64{ 0.30, 0.32, 0.41 };
+    const phi = [3]f64{ 1.00, 1.00, 1.00 };
+
+    const ta = s * GEM_TABLE_HW;
+    const ty = cy + s * GEM_TABLE_Y;
+    const hw = s * GEM_GIRDLE_HW;
+    const gy = cy + s * GEM_GIRDLE_Y;
+    const cuiy = cy + s * GEM_CULET_Y;
+    const bw = ta * 0.90; // the table's lower edge, a shade narrower than its top: the face tips away
+    const by = gy - s * 0.10;
+
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+
+    // 1 THE PAVILION — the fan to the culet. In a FRONT view this fan is the truth, not a decoration: every
+    //   main facet really does run from the girdle to the point. Nine mains, cosine-spaced, so the ones near
+    //   the shoulders are wide and the middle ones narrow — exactly how a brilliant comes around.
+    const mains: usize = 9;
+    var i: usize = 0;
+    while (i < mains) : (i += 1) {
+        const t0 = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(mains));
+        const t1 = @as(f64, @floatFromInt(i + 1)) / @as(f64, @floatFromInt(mains));
+        // cosine spacing across the girdle: dense near the centre, wide at the shoulders
+        const x0 = cx + hw * @sin((t0 - 0.5) * std.math.pi);
+        const x1 = cx + hw * @sin((t1 - 0.5) * std.math.pi);
+        const mx = (x0 + x1) * 0.5 - cx;
+        const lit = litAt(mx / @max(hw, 0.000001), 0.55);
+        const jz = jitter(i + 23);
+        var t = @min(1.0, 0.16 + 0.80 * lit);
+        if (jz > 0.80) t = @min(1.0, t + 0.42); // scintillation: neighbours disagree
+        if (jz < 0.18) t = @max(0.00, t - 0.26);
+        const cp = facetCol(plo, phi, t);
+        const cq = facetCol(plo, phi, @max(0.0, t - 0.30));
+        const pg = c.cairo_pattern_create_linear(mx + cx, gy, cx, cuiy);
+        c.cairo_pattern_add_color_stop_rgba(pg, 0.0, cp[0], cp[1], cp[2], a);
+        c.cairo_pattern_add_color_stop_rgba(pg, 1.0, cq[0], cq[1], cq[2], a);
+        c.cairo_set_source(cr, pg);
+        c.cairo_move_to(cr, x0, gy);
+        c.cairo_line_to(cr, x1, gy);
+        c.cairo_line_to(cr, cx, cuiy);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+        // the seam between mains, hairline, so the eye counts the planes
+        if (i > 0) {
+            c.cairo_set_source_rgba(cr, 0.06, 0.07, 0.10, 0.30 * a);
+            c.cairo_set_line_width(cr, @max(s * 0.007, 0.30));
+            c.cairo_move_to(cr, x0, gy);
+            c.cairo_line_to(cr, cx, cuiy);
+            c.cairo_stroke(cr);
+        }
+    }
+
+    // 2 THE FRONT BEZEL — the crown's front facets, between the table's lower edge and the girdle. Without
+    //   this band there is bare stone between the table and the girdle, and bare stone is the slot's warm
+    //   underlay: it showed as an orange belt across a white diamond. (Reviewer's note, 2026-12-19.)
+    const bez = [4][2]f64{ .{ cx - bw, by }, .{ cx + bw, by }, .{ cx + hw, gy }, .{ cx - hw, gy } };
+    const bp = c.cairo_pattern_create_linear(cx - hw, by, cx + hw, gy);
+    const b1 = facetCol(plo, phi, 0.78);
+    const b2 = facetCol(plo, phi, 0.30);
+    c.cairo_pattern_add_color_stop_rgba(bp, 0.0, b1[0], b1[1], b1[2], a);
+    c.cairo_pattern_add_color_stop_rgba(bp, 0.55, b1[0], b1[1], b1[2], a);
+    c.cairo_pattern_add_color_stop_rgba(bp, 1.0, b2[0], b2[1], b2[2], a);
+    c.cairo_set_source(cr, bp);
+    c.cairo_move_to(cr, bez[0][0], bez[0][1]);
+    for (bez[1..]) |v| c.cairo_line_to(cr, v[0], v[1]);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(bp);
+
+    // 3 THE CROWN'S SIDE WINGS — the two triangles that fold away from the eye
+    const wingL = [4][2]f64{ .{ cx - ta, ty }, .{ cx - bw, by }, .{ cx - hw, gy }, .{ cx - hw, gy } };
+    const wingR = [4][2]f64{ .{ cx + ta, ty }, .{ cx + bw, by }, .{ cx + hw, gy }, .{ cx + hw, gy } };
+    const wl = facetCol(plo, phi, 0.50);
+    const wr = facetCol(plo, phi, 0.18);
+    facet(cr, &wingL, wl, a);
+    facet(cr, &wingR, wr, a);
+
+    // 4 THE TABLE — the flat top, and the brightest face on the stone. It tips away from the eye, so it runs
+    //   from paper-white at the top edge to a cool grey at its lower edge, with the light's own corner hot.
+    const tbl = [4][2]f64{ .{ cx - ta, ty }, .{ cx + ta, ty }, .{ cx + bw, by }, .{ cx - bw, by } };
+    c.cairo_move_to(cr, tbl[0][0], tbl[0][1]);
+    for (tbl[1..]) |v| c.cairo_line_to(cr, v[0], v[1]);
+    c.cairo_close_path(cr);
+    const tp = c.cairo_pattern_create_linear(cx - ta, ty, cx + ta * 0.4, by);
+    c.cairo_pattern_add_color_stop_rgba(tp, 0.00, 1.0, 1.0, 1.0, a);
+    c.cairo_pattern_add_color_stop_rgba(tp, 0.45, 0.99, 1.00, 1.00, a);
+    c.cairo_pattern_add_color_stop_rgba(tp, 1.00, 0.76, 0.82, 0.90, a);
+    c.cairo_set_source(cr, tp);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(tp);
+    c.cairo_set_source_rgba(cr, 0.10, 0.12, 0.16, 0.40 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.008, 0.35));
+    c.cairo_stroke(cr);
+
+    // 5 THE GIRDLE — the thin band where the widest part of the stone meets the air. Bright on the sun side,
+    //   dropping to shadow on the far side: this line is what makes the stone look like an object with an
+    //   edge rather than a flat shape.
+    const gp = c.cairo_pattern_create_linear(cx - hw, gy, cx + hw, gy);
+    c.cairo_pattern_add_color_stop_rgba(gp, 0.0, 1.0, 1.0, 1.0, 0.80 * a);
+    c.cairo_pattern_add_color_stop_rgba(gp, 0.45, 1.0, 1.0, 1.0, 0.55 * a);
+    c.cairo_pattern_add_color_stop_rgba(gp, 1.0, 0.35, 0.38, 0.46, 0.35 * a);
+    c.cairo_set_source(cr, gp);
+    c.cairo_set_line_width(cr, @max(s * 0.020, 0.7));
+    c.cairo_move_to(cr, cx - hw, gy);
+    c.cairo_line_to(cr, cx + hw, gy);
+    c.cairo_stroke(cr);
+    c.cairo_pattern_destroy(gp);
+
+    // 6 THE ICE — one facet and one crown wing carry a cold blue flash. A white stone with only white light
+    //   in it reads as a grey shape; the blue is what the eye reads as "diamond" and not "quartz".
+    c.cairo_set_source_rgba(cr, 0.66, 0.92, 1.0, 0.34 * a);
+    c.cairo_move_to(cr, cx - hw * 0.30, gy);
+    c.cairo_line_to(cr, cx - hw * 0.10, gy);
+    c.cairo_line_to(cr, cx, cuiy);
+    c.cairo_close_path(cr);
+    c.cairo_fill(cr);
+    c.cairo_set_source_rgba(cr, 0.80, 0.96, 1.0, 0.22 * a);
+    facet(cr, &wingL, .{ 0.80, 0.96, 1.0 }, 0.22 * a);
+
+    // 7 A SECOND AND THIRD COLD VECTOR (Barticus, 2026-12-19: "diamond looks better 'maybe another ligh blue
+    //   vector or 2' & bigger & shinier"). One blue facet is a tint; three, at different angles, is the cold
+    //   fire a diamond actually throws — a pale cyan wing on the far side, and a violet-cold bezel facet in
+    //   the middle, so the stone disagrees with itself the way a cut stone does.
+    if (true) {
+        const bezC = [4][2]f64{ .{ cx + bw * 0.02, by }, .{ cx + bw, by }, .{ cx + hw * 0.98, gy }, .{ cx + hw * 0.22, gy } };
+        facet(cr, &bezC, .{ 0.55, 0.88, 1.0 }, 0.40 * a);
+        const midF = [4][2]f64{ .{ cx - hw * 0.44, gy }, .{ cx - hw * 0.12, gy }, .{ cx - hw * 0.06, cuiy + s * 0.06 }, .{ cx - hw * 0.30, cuiy + s * 0.02 } };
+        facet(cr, &midF, .{ 0.72, 0.90, 1.0 }, 0.46 * a);
+    }
+    // and the shine: a hard glint on the table's sun corner and a small one at the culet. White light on a
+    // white stone needs a hard edge or it is just a bright shape; the star is the hard edge.
+    starFlare(cr, cx - ta * 0.72, ty + s * 0.02, s * 0.20, .{ 1.0, 1.0, 1.0 }, a);
+    starFlare(cr, cx + ta * 0.16, ty + s * 0.10, s * 0.075, .{ 0.90, 0.98, 1.0 }, 0.80 * a);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE PRINCESS — a square diamond
+// ---------------------------------------------------------------------------------------------
+
+/// A chamfered square girdle. The chamfer is not a decoration: a real princess has clipped corners, and
+/// sharp 90-degree corners hold chips, so no bench would set a true square.
+fn outlinePrincess(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    const w = s * 0.90;
+    const k = w * 0.24;
+    c.cairo_move_to(cr, cx - w + k, cy - w);
+    c.cairo_line_to(cr, cx + w - k, cy - w);
+    c.cairo_line_to(cr, cx + w, cy - w + k);
+    c.cairo_line_to(cr, cx + w, cy + w - k);
+    c.cairo_line_to(cr, cx + w - k, cy + w);
+    c.cairo_line_to(cr, cx - w + k, cy + w);
+    c.cairo_line_to(cr, cx - w, cy + w - k);
+    c.cairo_line_to(cr, cx - w, cy - w + k);
+    c.cairo_close_path(cr);
+}
+
+fn facetsPrincess(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    // ITS OWN PALETTE (Barticus, 2026-12-19: "they need to be different colours & shapes for each gem"). Left
+    // on the anaconda ramp this stone was olive-green beside an emerald-green — two greens a couch cannot
+    // separate. It is now a LIME stone: still Kidul's green, but a green no other symbol on the board has.
+    const plo = [3]f64{ 0.26, 0.30, 0.02 };
+    const phi = [3]f64{ 0.96, 1.00, 0.34 };
+    // A PRINCESS IS NOT A ROUND BRILLIANT IN A SQUARE BOX. The first pass clipped the round crown lattice to
+    // the square and it read as exactly that — a circular dome sitting in a square, corners left empty. A
+    // princess is its own diagram: a square table, FOUR corner facets that run out to the corners, four wide
+    // side facets, and the four chamfers between them. Eight planes, no lattice.
+    const w = s * 0.90;
+    const k = w * 0.24;
+    const G: [8][2]f64 = .{
+        .{ cx - w + k, cy - w },
+        .{ cx + w - k, cy - w },
+        .{ cx + w, cy - w + k },
+        .{ cx + w, cy + w - k },
+        .{ cx + w - k, cy + w },
+        .{ cx - w + k, cy + w },
+        .{ cx - w, cy + w - k },
+        .{ cx - w, cy - w + k },
+    };
+    // the table: the same construction, pushed 46% toward the centre — a square table, chamfered, concentric
+    var T: [8][2]f64 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        T[i] = .{ cx + (G[i][0] - cx) * 0.46, cy + (G[i][1] - cy) * 0.46 };
+    }
+    // THE CROWN — eight planes, each running girdle edge to table edge with the light falling across it
+    i = 0;
+    while (i < 8) : (i += 1) {
+        const n = (i + 1) % 8;
+        const mx = (G[i][0] + G[n][0]) * 0.5 - cx;
+        const my = (G[i][1] + G[n][1]) * 0.5 - cy;
+        const lit = litAt(mx / w, my / w);
+        const t = @min(0.96, 0.30 + 0.58 * lit);
+        const c_out = facetCol(lo, hi, @max(0.0, t * 0.40));
+        const c_in = facetCol(lo, hi, @min(1.0, t * 1.16));
+        const pg = c.cairo_pattern_create_linear((G[i][0] + G[n][0]) * 0.5, (G[i][1] + G[n][1]) * 0.5, (T[i][0] + T[n][0]) * 0.5, (T[i][1] + T[n][1]) * 0.5);
+        c.cairo_pattern_add_color_stop_rgba(pg, 0.0, c_out[0], c_out[1], c_out[2], a);
+        c.cairo_pattern_add_color_stop_rgba(pg, 1.0, c_in[0], c_in[1], c_in[2], a);
+        c.cairo_set_source(cr, pg);
+        c.cairo_move_to(cr, G[i][0], G[i][1]);
+        c.cairo_line_to(cr, G[n][0], G[n][1]);
+        c.cairo_line_to(cr, T[n][0], T[n][1]);
+        c.cairo_line_to(cr, T[i][0], T[i][1]);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+    }
+    // the seams: the four corner runs are what tell the eye the stone is square
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    i = 0;
+    while (i < 8) : (i += 1) {
+        const corner = (i % 2 == 0);
+        c.cairo_set_source_rgba(cr, plo[0], plo[1], plo[2], if (corner) 0.42 * a else 0.22 * a);
+        c.cairo_set_line_width(cr, @max(s * 0.009, 0.4));
+        c.cairo_move_to(cr, G[i][0], G[i][1]);
+        c.cairo_line_to(cr, T[i][0], T[i][1]);
+        c.cairo_stroke(cr);
+    }
+    // THE FLAT FLASH — two planes lit hard, the far two pressed: hard edges, inside each plane's own girdle
+    i = 0;
+    while (i < 8) : (i += 1) {
+        const n = (i + 1) % 8;
+        const mx = (G[i][0] + G[n][0]) * 0.5 - cx;
+        const my = (G[i][1] + G[n][1]) * 0.5 - cy;
+        const lit = litAt(mx / w, my / w);
+        const jz = jitter(i + 5);
+        const hot = lit > 0.40 or jz > 0.72;
+        const cold = lit < -0.66 or (jz < 0.22 and lit < 0.34);
+        if (hot) {
+            c.cairo_set_source_rgba(cr, 1.0, 1.0, 0.97, (if (lit > 0.78) @as(f64, 0.40) else @as(f64, 0.16)) * a);
+        } else if (cold) {
+            c.cairo_set_source_rgba(cr, plo[0] * 0.5, plo[1] * 0.5, plo[2] * 0.5, 0.30 * a);
+        }
+        if (hot or cold) {
+        c.cairo_move_to(cr, G[i][0], G[i][1]);
+        c.cairo_line_to(cr, G[n][0], G[n][1]);
+        c.cairo_line_to(cr, T[n][0], T[n][1]);
+        c.cairo_line_to(cr, T[i][0], T[i][1]);
+        c.cairo_close_path(cr);
+        c.cairo_fill(cr);
+        }
+    }
+
+    // THE TABLE — the plate the crown rises to
+    c.cairo_move_to(cr, T[0][0], T[0][1]);
+    for (T[1..]) |v| c.cairo_line_to(cr, v[0], v[1]);
+    c.cairo_close_path(cr);
+    const tbl = c.cairo_pattern_create_linear(cx - w * 0.45, cy - w * 0.45, cx + w * 0.45, cy + w * 0.45);
+    c.cairo_pattern_add_color_stop_rgba(tbl, 0.00, @min(1.0, phi[0] + 0.30), @min(1.0, phi[1] + 0.30), @min(1.0, phi[2] + 0.28), a);
+    c.cairo_pattern_add_color_stop_rgba(tbl, 0.55, phi[0], phi[1], phi[2], a);
+    c.cairo_pattern_add_color_stop_rgba(tbl, 1.00, plo[0], plo[1], plo[2], a);
+    c.cairo_set_source(cr, tbl);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(tbl);
+    c.cairo_set_source_rgba(cr, plo[0], plo[1], plo[2], 0.62 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.011, 0.45));
+    c.cairo_stroke(cr);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE KIDUL COIN
+// ---------------------------------------------------------------------------------------------
+
+/// ONE CLEAN SHAPE. That is the whole brief (Barticus, 2026-12-19): the raw gold's multi-facet lump read as
+/// gold glass and as a "weird" object, and no amount of shading rescued it. A disc needs no explanation, so
+/// the silhouette is a circle and every other idea lives in the MINTING, where it can be crisp.
+fn outlineCoin(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // A HAND-STRUCK FLAN IS NOT A PERFECT CIRCLE. (Barticus: "the stamped look of ancient gold coins".) The
+    // mint's die and the hammer leave the rim a hair off true; a mathematically round coin reads as a video
+    // game token no matter how good the face is. Two slow sines, a few thousandths of the radius, and the eye
+    // stops seeing a vector circle without ever spotting the wobble.
+    const R = s * 0.86;
+    const steps: usize = 120;
+    var i: usize = 0;
+    while (i < steps) : (i += 1) {
+        const th = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+        const rr = R * (1.0 + 0.0055 * @sin(3.0 * th + 0.7) + 0.0035 * @sin(7.0 * th + 2.1));
+        const x = cx + @cos(th) * rr;
+        const y = cy + @sin(th) * rr;
+        if (i == 0) c.cairo_move_to(cr, x, y) else c.cairo_line_to(cr, x, y);
+    }
+    c.cairo_close_path(cr);
+}
+
+/// Set one line of text on an arc, a glyph at a time — the mint's words on a coin ring. `dir` walks the arc
+/// (1 = with the angle, -1 = against it, which is what makes the top of a coin read left to right) and `rot`
+/// turns each glyph upright for its own tangent.
+fn arcText(cr: *c.cairo_t, cx: f64, cy: f64, radius: f64, mid: f64, dir: f64, rot: f64, text: []const u8, size: f64, a: f64) void {
+    const n = text.len;
+    if (n == 0) return;
+    c.cairo_select_font_face(cr, "DejaVu Sans", c.FONT_SLANT_NORMAL, c.FONT_WEIGHT_BOLD);
+    c.cairo_set_font_size(cr, size);
+
+    // MEASURED, NOT ASSUMED. A fixed pitch per letter (size * 1.1) is what produced "NI OC LUDI K": DejaVu's
+    // advances are not all alike, so a constant step opens gaps after wide letters and closes them after
+    // narrow ones. The mint measures every glyph first, sums the line, and then lays the glyphs out at their
+    // true advances — which is just how a real die is cut.
+    var total: f64 = 0.0;
+    var one: [2:0]u8 = .{ 0, 0 };
+    var ext: c.TextExtents = undefined;
+    var j: usize = 0;
+    while (j < n) : (j += 1) {
+        one[0] = text[j];
+        c.cairo_text_extents(cr, &one, &ext);
+        total += ext.x_advance;
+    }
+
+    var acc: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        one[0] = text[i];
+        c.cairo_text_extents(cr, &one, &ext);
+        const pos = acc + ext.x_advance * 0.5 - total * 0.5;
+        const ang = mid + dir * (pos / radius);
+        const tot = ang + rot;
+        c.cairo_save(cr);
+        c.cairo_translate(cr, cx + @cos(ang) * radius, cy + @sin(ang) * radius);
+        c.cairo_rotate(cr, tot);
+        // THE LIGHT IS THE COIN'S, NOT THE LETTER'S. The first version offset the shadow in the glyph's own
+        // frame, so the top arc read as pressed in and the bottom arc — turned 180 degrees — read as raised.
+        // Every offset below is projected from a fixed page direction (up-left) into this glyph's frame.
+        const lpx: f64 = -0.7071;
+        const lpy: f64 = -0.7071;
+        const lx = lpx * @cos(tot) + lpy * @sin(tot);
+        const ly = -lpx * @sin(tot) + lpy * @cos(tot);
+        // STAMPED IN, NOT PAINTED ON. Light comes from the top-left, so a groove cut into metal has three
+        // walls worth drawing: the upper-left wall falls into shadow, the lower-right wall catches the light,
+        // and the floor of the cut sits darker than the surface it was pressed into. One offset copy each —
+        // that is what a die does, and it is the difference between lettering on a coin and lettering on a
+        // sticker.
+        // (1) the shadowed wall, up-left of the cut   (2) the lit wall, down-right   (3) the floor of the
+        // cut — and the floor has to be VISIBLY darker than the field or the letter reads as raised no matter
+        // how the walls are drawn. That was the review: "appears raised rather than pressed".
+        // (0) the wide soft shadow the die's shoulder leaves in the metal around the cut, then the walls.
+        c.cairo_move_to(cr, -ext.x_advance * 0.5 + lx * size * 0.115, -ext.y_bearing + ly * size * 0.115);
+        c.cairo_set_source_rgba(cr, 0.22, 0.11, 0.00, 0.30 * a);
+        c.cairo_show_text(cr, &one);
+        c.cairo_move_to(cr, -ext.x_advance * 0.5 + lx * size * 0.072, -ext.y_bearing + ly * size * 0.072);
+        c.cairo_set_source_rgba(cr, 0.13, 0.06, 0.00, 0.90 * a);
+        c.cairo_show_text(cr, &one);
+        c.cairo_move_to(cr, -ext.x_advance * 0.5 - lx * size * 0.026, -ext.y_bearing - ly * size * 0.026);
+        c.cairo_set_source_rgba(cr, 1.0, 0.97, 0.80, 0.34 * a);
+        c.cairo_show_text(cr, &one);
+        c.cairo_move_to(cr, -ext.x_advance * 0.5, -ext.y_bearing);
+        c.cairo_set_source_rgba(cr, 0.34, 0.19, 0.01, 0.97 * a);
+        c.cairo_show_text(cr, &one);
+        c.cairo_restore(cr);
+        acc += ext.x_advance;
+    }
+}
+
+/// The minting: milled edge, bezel, recessed field, the nugget struck in relief, the ring's words, and the
+/// gold's own light. Everything here is drawn inside the disc's clip.
+fn facetsCoin(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    _ = lo;
+    _ = hi;
+    const tau = std.math.tau;
+    const R = s * 0.90;
+
+    // 1 THE MILLED EDGE — a real coin's rim is a milled band, and it is what tells the eye "minted" rather
+    //   than "filled circle" at a glance, even when the ticks themselves are too small to count.
+    c.cairo_set_line_cap(cr, c.LINE_CAP_BUTT);
+    c.cairo_set_line_width(cr, @max(s * 0.032, 0.9));
+    var k: usize = 0;
+    while (k < 96) : (k += 1) {
+        const ang = @as(f64, @floatFromInt(k)) * (tau / 96.0);
+        // the reeding is metal too: a tick on the sunward rim catches light, a tick on the far rim is a slot
+        const cl = litAt(@cos(ang), @sin(ang));
+        const wide: f64 = if (k % 2 == 0) 1.0 else 0.45;
+        if (cl > 0.12) {
+            c.cairo_set_source_rgba(cr, 1.00, 0.94, 0.68, 0.52 * wide * a);
+        } else {
+            c.cairo_set_source_rgba(cr, 0.26, 0.14, 0.02, 0.50 * wide * a);
+        }
+        c.cairo_move_to(cr, cx + @cos(ang) * R * 0.905, cy + @sin(ang) * R * 0.905);
+        c.cairo_line_to(cr, cx + @cos(ang) * R * 1.005, cy + @sin(ang) * R * 1.005);
+        c.cairo_stroke(cr);
+    }
+
+    // 2 THE METAL — one light, top-left. Gold is never one colour: a hot head where the light lands, a warm
+    //   body, and a deep bronze foot. The band is the bezel, because the recessed field is drawn on top of it.
+    c.cairo_arc(cr, cx, cy, R, 0.0, tau);
+    const metal = c.cairo_pattern_create_linear(cx - R * 0.80, cy - R * 0.90, cx + R * 0.80, cy + R * 0.90);
+    c.cairo_pattern_add_color_stop_rgba(metal, 0.00, 1.00, 0.96, 0.72, a);
+    c.cairo_pattern_add_color_stop_rgba(metal, 0.16, 0.96, 0.79, 0.34, a);
+    c.cairo_pattern_add_color_stop_rgba(metal, 0.46, 0.90, 0.68, 0.20, a);
+    c.cairo_pattern_add_color_stop_rgba(metal, 0.72, 0.62, 0.40, 0.07, a);
+    c.cairo_pattern_add_color_stop_rgba(metal, 1.00, 0.88, 0.66, 0.24, a);
+    c.cairo_set_source(cr, metal);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(metal);
+
+    // 3 THE FIELD — the struck face is a shallow dish: a hot head at the top-left, rolling to the rim. Not a
+    //   dome: the eye must read FLAT metal with a lip, or the coin becomes a button.
+    const fr = R * 0.845;
+    c.cairo_arc(cr, cx, cy, fr, 0.0, tau);
+    const field = c.cairo_pattern_create_radial(cx - fr * 0.34, cy - fr * 0.40, fr * 0.06, cx - fr * 0.34, cy - fr * 0.40, fr * 1.55);
+    c.cairo_pattern_add_color_stop_rgba(field, 0.00, 1.00, 0.91, 0.55, a);
+    c.cairo_pattern_add_color_stop_rgba(field, 0.42, 0.94, 0.75, 0.27, a);
+    c.cairo_pattern_add_color_stop_rgba(field, 0.78, 0.80, 0.56, 0.13, a);
+    c.cairo_pattern_add_color_stop_rgba(field, 1.00, 0.66, 0.43, 0.08, a);
+    c.cairo_set_source(cr, field);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(field);
+
+    // the lip: a dark groove just inside the bezel and a bright hairline on its outer side
+    c.cairo_arc(cr, cx, cy, fr, 0.0, tau);
+    c.cairo_set_source_rgba(cr, 0.30, 0.17, 0.02, 0.46 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.026, 0.9));
+    c.cairo_stroke(cr);
+    c.cairo_arc(cr, cx, cy, fr + @max(s * 0.026, 0.9) * 0.62, 0.0, tau);
+    c.cairo_set_source_rgba(cr, 1.00, 0.93, 0.62, 0.34 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.012, 0.5));
+    c.cairo_stroke(cr);
+
+    // 3b THE GRAIN — a struck field is turned on a lathe, and lathe marks are CONCENTRIC, not radial. The
+    //    first pass drew radial flow lines and they were read, fairly, as a harsh digital overlay; rings are
+    //    what the tool actually leaves and they read as texture rather than as decoration.
+    var g: usize = 0;
+    c.cairo_set_line_width(cr, @max(s * 0.004, 0.22));
+    while (g < 34) : (g += 1) {
+        const rr = fr * (0.26 + 0.735 * (@as(f64, @floatFromInt(g)) / 34.0));
+        c.cairo_set_source_rgba(cr, 1.0, 0.96, 0.76, (if (g % 2 == 0) @as(f64, 0.055) else @as(f64, 0.028)) * a);
+        c.cairo_arc(cr, cx, cy, rr, 0.0, tau);
+        c.cairo_stroke(cr);
+    }
+    // the dish's vignette: the field rolls down into its lip all round, not just at the foot
+    const vig = c.cairo_pattern_create_radial(cx, cy, fr * 0.52, cx, cy, fr);
+    c.cairo_pattern_add_color_stop_rgba(vig, 0.0, 0.30, 0.17, 0.02, 0.0);
+    c.cairo_pattern_add_color_stop_rgba(vig, 1.0, 0.30, 0.17, 0.02, 0.26 * a);
+    c.cairo_set_source(cr, vig);
+    c.cairo_arc(cr, cx, cy, fr, 0.0, tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(vig);
+
+    // 4 THE NUGGET, STRUCK IN RELIEF — the raw gold nobody liked, reduced to a device on the face. Flat, one
+    //   silhouette, one offset: raised metal catches the light on its top-left edge and drops a shadow to the
+    //   bottom-right. Any facets here would be the old weirdness at a smaller size.
+    // WEAR — a coin that has been through hands carries dings and a patina before it carries its shine. Small,
+    // deterministic, well under the letters: enough for the eye to read age, never enough to read as noise.
+    var w: usize = 0;
+    while (w < 26) : (w += 1) {
+        const an = jitter(w + 91) * std.math.tau;
+        const rr = fr * (0.30 + 0.62 * jitter(w + 137));
+        const dx = cx + @cos(an) * rr;
+        const dy = cy + @sin(an) * rr;
+        const dr = s * (0.012 + 0.022 * jitter(w + 173));
+        c.cairo_set_source_rgba(cr, 0.28, 0.15, 0.01, 0.38 * a);
+        c.cairo_arc(cr, dx, dy, dr, 0.0, tau);
+        c.cairo_fill(cr);
+        c.cairo_set_source_rgba(cr, 1.0, 0.94, 0.72, 0.14 * a);
+        c.cairo_arc(cr, dx + dr * 0.35, dy + dr * 0.40, dr * 0.62, 0.0, tau);
+        c.cairo_fill(cr);
+    }
+    // DIE FLOW — metal flows under a die and keeps faint striations. Forty hairlines, well under the field's
+    // own value, so the face stops being a vector gradient without ever looking scratched up.
+    var f: usize = 0;
+    while (f < 42) : (f += 1) {
+        const an = jitter(f + 401) * std.math.tau;
+        const rr = fr * (0.16 + 0.80 * jitter(f + 449));
+        const dx = cx + @cos(an) * rr;
+        const dy = cy + @sin(an) * rr;
+        const ln = s * (0.05 + 0.16 * jitter(f + 503));
+        const an2 = an + 0.9 + 0.9 * jitter(f + 557);
+        c.cairo_set_source_rgba(cr, 1.0, 0.95, 0.74, 0.055 * a);
+        c.cairo_set_line_width(cr, @max(s * 0.004, 0.22));
+        c.cairo_move_to(cr, dx, dy);
+        c.cairo_line_to(cr, dx + @cos(an2) * ln, dy + @sin(an2) * ln);
+        c.cairo_stroke(cr);
+    }
+
+    // and a patina that is not the same on both sides of the face
+    const pat = c.cairo_pattern_create_radial(cx + fr * 0.42, cy + fr * 0.46, 0.0, cx + fr * 0.42, cy + fr * 0.46, fr * 1.05);
+    c.cairo_pattern_add_color_stop_rgba(pat, 0.0, 0.36, 0.21, 0.03, 0.32 * a);
+    c.cairo_pattern_add_color_stop_rgba(pat, 1.0, 0.34, 0.20, 0.03, 0.0);
+    c.cairo_set_source(cr, pat);
+    c.cairo_arc(cr, cx, cy, fr, 0.0, tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(pat);
+
+    // THE HOUSE MARK, PRESSED IN. (Barticus, 2026-12-19: "use the logo shape in the middle of the coin,
+    // stamped in the gold".) The first pass RAISED it, and that is not what a stamp does to a coin face: a
+    // die presses a device INTO the flan. So the mark is a cut — its floor is darker than the field, its
+    // up-left wall falls into shadow, its down-right wall catches the light, and a bright lip rims the
+    // opening where the metal was pushed up.
+    const es = s * 0.38;
+    const lo2 = [3]f64{ 0.62, 0.40, 0.07 };
+    markPath(cr, cx, cy - s * 0.006, es);
+    c.cairo_set_source_rgba(cr, lo2[0], lo2[1], lo2[2], a);
+    c.cairo_fill(cr);
+
+    c.cairo_save(cr);
+    markPath(cr, cx, cy - s * 0.006, es);
+    c.cairo_clip(cr);
+    // the cut's own shading: shadow in the up-left corner of the recess, lit wall down-right
+    const sd = c.cairo_pattern_create_radial(cx - es * 0.42, cy - es * 0.54, 0.0, cx - es * 0.42, cy - es * 0.54, es * 0.95);
+    c.cairo_pattern_add_color_stop_rgba(sd, 0.0, 0.20, 0.10, 0.00, 0.62 * a);
+    c.cairo_pattern_add_color_stop_rgba(sd, 1.0, 0.20, 0.10, 0.00, 0.0);
+    c.cairo_set_source(cr, sd);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(sd);
+    const lw2 = c.cairo_pattern_create_radial(cx + es * 0.50, cy + es * 0.62, 0.0, cx + es * 0.50, cy + es * 0.62, es * 1.05);
+    c.cairo_pattern_add_color_stop_rgba(lw2, 0.0, 1.0, 0.94, 0.66, 0.46 * a);
+    c.cairo_pattern_add_color_stop_rgba(lw2, 1.0, 1.0, 0.94, 0.66, 0.0);
+    c.cairo_set_source(cr, lw2);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(lw2);
+    c.cairo_restore(cr);
+
+    // the die's step: an inner mark cut one level deeper
+    markPath(cr, cx, cy - s * 0.006, es * 0.60);
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, 0.26, 0.14, 0.01, 0.55 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.011, 0.45));
+    c.cairo_stroke(cr);
+    markPath(cr, cx + s * 0.004, cy - s * 0.002, es * 0.60);
+    c.cairo_set_source_rgba(cr, 1.0, 0.94, 0.68, 0.30 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.007, 0.35));
+    c.cairo_stroke(cr);
+
+    // THE LIP — the metal pushed up around the opening: bright on the shadow side, absent on the lit side
+    markPath(cr, cx - s * 0.008, cy - s * 0.006 - s * 0.008, es);
+    c.cairo_set_source_rgba(cr, 1.0, 0.96, 0.74, 0.42 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.009, 0.4));
+    c.cairo_stroke(cr);
+    markPath(cr, cx, cy - s * 0.006, es);
+    c.cairo_set_source_rgba(cr, 0.34, 0.19, 0.02, 0.62 * a);
+    c.cairo_set_line_width(cr, @max(s * 0.012, 0.5));
+    c.cairo_stroke(cr);
+
+    // 5 THE WORDS — the coin's own name above, the house's welcome below. Both on the arc, both struck.
+    arcText(cr, cx, cy, R * 0.688, -std.math.pi / 2.0, 1.0, std.math.pi / 2.0, "KIDUL COIN", @max(R * 0.170, 4.4), a);
+    arcText(cr, cx, cy, R * 0.744, std.math.pi / 2.0, -1.0, -std.math.pi / 2.0, "WELCOME STRANGER", @max(R * 0.122, 3.2), a);
+    // the two separators at the coin's shoulders, where a mint puts its stars
+    c.cairo_set_source_rgba(cr, 0.36, 0.21, 0.03, 0.70 * a);
+    c.cairo_arc(cr, cx - R * 0.775, cy, @max(R * 0.028, 0.7), 0.0, tau);
+    c.cairo_fill(cr);
+    c.cairo_arc(cr, cx + R * 0.775, cy, @max(R * 0.028, 0.7), 0.0, tau);
+    c.cairo_fill(cr);
+
+    // 6 THE SHEEN — an anisotropic sweep across the bezel, NOT a white arc. A solid crescent was read as
+    //   the single thing that made the whole coin look like a vector button; real polished metal catches a
+    //   band of light whose ends FADE, because the surface curves away from the light. So the rim is clipped
+    //   to an annulus and a soft radial is painted into it: hottest where the light lands, gone by the time
+    //   the metal turns.
+    c.cairo_save(cr);
+    c.cairo_arc(cr, cx, cy, R, 0.0, tau);
+    c.cairo_arc_negative(cr, cx, cy, R * 0.895, tau, 0.0);
+    c.cairo_clip(cr);
+    const sheen = c.cairo_pattern_create_radial(cx - R * 0.52, cy - R * 0.60, R * 0.10, cx - R * 0.52, cy - R * 0.60, R * 1.25);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 0.00, 1.00, 0.99, 0.90, 0.62 * a);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 0.26, 1.00, 0.97, 0.80, 0.30 * a);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 0.52, 1.00, 0.95, 0.72, 0.07 * a);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 1.00, 1.00, 0.95, 0.72, 0.0);
+    c.cairo_set_source(cr, sheen);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(sheen);
+    // and the bounce: gold picks up warm light off whatever it sits on, so the opposite rim is never black
+    const bounce = c.cairo_pattern_create_radial(cx + R * 0.70, cy + R * 0.74, R * 0.05, cx + R * 0.70, cy + R * 0.74, R * 0.95);
+    c.cairo_pattern_add_color_stop_rgba(bounce, 0.00, 1.00, 0.86, 0.52, 0.34 * a);
+    c.cairo_pattern_add_color_stop_rgba(bounce, 1.00, 1.00, 0.86, 0.52, 0.0);
+    c.cairo_set_source(cr, bounce);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(bounce);
+    c.cairo_restore(cr);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE OPAL
+// ---------------------------------------------------------------------------------------------
+
+/// A black opal's silhouette: a HIGH dome, wider at the foot, a little heavier on the left, and no table —
+/// the cut is a polish, not a cut. The profile is a chain of curves rather than a polygon, because the one
+/// thing that must not show is a facet edge: an opal has none.
+fn outlineOpal(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // A STANDARD OVAL CABOCHON (Barticus, 2026-12-19: "stick with classic designs/shapes"). This was an
+    // arch — flat foot, dome top — and an arch is a tombstone, not a stone. An opal is sold as an oval
+    // cabochon, so it is an oval: the shape is the one everybody knows and the flash inside is what tells
+    // you it is an opal.
+    c.cairo_new_path(cr);
+    c.cairo_save(cr);
+    c.cairo_translate(cr, cx, cy);
+    c.cairo_scale(cr, s * 0.90, s * 1.00);
+    c.cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, std.math.tau);
+    c.cairo_restore(cr);
+    c.cairo_close_path(cr);
+}
+
+/// THE PLAY OF COLOUR. Three passes and not one of them is a facet:
+///   1 the body, a vertical gradient from almost-black olive at the foot to a warm green crown;
+///   2 the POTCH — the milky, colourless base — laid as a soft veil over the middle;
+///   3 the FLECKS. Each is a small lens in one of five hues, and the five hues are the deck's own stones,
+///     so the light inside this card is literally made of the other cards.
+/// One angular patch of colour: the polygon IS the fill, and it is always closed.
+fn shard(cr: *c.cairo_t, pts: []const [2]f64, col: [3]f64, a: f64) void {
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, pts[0][0], pts[0][1]);
+    for (pts[1..]) |pt| c.cairo_line_to(cr, pt[0], pt[1]);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, col[0], col[1], col[2], a);
+    c.cairo_fill(cr);
+}
+
+fn facetsOpal(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, lo: [3]f64, hi: [3]f64, a: f64) void {
+    _ = lo;
+    _ = hi;
+    // A BLACK OPAL IS NOT AN OLIVE STONE. The first pass borrowed the hue ramp and came out muddy — a flat
+    // green dome with a few specks at its edge (review, 2026-12-19: "muddy and dull ... the base colour is
+    // flat green rather than milky or radiant"). An opal's colour is not IN the body: the body is a dark,
+    // almost black potch and the colour is a sheen that moves across it. So the body is set here, in stone
+    // coordinates, and the deck's hue is not consulted at all — this stone is the one card in the deck whose
+    // light is its own.
+    const body = c.cairo_pattern_create_linear(cx, cy - s * 1.05, cx, cy + s * 1.05);
+    // A BLACK OPAL IS BLACK FIRST (third review, 2026-12-19: "the murky olive base ... deepen the interior
+    // base tone to a rich dark charcoal/black ... will instantly turn it into a true black opal"). The first
+    // two bodies were olive and jade — pretty stones, wrong stone. The body is now near-black teal with only
+    // enough green at the crown to say it is a stone and not a hole; all the light in the card comes from the
+    // fire and the sheen, sitting ON it.
+    const foot = [3]f64{ 0.012, 0.028, 0.038 };
+    const belly = [3]f64{ 0.040, 0.105, 0.125 };
+    const crown = [3]f64{ 0.135, 0.300, 0.290 };
+    c.cairo_pattern_add_color_stop_rgba(body, 0.00, crown[0], crown[1], crown[2], a);
+    c.cairo_pattern_add_color_stop_rgba(body, 0.46, belly[0], belly[1], belly[2], a);
+    c.cairo_pattern_add_color_stop_rgba(body, 1.00, foot[0], foot[1], foot[2], a);
+    c.cairo_set_source(cr, body);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(body);
+
+    // 1 THE FIRE UNDER THE SURFACE — three broad blooms, one violet, one teal, one gold, laid before the
+    //   flecks so the flecks have something to sit in. This is what makes the stone read as lit from within
+    //   instead of painted on top.
+    const fires = [_]struct { x: f64, y: f64, r: f64, col: [3]f64, al: f64 }{
+        .{ .x = -0.34, .y = 0.26, .r = 0.62, .col = .{ 0.66, 0.42, 0.98 }, .al = 0.24 },
+        .{ .x = 0.30, .y = -0.10, .r = 0.56, .col = .{ 0.30, 0.86, 0.92 }, .al = 0.24 },
+        .{ .x = 0.10, .y = 0.30, .r = 0.54, .col = .{ 0.98, 0.80, 0.34 }, .al = 0.24 },
+    };
+    for (fires) |f| {
+        const pat = c.cairo_pattern_create_radial(cx + s * f.x, cy + s * f.y, 0.0, cx + s * f.x, cy + s * f.y, s * f.r);
+        c.cairo_pattern_add_color_stop_rgba(pat, 0.0, f.col[0], f.col[1], f.col[2], f.al * a);
+        c.cairo_pattern_add_color_stop_rgba(pat, 1.0, f.col[0], f.col[1], f.col[2], 0.0);
+        c.cairo_set_source(cr, pat);
+        c.cairo_paint(cr);
+        c.cairo_pattern_destroy(pat);
+    }
+
+    // 2 THE POTCH — the milky, colourless base glass. Bright, and only across the belly: an opal is white
+    //   under the fire, and that white is most of why it looks expensive.
+    const potch = c.cairo_pattern_create_radial(cx, cy + s * 0.24, s * 0.06, cx, cy + s * 0.24, s * 0.86);
+    c.cairo_pattern_add_color_stop_rgba(potch, 0.0, 0.94, 0.97, 0.93, 0.18 * a);
+    c.cairo_pattern_add_color_stop_rgba(potch, 0.62, 0.86, 0.93, 0.90, 0.08 * a);
+    c.cairo_pattern_add_color_stop_rgba(potch, 1.0, 0.80, 0.90, 0.88, 0.0);
+    c.cairo_set_source(cr, potch);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(potch);
+
+    // 3 THE FIRE. Not dots: SHARDS. A real opal's play of colour is made of sharp, angular patches that
+    //   each carry their own bright core and their own edge, and the reviewer's one-word answer to the dot
+    //   version — "dull" — was right: an ellipse has no fire in it. So each fleck is an irregular four- to
+    //   five-sided shard, drawn three times: the body in its hue, a core in that hue lifted toward white, and
+    //   one hard edge of near-white along its lit side. Deterministic: same stone, same picture, every run.
+    const flashes = [9][3]f64{
+        .{ 1.00, 0.30, 0.16 }, // fire red
+        .{ 0.36, 0.96, 0.76 }, // emerald
+        .{ 1.00, 0.74, 0.16 }, // gold
+        .{ 0.28, 0.66, 1.00 }, // macaw
+        .{ 1.00, 0.44, 0.72 }, // pink
+        .{ 0.82, 0.46, 1.00 }, // violet
+        .{ 1.00, 0.54, 0.20 }, // orange
+        .{ 0.34, 1.00, 0.92 }, // sea glass
+        .{ 0.98, 0.88, 0.44 }, // pale gold
+    };
+    var i: usize = 0;
+    // COVERAGE IS WHAT MAKES IT AN OPAL (fourth review: "colour coverage is extremely low ... leaving
+    // large areas dominated by a dull dead haze"). A precious opal's face is MORE colour than body:
+    // forty-four shards over the whole dome, so the dark potch reads as the gaps between the fire and not
+    // as the stone. The count is fixed, so the picture stays reproducible.
+    while (i < 44) : (i += 1) {
+        // JITTER IS SIGNED ([-1, 1]) — the first four passes fed it straight into radii and alphas, so half
+        // the shards had a NEGATIVE radius and cairo drew nothing: the stone measured 3% colour coverage with
+        // forty-four shards in it, which is how the bug was found (measured, not eyeballed). Unsigned here.
+        const j0 = (jitter(i * 7 + 3) + 1.0) * 0.5;
+        const j1 = (jitter(i * 13 + 11) + 1.0) * 0.5;
+        const j2 = (jitter(i * 29 + 5) + 1.0) * 0.5;
+        const j3 = (jitter(i * 41 + 17) + 1.0) * 0.5;
+        const yy = cy - s * 0.64 + s * 1.32 * j0;
+        const spread = 0.78 * @sqrt(@max(0.08, 1.0 - std.math.pow(f64, (yy - cy) / s, 2)));
+        const xx = cx + s * spread * (j1 * 2.0 - 1.0);
+        const r = s * (0.11 + 0.15 * j2);
+        const fl = flashes[i % flashes.len];
+        const lit = mix3(fl, WHITE, 0.20);
+        _ = j3;
+        // THE PATCH, NOT A SHARD (Barticus, 2026-12-19: "the ones i saw are still not good enough … they're
+        // better but not quite there yet"). Hard polygon shards with a lifted core and a white edge read as
+        // paper cutouts laid on the dome — the reviewer said so twice. Play-of-colour is a PATCH of light:
+        // brightest in the middle, gone by the rim, no edge anywhere. Same count, same positions, same hues,
+        // so coverage and reproducibility are untouched; only the outline went away.
+        {
+            const patch = c.cairo_pattern_create_radial(xx, yy, 0.0, xx, yy, r * 2.10);
+            c.cairo_pattern_add_color_stop_rgba(patch, 0.00, lit[0], lit[1], lit[2], a * 0.50 * (0.80 + 0.30 * j0));
+            c.cairo_pattern_add_color_stop_rgba(patch, 0.34, fl[0], fl[1], fl[2], a * 0.30);
+            c.cairo_pattern_add_color_stop_rgba(patch, 0.72, fl[0], fl[1], fl[2], a * 0.09);
+            c.cairo_pattern_add_color_stop_rgba(patch, 1.00, fl[0], fl[1], fl[2], 0.0);
+            c.cairo_set_source(cr, patch);
+            c.cairo_paint(cr);
+            c.cairo_pattern_destroy(patch);
+            // the fire still has a point of light in it, even when its edges are soft
+            const core = c.cairo_pattern_create_radial(xx, yy, 0.0, xx, yy, r * 0.60);
+            c.cairo_pattern_add_color_stop_rgba(core, 0.00, 1, 1, 1, a * 0.30);
+            c.cairo_pattern_add_color_stop_rgba(core, 0.50, lit[0], lit[1], lit[2], a * 0.16);
+            c.cairo_pattern_add_color_stop_rgba(core, 1.00, fl[0], fl[1], fl[2], 0.0);
+            c.cairo_set_source(cr, core);
+            c.cairo_paint(cr);
+            c.cairo_pattern_destroy(core);
+        }
+    }
+
+    // 3a THE GRAIN — the one thing the patch pass lost. Soft patches read as light, but with nothing at all
+    //    inside them the stone goes nebulous: coloured smoke in glass rather than a stone with structure. Real
+    //    opal fire has MICRO-STRUCTURE, so the dome gets a fine deterministic grain in the fire hues. Dots, not
+    //    polygons — at card size they are texture, and no single one can read as a shape laid on the surface.
+    i = 0;
+    while (i < 110) : (i += 1) {
+        const g0 = (jitter(i * 67 + 13) + 1.0) * 0.5;
+        const g1 = (jitter(i * 71 + 29) + 1.0) * 0.5;
+        const g2 = (jitter(i * 83 + 7) + 1.0) * 0.5;
+        const gy = cy - s * 0.86 + s * 1.72 * g0;
+        const gspread = 0.84 * @sqrt(@max(0.06, 1.0 - std.math.pow(f64, (gy - cy) / s, 2)));
+        const gx = cx + s * gspread * (g1 * 2.0 - 1.0);
+        const gr = s * (0.004 + 0.010 * g2);
+        const gf = flashes[i % flashes.len];
+        c.cairo_set_source_rgba(cr, gf[0], gf[1], gf[2], a * (0.10 + 0.14 * g2));
+        c.cairo_arc(cr, gx, gy, gr, 0.0, std.math.tau);
+        c.cairo_fill(cr);
+    }
+
+    // 3b THE GLINTS: a handful of pin-sharp points, because fire catches on a facet even when the stone is a
+    //    dome. Six, in white, at 0.7 — small enough to be light and not dust.
+    i = 0;
+    while (i < 6) : (i += 1) {
+        const gx = cx + s * 0.56 * jitter(i * 31 + 2);
+        const gy = cy - s * 0.30 + s * 0.86 * ((jitter(i * 37 + 9) + 1.0) * 0.5);
+        const gr = s * (0.018 + 0.020 * ((jitter(i * 43 + 4) + 1.0) * 0.5));
+        c.cairo_new_path(cr);
+        c.cairo_move_to(cr, gx, gy - gr * 2.6);
+        c.cairo_line_to(cr, gx + gr, gy);
+        c.cairo_line_to(cr, gx, gy + gr * 2.6);
+        c.cairo_line_to(cr, gx - gr, gy);
+        c.cairo_close_path(cr);
+        c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, a * 0.66);
+        c.cairo_fill(cr);
+    }
+
+    // 4 THE SHEEN: one broad band down the dome's lit shoulder. An opal is a polished dome, so its glare is
+    //   a band and never a point — and it is the last thing to go in, so it reads as the surface.
+    const sheen = c.cairo_pattern_create_linear(cx - s * 0.62, cy - s * 0.82, cx + s * 0.16, cy - s * 0.02);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 0.0, 1.0, 1.0, 1.0, 0.26 * a);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 0.38, 1.0, 1.0, 1.0, 0.06 * a);
+    c.cairo_pattern_add_color_stop_rgba(sheen, 1.0, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_set_source(cr, sheen);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(sheen);
+}

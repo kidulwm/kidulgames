@@ -1,0 +1,77 @@
+//! sealclass.zig — WHICH IDENTITY MAY SIGN WHAT. The rule that makes one key safe to hold.
+//!
+//! We have exactly one kidulKey today, and for a couple of months it will be the only one. A single key is
+//! the shape that teaches bad habits: it signs a test seal, the test seal is accepted where a production
+//! seal is wanted, and nothing anywhere notices (docs/law/hardware.md §7, provenance.md §1).
+//!
+//! So the class is part of the seal, not a note beside it. A seal carries the class of the identity that
+//! signed it; the CALLER states the class it requires; this module is the only place the two meet.
+//!
+//! It is a contract, not yet a call site: the verification path arrives with the store. It is here, and
+//! tested, because the rule has to exist before the first production build rather than after it.
+
+const std = @import("std");
+
+pub const Class = enum { rehearsal, production }; // `test` is a keyword: the class is named for the act
+
+/// The key's own label carries its class: `kidul/test/root-01`, `kidul/prod/root-01`. Parsing the label is
+/// how a key tells the world what it is, so an unlabelled key is a TEST key — the safe default is the one
+/// that cannot sign a product.
+pub fn classOf(key_label: []const u8) Class {
+    const p = "kidul/prod/";
+    if (key_label.len >= p.len and std.mem.startsWith(u8, key_label, p)) return .production;
+    return .rehearsal;
+}
+
+/// What a use demands. Today there are two uses that matter and both are refused by a test key.
+pub const Use = enum {
+    /// signing a seal the shop or the library will honour
+    production_seal,
+    /// signing anything at all on a device we hand to a customer
+    customer_device,
+    /// the rehearsal: seals signed in the workshop, on test data, thrown away
+    rehearsal,
+};
+
+pub fn requires(use: Use) Class {
+    return switch (use) {
+        .production_seal, .customer_device => .production,
+        .rehearsal => .rehearsal,
+    };
+}
+
+/// THE ONE FUNCTION. A seal signed by a class other than the one required is REJECTED, and the rejection
+/// says which class signed and which was wanted — an error that names its reason is the difference between
+/// a bug report and a shrug.
+pub const Refusal = error{ TestKeyCannotSignProduction, ProductionKeyNotForRehearsal };
+
+pub fn allows(signed_by_key_label: []const u8, use: Use) Refusal!void {
+    const got = classOf(signed_by_key_label);
+    const want = requires(use);
+    if (got == want) return;
+    return switch (got) {
+        .rehearsal => error.TestKeyCannotSignProduction,
+        .production => error.ProductionKeyNotForRehearsal,
+    };
+}
+
+test "the one key we own cannot sign a product, and that is enforced rather than remembered" {
+    const only_key = "kidul/test/root-01";
+
+    // the rule: the single test key does the rehearsal, and is refused everywhere a customer can see
+    try allows(only_key, .rehearsal);
+    try std.testing.expectError(error.TestKeyCannotSignProduction, allows(only_key, .production_seal));
+    try std.testing.expectError(error.TestKeyCannotSignProduction, allows(only_key, .customer_device));
+
+    // when the real keys arrive they are the same call — no code path changes, only the label does
+    try allows("kidul/prod/root-01", .production_seal);
+    try std.testing.expectError(error.ProductionKeyNotForRehearsal, allows("kidul/prod/root-01", .rehearsal));
+
+    // an unlabelled key is a TEST key: the default must be the one that cannot sign a product
+    try std.testing.expectEqual(Class.rehearsal, classOf("kidul/root-01"));
+    try std.testing.expectEqual(Class.rehearsal, classOf(""));
+    try std.testing.expectError(error.TestKeyCannotSignProduction, allows("kidul/root-01", .production_seal));
+
+    // and a label that merely CONTAINS the prefix is not a production key
+    try std.testing.expectEqual(Class.rehearsal, classOf("kidul/x/prod/root-01"));
+}

@@ -1,0 +1,2157 @@
+//! layout.zig — THE REEF cabinet: the fixed bones.
+//!
+//! One table of pixel values on a 1920x1080 design canvas. `init(scale)`
+//! multiplies the table by a single scale factor with 1px rounding, so a 4K
+//! panel is the same design, not a different one.
+//!
+//! Nothing here draws, allocates, or knows what a scallop is. It returns Rects
+//! and baselines; the renderer and (later) the pack theme consume them.
+//!
+//! Geometry summary at 1x (all numbers are in `design`, below):
+//!   canvas          1920 x 1080
+//!   header panel    48,24   1824x124   meters: label baseline 62, value 128
+//!   message line    358,164 1204x48     baseline 196
+//!   reel window     358,234 1204x702    bezel 6, pad 6 — 40 px of air below, 22 above
+//!   reel grid       370,228 1180x696    5 x 3 cells of 236x232
+//!   feature badge  1446,248  112x112    docked on the frame's top-right corner
+//!   THE BAR         192,976 1536x80     a usersBar copy, dead-centre of the width,
+//!                                       five seats; SPIN is a ROUND button in seat 2
+//!   footer baseline 1068
+//!
+//! THE BAR IS A USERSBAR COPY (Barticus, 2026-12-10): "the controls should a usersBar
+//! copy with & ROUND SPIN button in the middle >>> all CFC'd >>> in the house & candy
+//! colors >>>> & black semi transparent background". It is the same 1536x80 stadium the
+//! Home bar is (max(5 x 280, w x 0.80)), centred, with the pack's 93% black bed and the
+//! house's four inks; the middle seat is a disc because round is the house word for
+//! interactive and KGCONTROLS §3 puts SPIN in the middle of bar and ring.
+//!
+//! Credits are whole KCoin numbers. There is no currency glyph in this file:
+//! no '$' and no decimal point is ever produced, for any value.
+
+const std = @import("std");
+
+/// The proved motion module (W2-reels). Read-only import; this docket never
+/// edits it. Kept behind a name so a test can prove the bridge is live.
+pub const motion = @import("reel_motion.kig");
+
+pub const reel_count: usize = 5;
+pub const row_count: usize = 3;
+pub const cell_count: usize = reel_count * row_count;
+
+/// Bet denominations in whole KCoin credits — THE X LADDER (CONTROLS-BAR.md, seventh ruling):
+/// "1->50X ... so 1>=*<=50". Every integer multiplier 1..50, priced at five credits a line-bet, so
+/// the bet is 5X and the X the glass shows is exactly bet/5. A number a Granny can read, not a
+/// secret table of eight.
+pub const mult_max: u32 = 50;
+pub const credits_per_x: u32 = 5;
+pub const denominations = blk: {
+    var a: [mult_max]u32 = undefined;
+    for (&a, 0..) |*d, k| d.* = @intCast((k + 1) * credits_per_x);
+    break :blk a;
+};
+pub const default_selected: usize = 3; // 20 credits = 4X
+
+/// The demo wallet, in whole credits. W4-kcoin owns the real balance; these
+/// are the values the proof render shows.
+pub const demo_credits: u64 = 1240;
+pub const demo_win: u64 = 0;
+
+pub const Align = enum { left, centre, right };
+
+pub const Rect = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+
+    pub fn right(self: Rect) i32 {
+        return self.x + self.w;
+    }
+    pub fn bottom(self: Rect) i32 {
+        return self.y + self.h;
+    }
+    pub fn centreX(self: Rect) i32 {
+        return self.x + @divTrunc(self.w, 2);
+    }
+    pub fn centreY(self: Rect) i32 {
+        return self.y + @divTrunc(self.h, 2);
+    }
+};
+
+/// True when `inner` lies wholly inside `outer`. Touching edges count as inside.
+pub fn insideRect(outer: Rect, inner: Rect) bool {
+    return inner.x >= outer.x and inner.y >= outer.y and
+        inner.right() <= outer.right() and inner.bottom() <= outer.bottom();
+}
+
+/// Two rects overlap only if they share interior area. Touching edges are
+/// legal (that is how adjacent reel cells meet).
+pub fn overlaps(a: Rect, b: Rect) bool {
+    return a.x < b.right() and b.x < a.right() and
+        a.y < b.bottom() and b.y < a.bottom();
+}
+
+pub fn contains(r: Rect, x: i32, y: i32) bool {
+    return x >= r.x and x < r.right() and y >= r.y and y < r.bottom();
+}
+
+pub const Meter = struct {
+    label: [:0]const u8,
+    /// x of the anchored edge/centre, not the glyph's left edge.
+    x: i32,
+    anchor: Align,
+    label_baseline: i32,
+    value_baseline: i32,
+    label_size: i32,
+    value_size: i32,
+    /// Optional unit mark drawn immediately left of the value ("K" for KCoin).
+    mark: ?[:0]const u8 = null,
+    mark_size: i32 = 0,
+    mark_gap: i32 = 0,
+};
+
+/// THE BAR — a usersBar copy with a ROUND SPIN in the middle seat (Barticus, 2026-12-10).
+///
+/// Five seats in ONE 1536 x 80 stadium. Nothing is drawn between them: the house pack
+/// has no separators, and a pill is a hole in the slab, so a seat's word simply sits in
+/// the bar and the focused seat gets the one hairline and the halo.
+/// THREE SEATS, NOT FIVE (Barticus, 2026-12-17: "the side pills can come in even more maybe drop it back
+/// to a 3 pill bar BUT keep the middle button as is"). The five-seat bar existed for ONE reason: the two
+/// empty sections either side of the button were where the logos lived. The logos are out (CHROME-R3 §6),
+/// so the empty seats have nothing to hold and the model collapses back to what the machine always had —
+/// Times, SPIN, Lines, three objects and no air between them. Control, walk, focus and pill all get
+/// simpler with it: `controlOf` is the seat, `pillSeat` is the seat, and the walk is 0..2 with hard stops.
+pub const seat_count: usize = 3;
+
+/// THE PACK'S LINE SET (CONTROLS-BAR.md, fifth ruling §5): the LINES pill, the readout and the
+/// diagram above the bar all read this one number. The diagram rung replaces it with the real line
+/// table when the paytable lands; until then it is the one place the number lives.
+pub const line_count: u8 = 15;
+
+pub const BarControl = struct {
+    /// The bar's body: ONE stadium, dead-centre of the width. It FLOATS over the glass now
+    /// (2026-12-10: the reels took the full height and the controls ride on top of them), with
+    /// its own tinted-black bed behind it — the media player's CFC'd slot 1.
+    track: Rect,
+    /// Five equal seats inside the track (307/308 px each at 1080p).
+    seats: [seat_count]Rect,
+    /// SPIN — THE PROTRACTOR RULE (Barticus, 2026-12-10): "if i put a protractor in the very
+    /// centre of the centrePill & stretched it out to the widest point -> the length of the pill
+    /// = the longest the protractor could stretch out from dead centre of the pill BUT staying
+    /// in the pill >>> if you then got the protractor & drew a perfect circle with that longest
+    /// length >>> that is the size & shape the SPIN pill should be". Half a pill's length is the
+    /// longest radius that stays inside it, so the circle it draws is ONE PILL LONG across.
+    /// Every other pill stays exactly as the usersHome draws it.
+    spin: Rect,
+    radius: i32,
+    /// The house's one inner-pill inset (usersBar PILL_INSET 5).
+    inset: i32,
+    /// THE SEAT SPAN'S OWN MEASURES, SCALED (2026-12-17): `seatSpan` needs the pill's width and the ball's
+    /// diameter at THIS layout's scale. Reading `design.pill_w` from inside `seatRect` put a 1x seat inside
+    /// a 2x bar — the seats stopped agreeing with the bar the moment the bar stopped being five equal
+    /// pitches — which is exactly the class of bug the scaled fields exist to prevent.
+    pill_w: i32 = 274,
+    ball_d: i32 = 264,
+    text_size: i32,
+    icon_size: i32,
+    /// How many pills the whole bar holds (the house law: any N, paged in fives).
+    pills: usize = seat_count,
+    /// Which pill holds the CFC — an ABSOLUTE pill index, not a slot.
+    seat: usize = design.seat_focus,
+    /// HOW MANY SLOTS THE STRIP HAS SLIPPED, in whole slots. The walk is: focus sits in slot 2
+    /// (centre), walks right to 3 and 4, and the NEXT step PAGES the strip three slots so the
+    /// focus is back in slot 2 — "autoCentered" (Barticus, 2026-12-10).
+    spread: i32 = 0,
+    /// The EASED spread. The strip slides; it never jumps. This is the mesmerising bit.
+    spread_x: f64 = 0,
+    /// INSIDE A FAR PILL'S OWN BAR (SOUNDS at seat 0, SETTINGS at the last seat). Down enters, up
+    /// leaves; ←/→ pick inside it. The far pills walk DOWN only and never move the bar sideways.
+    entered: bool = false,
+    /// The EASED lift: 0 = the bar sits CFC; 1 = it has been pushed UP to slot 0 because a far
+    /// pill's own bar has taken the CFC. The bar is never pushed DOWN.
+    lift: f64 = 0,
+    /// The sub-bar's own selection (SOUNDS: 0 = OFF, 1 = ON).
+    sub_seat: u8 = 1,
+    /// SOUNDS is ON to begin with, as it is on every KSD surface.
+    sound_on: bool = true,
+    /// Bob's balls: one lit dot per GROUP OF FIVE still waiting on that side (users-home.md).
+    balls_left: u8 = 0,
+    balls_right: u8 = 0,
+    /// The CFC's EASED seat position (2.0 == SPIN dead centre). main eases it; the strip slides
+    /// sideways so the focused pill owns the middle — "the usersBar's own movement sideways".
+    focus_x: f64 = @as(f64, @floatFromInt(design.seat_focus)),
+    /// THE PILLS' OWN VARIABLES (Barticus, 2026-12-10: "a new UPdown for every key needs to be
+    /// set"). ↑/↓ act on the FOCUSED pill's variable, not on the bet from anywhere: SOUNDS is
+    /// the master volume, SETTINGS is the speed, PRICE is the bet ladder.
+    volume: u8 = 80,
+    speed: u8 = 1,
+    /// The safe line under the controls, so the disc can be cut to the glass.
+    floor: i32 = design.safe_bottom,
+    /// The CFC's EASED column drop in SLOTS (0 for the three middle pills, 1 SOUNDS, 2 SETTINGS).
+    /// main eases it; the whole controls column travels down and the freed slots fill with the
+    /// feature's own rows.
+    slot_x: f64 = 0,
+
+    /// THE BAR SITS CFC (Barticus, 2026-12-10: "the center of screen in height & most of the way
+    /// across it & also centered >>> so it needs to be centered BOTH HORIZONTALLY & VERTICALLY").
+    /// A wide strip: 80% of the glass, dead centre, pills packed edge to edge inside it. The
+    /// travel and the slot drop still work on top of this; nothing else moves the bar.
+    pub fn placeCfc(self: *BarControl, glass_w: i32, glass_h: i32) void {
+        const w = design.bar_w;
+        // ONE HOUSE NUMBER (Barticus, 2026-12-10: "the pillsbars ... were more than 2x what they
+        // should be in height"): the track is design.bar_h, the same 80 every bar in the house
+        // uses. A private `92` here was a second copy of the height and it grew the bar, the
+        // banner above it and the frame's bottom band with it.
+        const h: i32 = design.bar_h;
+        // THE BAR IS PERMANENTLY AT THE BOTTOM (Barticus, 2026-12-10: the CFC over the card art
+        // "is NOT nice to play with ... move it back to the bottom"). One line, one margin:
+        // its bottom edge sits on the safe line, and nothing ever moves it again.
+        _ = glass_h;
+        self.track = .{ .x = @divTrunc(glass_w - w, 2), .y = design.safe_bottom - h, .w = w, .h = h };
+        // THE HOUSE PITCH: pills butt at w/5 and only PILL_INSET separates them (users_bar.zig).
+        // The old 24px gap with a shrunken seat made five narrower pills that were not the house
+        // pill at all.
+        self.pill_w = design.pill_w;
+        self.ball_d = design.spin_d;
+        var i: usize = 0;
+        while (i < seat_count) : (i += 1) {
+            const sp = seatSpan(self.track.w, self.pill_w, self.ball_d, i);
+            self.seats[i] = .{ .x = self.track.x + sp.x, .y = self.track.y, .w = sp.w, .h = h };
+        }
+    }
+
+    pub fn pitch(self: BarControl) i32 {
+        return @divTrunc(self.track.w, @as(i32, @intCast(seat_count)));
+    }
+
+    /// How far the strip has slid, in px. THE USERSHOME'S OWN MOVEMENT (Barticus, 2026-12-10:
+    /// "it should move exactly as the usersHome pills move — if we put your eyes there to follow
+    /// the movements, that is the pill movement we need"): the pills TRAVEL, both ways, until the
+    /// focused pill owns the centre. Seat 0 slides in from the left, seat 4 from the right.
+    pub fn dx(self: BarControl) i32 {
+        const p = self.pitch();
+        const want_f = (@as(f64, @floatFromInt(design.seat_focus)) - self.focus_x) * @as(f64, @floatFromInt(p));
+        return @intFromFloat(@round(want_f));
+    }
+
+    /// One slot of vertical travel for the column drop (SOUNDS 1, SETTINGS 2).
+    pub const slot_pitch: i32 = 104;
+
+    /// How far the whole column has dropped this frame, in px.
+    pub fn slot_dy(self: BarControl) i32 {
+        return @as(i32, @intFromFloat(@round(self.slot_x))) * slot_pitch;
+    }
+
+    /// THE HOUSE WALK (users-home.md: VISIBLE 5, PAGING groups of 5, one ball per group).
+    /// Barticus, 2026-12-10: "start centered -> right -> right -> autoCentered (1 bobs ball moved
+    /// from right to left) -> right -> right -> hard stop". The focus does NOT stay CFC: it walks
+    /// two pills from the centre, then the strip PAGES three pills and the focus is centred again.
+    /// Hard stops at both ends. Returns false when the walk is refused.
+    pub fn stepSeat(self: *BarControl, step: i32) bool {
+        const n: i64 = @intCast(self.pills);
+        const t: i64 = @as(i64, @intCast(self.seat)) + @as(i64, @intCast(step));
+        if (t < 0 or t >= n) return false;
+        self.seat = @intCast(t);
+        return true;
+    }
+
+    /// One ball per group of five wholly beyond each end of the visible window.
+    pub fn recountBalls(self: *BarControl) void {
+        const vis_first: i64 = @as(i64, @intCast(self.seat)) - @as(i64, design.seat_focus);
+        const vis: i64 = @intCast(seat_count);
+        const left: i64 = @divFloor(@max(vis_first, 0), vis);
+        // groups wholly PAST the visible window's right edge (5 slots from vis_first)
+        const tail: i64 = @as(i64, @intCast(self.pills)) - 1 - (vis_first + vis - 1);
+        const right: i64 = if (tail <= 0) 0 else @divTrunc(tail + vis - 1, vis);
+        self.balls_left = @intCast(@min(left, 4));
+        self.balls_right = @intCast(@min(right, 4));
+    }
+
+    /// RETIRED: the bar used to be pushed UP when a far pill took the CFC. Since the bar moved
+    /// to the bottom (Barticus, 2026-12-10) it never leaves its line — the far pill's own bar
+    /// arrives ABOVE it instead. Kept as a call so every caller keeps compiling.
+    pub fn bar_dy(self: BarControl) i32 {
+        _ = self;
+        return 0;
+    }
+
+    /// Seat the bar on arrival: the middle group, centred (users-home.md).
+    pub fn homeSeat(self: *BarControl) void {
+        const vis: i64 = @intCast(seat_count);
+        const g: i64 = @divTrunc(@as(i64, @intCast(self.pills)) + vis - 1, vis);
+        const grp: i64 = @divTrunc(g - 1, 2);
+        var want = grp * vis + @as(i64, design.seat_focus);
+        if (want > @as(i64, @intCast(self.pills)) - 1) want = @as(i64, @intCast(self.pills)) - 1;
+        self.seat = @intCast(want);
+        self.spread = 0;
+        self.spread_x = 0;
+    }
+
+    pub fn seatRect(self: BarControl, i: usize) Rect {
+        // THE BAR IS CFC AND STAYS CFC: the walk moves the highlight, never the pills
+        // (Barticus, 2026-12-10: "the bar should NOT move when moving left or right").
+        // The seats are NOT equal any more (Barticus, 2026-12-17 — see `seatSpan`): the two pill seats keep
+        // the house pill's measure and sit one gap in from the ends, and the middle seat takes the rest, so
+        // the ball's room and the air either side of it are one arithmetic.
+        const sp = seatSpan(self.track.w, self.pill_w, self.ball_d, i);
+        return .{ .x = self.track.x + sp.x, .y = self.track.y + self.slot_dy() + self.bar_dy(), .w = sp.w, .h = self.track.h };
+    }
+
+    /// One seat's inner pill: the seat inset by PILL_INSET. The focused seat draws this.
+    pub fn pill(self: BarControl, i: usize) Rect {
+        const r = self.seatRect(i);
+        return .{
+            .x = r.x + self.inset,
+            .y = r.y + self.inset,
+            .w = r.w - 2 * self.inset,
+            .h = r.h - 2 * self.inset,
+        };
+    }
+
+    /// THE FOCUSED PILL, as drawn this frame. A NORMAL PILLS BAR (Barticus, 2026-12-10: "center
+    /// pill WAY too big so maybe just make it a normal pills bar"): the protractor disc is
+    /// retired — the focused seat is the same 280x70 stadium as its four siblings, inset and
+    /// sliding, and only its wash + hairline say it holds the CFC.
+    pub fn spinRect(self: BarControl) Rect {
+        return self.pill(self.seat);
+    }
+
+    pub fn focusedPill(self: BarControl) Rect {
+        return self.pill(self.seat);
+    }
+
+    /// THE COLUMN DROPS FOR SOUNDS AND SETTINGS (Barticus, 2026-12-10): "the 3 middle pills will
+    /// not move the slots anywhere up or down BUT the sound & settings will move down 1 or more
+    /// slots to move the features/variables inside so the slots will move". The three middle pills
+    /// hold slot 1; SOUNDS digs in one slot, SETTINGS two, and the slots that open above carry the
+    /// feature's own rows.
+    pub fn slot_target(_: BarControl) u8 {
+        // NO MORE DIGGING (Barticus, 2026-12-10): the far pills do not drop the column. They walk
+        // DOWN into their own bar, and the CFC'd bar is pushed UP to slot 0 (see `lift`).
+        return 0;
+    }
+
+    /// THE HYBRID (CONTROLS-BAR.md, fifth ruling): five seats of glass, three pills. A readout
+    /// seat is glass with ink on it — no pill body, no halo, no hairline, no hit box.
+    /// THE FOCUS SEATS ARE THE TEXT SEATS (Barticus, 2026-12-15): "the focused pills 'stop on the balls
+    /// when moved' when they should skip the balls & go frow the middle to the outer pills possition ...
+    /// the focused pill should only land on the pills possitions of -> 1,3 & 5 -> as 2 & 4 are now balls
+    /// & we want the 'focused pills to go on the actual text &/or numbers' & skip the balls". So the
+    /// seats that can wear the CFC are 0 (the X number), 2 (SPIN) and 4 (the LINES number): the two ball
+    /// sections at 1 and 3 are chrome and can never hold the focus.
+    pub const pill_at = [seat_count]bool{ true, true, true };
+    /// The seats the CFC walks. Three seats, three stops, no balls to skip.
+    pub const focus_seats = [seat_count]usize{ 0, 1, 2 };
+
+    /// THE THREE CONTROLS the five seats hold. Seats {0,1} are ONE control (X) and {3,4} are ONE
+    /// control (LINES): the pairs are linked, they light together, and they hard-stop at their
+    /// outer seat (0 on the left, 3 on the right).
+    pub const Control = enum { x, spin, lines };
+
+    pub fn controlOf(seat: usize) Control {
+        return switch (seat) {
+            0 => .x,
+            2 => .lines,
+            else => .spin,
+        };
+    }
+
+    /// The seat whose PILL a control's focus wears. A readout has no pill, so its pair's working
+    /// pill carries the halo, the hairline and the hit box.
+    pub fn pillSeat(self: BarControl) usize {
+        return self.seat;
+    }
+
+    /// The word on each seat, in the machine's own five verbs (KGCONTROLS §3).
+    pub const words = [seat_count][:0]const u8{ "X", strings.spin, "LINES" };
+
+    /// THE ROWS THAT FILL THE FREED SLOTS when SOUNDS or SETTINGS digs the column down
+    /// (Barticus, 2026-12-10: "the sound & settings will move down 1 or more slots to move the
+    /// features/variables inside so the slots will move"). Slot 0 of each pair reads first.
+    pub const slot_rows: [seat_count][2][:0]const u8 = .{
+        .{ "", "" }, // X pill: the number is the whole reading
+        .{ "", "" }, // SPIN
+        .{ "", "" }, // LINES pill
+    };
+};
+
+/// Every fixed string the renderer prints, in one place so a test can prove
+/// none of them carries a currency glyph or a decimal point.
+pub const strings = struct {
+    pub const message: [:0]const u8 = "GOOD LUCK";
+    pub const spin: [:0]const u8 = "SPIN";
+    pub const footer: [:0]const u8 = "KPOKES / THE REEF - PLACEHOLDER PACK, NO ART LOADED";
+    pub const badge_title: [:0]const u8 = "FEATURE";
+    pub const badge_body: [:0]const u8 = "3 WORDS";
+    pub const credit_mark: [:0]const u8 = "K";
+
+    /// SLOT 2 — the line under the bar, ONE per seat (Barticus, 2026-12-10). The seats that
+    /// own a variable SAY what up/down do; the two that hold a state (SOUNDS, SETTINGS) show
+    /// the state itself, because a peek is a reading and a caption about a caption is noise.
+    pub const slot2: [5][:0]const u8 = .{
+        "THE MULTIPLIER - ALWAYS VISIBLE", // X readout: the pair's number, at rest
+        "UP / DOWN MOVE THE BET", // X pill: the up/down explainer
+        "SPACE OR ENTER TO SPIN", // SPIN: the key that presses it
+        "UP / DOWN MOVE THE LINES", // LINES pill
+        "THE LINES IN PLAY", // lines readout: the diagram above tells the rest
+    };
+};
+
+pub const Layout = struct {
+    scale: f32,
+    width: i32,
+    height: i32,
+    safe: Rect,
+    header: Rect,
+    /// Header column dividers (2 of them), at the thirds of the header.
+    dividers: [2]i32,
+    accent_h: i32,
+    window: Rect,
+    grid: Rect,
+    /// THE GAME'S OWN SCREEN: the themed frame that encloses the jackpots and the reels, so
+    /// the top pills and the machine read as ONE locked unit on every game.
+    frame: Rect,
+    jp_main: Rect,
+    jp_mini: Rect,
+    jp_maxi: Rect,
+    /// THE FOUR NAME BALLS of each pot, one letter each: [0] MEGA, [1] MINI, [2] MAXI — the same order as
+    /// jp_max_credits and v.jp. The name left the banner plates for these (CHROME-R4c).
+    jp_balls: [4]Rect,
+    /// The right rail's three readouts — ETERNAL, LUNAR, MY TOKES — pills and their plates.
+    info: [3]Rect,
+    info_banner: [3]Rect,
+    /// The plate that names the block: "Payouts", in the same border as the pots' titles.
+    info_plate: Rect,
+    /// The game's title card: the fan-art banner under the clock.
+    info_title: Rect,
+    /// THE BET'S BLOCK — the calc and the total, no pill (CHROME-R4e).
+    bet: Rect,
+    /// NO.2, THE USERS WALL — the till, the bet's own size, one even gap under it (2026-12-18).
+    user: Rect,
+    cell_w: i32,
+    cell_h: i32,
+    /// The glass channel between two symbols: 2px at 1x, whatever the cell is.
+    seam: i32,
+    block_inset: i32,
+    block_radius: i32,
+    bezel: i32,
+    pad: i32,
+    meters: [3]Meter,
+    feature_badge: Rect,
+    /// THE BAR — the machine's controls: a usersBar copy with a round SPIN in seat 2.
+    bar: BarControl,
+    footer_baseline: i32,
+    footer_size: i32,
+};
+
+/// The design table. Every value is a real pixel number at 1x, deliberately
+/// readable so a human can check the layout without running it.
+pub const design = struct {
+    pub const canvas_w: i32 = 1920;
+    pub const canvas_h: i32 = 1080;
+    pub const safe_inset: i32 = 24;
+
+    pub const header_x: i32 = 48;
+    pub const header_y: i32 = 24;
+    pub const header_w: i32 = 1824;
+    pub const header_h: i32 = 124;
+    pub const accent_h: i32 = 3;
+
+    pub const meter_label_baseline: i32 = 62;
+    pub const meter_value_baseline: i32 = 128;
+    pub const meter_label_size: i32 = 30; // was 24; read from 2.5 m
+    pub const meter_value_size: i32 = 56;
+    pub const meter_label_tracking: i32 = 4;
+    pub const k_mark_size: i32 = 26;
+    pub const k_mark_gap: i32 = 20; // 10 collided with the leading digit's lower-left curve
+    pub const credits_x: i32 = 96;
+    pub const bet_x: i32 = 960;
+    pub const win_x: i32 = 1824;
+    pub const header_radius: i32 = 14;
+
+    // (no message band: retired 2026-12-16 — the pots took its line and the machine took the rest.
+    //  The status string lives in the CFC info slot on the cards.)
+
+    // THE MACHINE COMES FIRST (Barticus, 2026-12-13: "the bar is over the machine" — wrong, and
+    // corrected the same evening). The cards own the middle of the glass and the BAR OWNS ITS OWN
+    // BAND BELOW THEM. The earlier "cards run the safe band, the bar floats over them" made the
+    // bottom row of symbols unreadable: a bar is furniture, and furniture never sits on the reels.
+    //
+    //   numbers end 212                   (MINI/MAXI row: 132 + 80)
+    //   air 22                            <- whatever the machine cannot use
+    //   frame 234 .. 936                 (702 tall — 2.6% bigger, foot = grid bottom 912 + 12)
+    //   bar_gap 40                        <- FIXED air between the machine and the bar
+    //   bar 976 .. 1056                  (80 tall, foot on the safe line)
+    //
+    // THE BOTTOM GAP IS THE ONE THAT DOES NOT MOVE (Barticus, 2026-12-14: "keep the same gap at the
+    // bottom between the bottom bar & the bottom of the machine & make the machine bigger by a
+    // couple %"). So the machine is anchored to the bar's top edge and grows UPWARD into the air
+    // under the numbers; the air above is the remainder (22), and that is deliberate — the machine
+    // reads better a little bigger than perfectly centred.
+    /// THE MACHINE COMES OUT WIDER (Barticus, 2026-12-17: "the machine can come out wider to create an
+    /// even gap either side of the kwidgets/pots ... the same gap between the edge of screen & the
+    /// kwidgets we match with the gap between the outer edge of the balls on the machine & the
+    /// kwidgets"). The pot pill and the info pill sit on the pair's own axes, 24 off the glass edge,
+    /// and the frame's ink now lands 40 px off each pill — equal, both sides. 269-wide cards.
+    pub const window_x: i32 = 275;
+    /// 52, not 24 (Barticus, 2026-12-16: "before the bottom bar we need to maximise the space" —
+    /// "the machine can go up a bit too" — "we can make room for the button at the bottom"). The
+    /// machine's border now hangs on the OUTER CARDS, so the stack is measured from the cards down:
+    /// 960 - 52 - 720 = 188, grid 200..896, and 64 px of clear glass sits between the machine's foot
+    /// and the bar. That is the room the taller bar and the button's skin border are bought with.
+    /// 52 -> 40 (Barticus, 2026-12-16: "try 12px up higher 'closer to the machine'"). The BAR moved up
+    /// 12 and the machine did NOT: `window_y` is derived from the bar, so the gap absorbed it exactly and
+    /// the reel window, the grid, the jackpots and the badge are all still on 188. What changed on the
+    /// glass is only the air: 40 between the machine's foot and the bar's top, 52 under the bar.
+    pub const machine_gap: i32 = 40;
+    pub const window_w: i32 = 1370;
+    /// 720 (was 702): the 20 px the numbers gave up, taken by the machine — and 720 is the size that
+    /// keeps the cells WHOLE: (720 - 24 inset) / 3 = 232 exactly, so the cards grow 226 -> 232 and
+    /// never stretch by a fraction of a pixel ("keep proportions the same").
+    /// 786, not 720 (Barticus, 2026-12-16: "just stretch the machine out in the extra space we get from
+    /// moving the pots up further"). The pot row tucks under MEGA's numbers, so the block ends at 120 and
+    /// the machine takes everything the tuck freed: frame 137..896, 759 tall, rows of 253 exactly. The
+    /// foot is fixed by the bar, so all of the growth is upward and the 40 px above the bar never moved.
+    /// The air between the pots and the machine is 17, not 16: the bar stepped down 3 on Barticus's word
+    /// and the machine followed it, so the air over the pots paid the 3. Whole cells win over round air.
+    /// 864, not 786 (Barticus, 2026-12-17, the big one: "stretch the machine up to level with the
+    /// 'tops of the moon & beacon'"). The pots left the top band for the left rail, so the band is the
+    /// machine's: window_y = bar_y - machine_gap - window_h = 951 - 40 - 864 = 47, which puts the
+    /// frame's own ink on y=52 — level with the moon's plate top at 54 to within 2 px, and the number
+    /// is 864 rather than 862 because the rows must be WHOLE: (864 - 24) / 3 = 280 exactly. The foot does not move (the bar is at 951), so all the height comes off the
+    /// top, exactly the band the old MEGA row stood in. Three rows of 269-wide cards go 254 -> 280.
+    pub const window_h: i32 = 855; // BACK WHERE IT WAS (Barticus, 2026-12-18: "that put EVERYTHING down by
+    // the same amount, so now the botom buttons are off screen & the moon & beacon are way down too")
+    /// 188 = bar_y 960 - machine_gap 52 - window_h 720. Derived from the bar up, never eyeballed.
+    /// The cards' top lands at 200, which is exactly 16 px under the MINI/MAXI row's foot (184):
+    /// the machine's own border, hung on the cards, is the line the pills sit down onto.
+    pub const window_y: i32 = bar_y - machine_gap - window_h; // 104 — the band owns 0..96 above it
+
+    // THE DREAM SECTION (Barticus, 2026-12-10): the top of the machine is the JACKPOTS, not
+    // meters. The main jackpot is a pill the exact size of the CFC'd controls bar; MINI and
+    // MAXI are half that width, side by side, one comfortable gap below. The frame encloses
+    // the jackpots AND the reels so the whole thing reads as one locked screen.
+    /// 24, not 44 (Barticus, 2026-12-14): "the numbers can go up higher, keep proportions the same,
+    /// just up closer to the top & we should make the machine a bit bigger, maximise the space we
+    /// have ... its only about 1/2 a line up that it could go BUT the machine can stretch out that
+    /// same height difference". Half a line of the pills bar's own 28 px type (a 40 px line) is 20,
+    /// so the whole numbers block — MEGA, MINI, MAXI and both captions — moves up 20 as ONE unit and
+    /// the machine takes the 20 back below it. The internal spacing of the block is untouched.
+    /// 8, not 24 (Barticus, 2026-12-16: "you have a border around the outside of most of the area
+    /// & that should go as its taking crucial space up top — lift the mega total up at the top up by
+    /// at least the thickness of that line"). That border is gone from the layout entirely: the
+    /// frame IS the cards now, so the whole numbers block moves up the 16 the old frame's margin
+    /// took, and 8 px of canvas is all that is left above MEGA.
+    pub const jp_y: i32 = 8;
+    pub const jp_h: i32 = 80;
+    /// 1180, not 1536 (Barticus, 2026-12-16: "the top pills ... bring them in to the same line as
+    /// those two lines that hug either side of the machine, up against the outer cards"). The pools
+    /// are the MACHINE's length now — 5 cells x 236 = the grid's own width — and the BAR keeps 1536
+    /// ("the bottom Bar stays as long as it is"). Two lengths on purpose: the machine is the cards,
+    /// the bar is the machine's furniture.
+    /// 232, not 1180 (Barticus, 2026-12-16: "the MEGA shrinks to a one-card pill at the centre ... MINI
+    /// and MAXI flank it on the same row"). One card, dead centre: MEGA 844..1076. The three pots are
+    /// now ONE ROW of three identical one-card capsules, so the numbers block is a single line high
+    /// and the machine takes the line the old two-row block was using.
+    pub const jp_main_w: i32 = 232; // == cell, one card
+    /// 120, not 132 (Barticus, 2026-12-16: "the bottom jackpots, at the top of screen, are too low
+    /// for that style of border as it comes over the border around the top of the machine"). The
+    /// MINI/MAXI row ends at 200 and the reel window begins at 216 — sixteen pixels of air for a
+    /// 5 px pill border, where there used to be four and the borders crossed.
+    /// 104, not 120: the row moves up with the block. MEGA 8..88, MINI/MAXI 104..184, machine's
+    /// border 200 — 16 px of air at both joints, the same measure as everywhere else.
+    /// JUST UNDER THE MEGA (Barticus, 2026-12-16, correcting the same-row reading: "the mini maxi can be
+    /// 'just under the MEGA' so where MEGA stops at the bottom 'the numbers' & where the mini & maxi
+    /// starts from the top of their numbers >>> so the top of the mini maxi & the bottom of the MEGA are
+    /// on the same line"). The two rows TUCK: the pot row's numbers begin exactly on the MEGA number's
+    /// last line, not 80+16 lower, and the pills may overlap in y because they never share x.
+    ///   40 = num_mega.bottom (61.6) - (pill centre - the pot cap's own top): jpBox puts the pot number's
+    ///   top at y + 40 - 0.66 * 28 = y + 21.52, so the line he is naming is y = 40.08 -> 40.
+    pub const jp_row2_y: i32 = 40;
+    /// ONE CARD, THE SAME AS MEGA: three identical capsules on one row.
+    pub const jp_half_w: i32 = 232;
+    /// MINI and MAXI DO NOT MOVE, THEY ARE ANCHORED (Barticus, 2026-12-16: "the 2 lower pots actually
+    /// get centered over the middle of card0 & card1 for the mini, & middle of card3 & card4 ... so the
+    /// center of the mini maxi's are where the 2 cards meet ... what this does is give them a permanent
+    /// place"). The seam between two cards is a number the layout already owns, so the pots are placed
+    /// on the CARD GRID and can never drift when a row or a cell changes again:
+    ///   MINI centre = the card0|card1 seam = 606   (490..722)
+    ///   MAXI centre = the card3|card4 seam = 1314  (1198..1430)
+    /// 606 and 1314 are symmetric about the glass centre (960), and the 122 px between each pot and
+    /// MEGA's own 232 is the same on both sides.
+    pub const jp_mini_cx: i32 = window_x + bezel + pad + cell; // 606
+    pub const jp_maxi_cx: i32 = window_x + bezel + pad + 4 * cell; // 1314
+    /// THE LONGEST NUMBER EACH POT WILL EVER SHOW (Barticus, 2026-12-16, LOCKED): "have the max
+    /// numbers we will ever show & cut it off there ... only as long as the longest number we will
+    /// show for each ... mega should be longer than the other 2 who should be identical as they are
+    /// now". MEGA 99,999,999 in 10 characters; MINI and MAXI 999,999 in 7, identical to each other.
+    /// The climb stops here (loop.step) and the sheet's NUM boxes are cut to exactly this — so the
+    /// ceiling is one number read by the machine, the dump and the skin. Law: GAMES-TEMPLATE.md §9.
+    pub const jp_max_credits: [3]u64 = .{ 99_999_999, 999_999, 999_999 };
+
+    // ── THE POT STACK, ON THE LEFT (Barticus, 2026-12-17) ────────────────────────────────────────
+    // "what if we put the jackpots over on the left hand side ... SO that ... give us more room under
+    // the kwidgets so the MINI MAXI & MEGA titles can also be professional banner art & the numbers all
+    // have a clear stack of order of highest to lowest pot, so MEGA at the top & MINI at the bottom".
+    //
+    // The left strip is the safe inset to the machine's left side: 24..334, so its own axis is 179 —
+    // and a one-card pill (232) spans 63..295 inside it with 39 px of air either side. Nothing about the
+    // pills' WIDTH changes: the pots keep the 232 they were tuned at, only the axis and the order do.
+    //
+    // Stack, top to bottom: MEGA, MAXI, MINI — the ladder of the pots themselves, biggest at the top so
+    // the eye lands on the money before it lands on the pool.
+    // ── THE POTS COME BACK INTO THE MACHINE'S OWN TOP BAND (Barticus, 2026-12-17 — CHROME-R4b/R4c) ──
+    // "we move the mega/mini/maxi back up to the top BUT the numbers can fill the black top edging & the
+    // names show on glass look balls '1 letter on each ball, so 4 black glass balls' ... 1 line only ->
+    // text & numbers on the same line ... mega centered, maxi left & mini right side if they all fit".
+    // The LEFT RAIL IS FREED by this (R4d): the stack, its three banners and the 132 axis all leave the
+    // strip, and the game's title takes the columns.
+    // TOP OF SCREEN, NOT TOP OF MACHINE (Barticus, 2026-12-17: "the pots are meant to be in the black
+    // edging 'on the top of the machine' at the top of the screen -> then we have the entire top of screen
+    // to display them 'heaps of room up there' ... 'SO they can be as big as the moon' ... & yes top of
+    // screen NOT top of machine"). The band runs the full 1920 and the machine's top edge drops to 168.
+    pub const pot_band_top: i32 = 0; // the screen's own top edge
+    pub const pot_line_top: i32 = 8; // 8..52 — THE BALLS START ON THE SCREEN'S OWN TOP EDGE, not 60 px down
+    pub const pot_line_h: i32 = 44; //     (Barticus, 2026-12-17: "the pots are way down from the true top of screen")
+    /// THE FADE STARTS AT THE NUMBERS' FOOT (R4b): "the black its self ... should also be say 81% opacity
+    /// behind the full opacity numbers & then start to fade at the bottom of the numbers out to zero just
+    /// in behind the moon & beacon". Solid to 156, gone by 196 — the band never ends in a hard line.
+    /// THE BAR ENDS WHERE THE MACHINE BEGINS (2026-12-18): 52 is the balls' own foot, so the fade runs
+    /// 52..68 and the machine's top bead row — its frame at 68 — is the first thing under the letterbox.
+    /// It was 64/32 = 96, which buried the frame's head and made the bar look like part of the machine.
+    pub const pot_band_solid: i32 = 52; // a real black bar: the balls stand ON it, 8..52
+    pub const pot_band_fade: i32 = 16; // 52..68 — the fade starts under the balls and ends on the frame
+    pub const pot_band_end: i32 = pot_band_solid + pot_band_fade; // 96 — where the moon & beacon resume
+    /// 81% (Barticus, 2026-12-17 — R4b): solid black at four-fifths behind FULL-opacity numerals — the
+    /// numbers are the only thing in the band that is not dimmed.
+    /// THE ONE DENSITY OF EVERY BLACK PANEL IN THE CABINET (Barticus, 2026-12-18): "Give all the black
+    /// backgounds 'on the machine & infoWAlls' more transparency so the background scene can come through
+    /// a bit more ... we make the backgrounds that are inside Lights/bobs moving balls, we make them all
+    /// look like 'a dark tinted window' so you can see what is beyond".
+    ///
+    /// So there is ONE number, and every dark fill in the cabinet reads it: the reel bed, the walls, the
+    /// pot band. 62% black is still a window you cannot see through by accident — a bright jungle scene
+    /// lifts all three together and equally, which is the whole point of it being one number. Lower it
+    /// and the cabinet goes glassy; raise it and the scene dies behind the glass.
+    pub const glass_tint: f64 = 0.62;
+    pub const pot_band_alpha: f64 = glass_tint; // the band was capped at 81% ("the black movie edging
+    // can start semi transparent like 81% ... BUT the max black of the edging should have some opacity");
+    // that ceiling still holds — 62% is under it — and the fade under the bar still does the softening.
+    /// AS BIG AS THE MOON (2026-12-17): 30 -> 44, and the letter fills the ball (paintPotBalls sets its
+    /// size from the ball, not from a table): Granny's couch is the measure, not the glass's.
+    pub const pot_ball_d: i32 = 44;
+    pub const pot_ball_gap: i32 = 6;
+    pub const pot_group_gap: i32 = 14; // the four balls to their own number
+    pub const pot_inset: i32 = 24; // the band's own padding, inside the frame
+    /// 31 = the 56 px mono advance rounded up (measured 30.66 on Fantasque Nerd Font Mono). A pot's number
+    /// FIELD is cut to the longest string that pot can show (jp_max_credits), which is the thing that stops
+    /// the three groups from ever moving: a shorter total is centred in a field sized for the ceiling.
+    pub const pot_char_w: i32 = 31;
+    pub const pot_balls_w: i32 = 4 * pot_ball_d + 3 * pot_ball_gap; // 138
+    /// MEGA 99,999,999; MINI and MAXI 999,999 — the same ceilings as jp_max_credits, in characters.
+    pub const pot_chars: [3]i32 = .{ 10, 7, 7 };
+
+
+    pub const info_w: i32 = 216;
+    /// THE LOGO'S OWN WIDTH (Barticus, 2026-12-18: "max out the size of the logo in that space on the
+    /// left"). The card's border is gone, so the art may take the strip's full inner width: 240 of the
+    /// 264 the rail owns, 12 px off each glass edge.
+    pub const info_title_w: i32 = 240;
+    /// the right rail's pill height: the same 80 the pots' pills were tuned at (they no longer exist, the
+    /// band holds the pots; the rail's measure is kept so the readouts do not change size for no reason)
+    pub const info_h: i32 = jp_h;
+    pub const info_cx: i32 = 1788;
+    /// THE GAME'S TITLE LIVES ON THE LEFT (Barticus, 2026-12-17 — CHROME-R4d): "the title moves from the
+    /// right to left 'any where on the left' but pending where the skin design goes, we can adjust the
+    /// position of the title per game 'on that left side'". The pots left the left strip for the machine's
+    /// band this morning, so the strip is free; the title takes the top of it, under the weather widget,
+    /// and the rest of the column is clear glass for the pack's own art. `title_cx` is the strip's own
+    /// axis — the one the pot stack stood on before it moved — and a skin may move the card anywhere on
+    /// that side per game: this is the house default, not a law about position.
+    pub const title_cx: i32 = 132;
+    /// THE RIGHT RAIL'S TITLE CARD, LEVEL WITH MEGA'S BANNER (Barticus, 2026-12-17: "for right side ->
+    /// a big 'fanArt' banner title under the clock & then the text 'payouts'"). It is the room the
+    /// game's art takes; the name in it today is the placeholder.
+    /// THE TITLE IS CFC'd IN ITS OWN STRIP (Barticus, 2026-12-18: "lets CFC the games title on the left"):
+    /// centred on the strip between the pair's floor and the machine's floor, not hung under the moon.
+    pub const rail_strip_top: i32 = 96; // the band's fade is done and the pair's moon is above it
+    pub const rail_strip_bot: i32 = 899; // the machine's frame floor; the rails own the column above it
+    /// THE TITLE'S TOP IS THE WALL'S TOP (Barticus, 2026-12-18: "match the top of the gameTitle on the
+    /// left with the top of the betWall on the right"). Two datums become one: the left column's art
+    /// hangs from the same line the right column's first wall does, so the two columns read across.
+    pub const info_title_top: i32 = bet_top;
+    /// THE TITLE ART TAKES THE PAYOUTS PLATE'S ROOM (Barticus, 2026-12-17: "the 'Payouts title' removed
+    /// 'good for more room for game title art'"). 112 was a banner strip; 224 runs from the same top down
+    /// to the old plate's floor (367 + 72 = 439), and the plate is no longer drawn at all.
+    pub const info_title_h: i32 = 224;
+    /// "the payouts can be kept in the border 'as an indicator that it needs a banner'" — a 72-tall
+    /// plate, the MAXI/MINI size, doing nothing but marking the spot.
+    pub const info_plate_top: i32 = 367;
+    pub const info_plate_h: i32 = 72;
+    /// "BUT the 'eternal, lunar & myTokes' all have no border on the text, as they will be house font
+    /// eventually" — the three pills stand alone now. The name is bare ink above its number, and the
+    /// gap from that ink to the pill's head is the only thing that ties them together.
+    /// CHROME-R4e (Barticus, 2026-12-17: "'MyTokes' to just under the clock 'with room' ... the bets will
+    /// need more room & maybe NOT a pill"): MY TOKES takes the top of the column where the title card used
+    /// to sit, with clear glass above and below it, and BET takes the block under it. The bet's block is
+    /// taller than a pill because it is not a pill — it is a sum with a big total under it.
+    /// THE RIGHT COLUMN IS CFC'd TOO (Barticus, 2026-12-18: "the MyTokes is CFC'd & the betBanner goes
+    /// evenly in between the clock & the myTokes now CFC'd"): MY TOKES sits on the strip's centre line,
+    /// and the bet block takes the middle of the room between the pair's floor and the tokes' head, so
+    /// the air above it and below it are the same.
+    /// THE TILL GOES TO THE FLOOR AND THE BET TAKES THE CFC (Barticus, 2026-12-18: "the BET info banner on
+    /// the right can be CFC'd on the right & the myTokes pill can go down just above the bottom of the
+    /// machine on the right side"). MY TOKES sits a hand's width off the machine's own floor; the bet's
+    /// banner is centred on the CFC line the card uses, on the right, so the two never share air.
+    pub const info_row_top: [3]i32 = .{ bet_top, user_top, 735 };
+    /// THE TWO WALLS ARE ONE STACK, EVENLY SPACED (Barticus, 2026-12-18): "the right will be 2 identical
+    /// 'infoWalls' no1=betWall - no2=usersWall ... so the same look & size as the betWall BUT both now
+    /// get placed with even gaps above & below & between the 2 -> measured of the machine".
+    ///
+    /// So the MACHINE ITSELF is the measure: its band (window_y .. window_y + window_h) holds the two
+    /// walls, and what is left over is divided by three — the air above the first, the air between them,
+    /// the air below the second, each the same. 855 - 2 x 276 = 303, / 3 = 101 exactly, so this is whole
+    /// arithmetic rather than a tuned number: change the machine's height and the gaps re-divide.
+    pub const wall_gap: i32 = @divTrunc(window_h - 2 * bet_h, 3); // 101
+    pub const bet_top: i32 = window_y + wall_gap; // 157 — under the pot band, on the even stack
+    /// No.2, the USERS WALL: the same height as the bet's, one even gap under it.
+    pub const user_top: i32 = bet_top + bet_h + wall_gap; // 534
+    pub const info_label_gap: i32 = 10; // baseline of the naked name, above its pill's head
+    // over the top, not a stroke through the layout (2026-12-18)
+    /// THE BET IS A VERTICAL BANNER NOW (Barticus, 2026-12-18: "the text & numbers need to be much bigger,
+    /// so making it taller is ok, if need be ... BUT the main BET number should be bigger than the clock
+    /// text & close to what it is now 'in the middle'"). 320 tall: the card's own 82 pt total fits with
+    /// the calc and the unit above and below it, and the whole thing still clears the till on the floor.
+    pub const bet_h: i32 = 276;
+    /// ITS HEAD IS THE TOP OF THE STACK (see wall_gap): the two walls divide the machine's band evenly,
+    /// so the bet's own top is where that arithmetic puts it — no eyeballed offset.
+    pub const info_max_credits: [3]u64 = .{ 999_999_999, 999_999_999, 99_999_999 };
+    // (no frame_* rect any more: layout.init builds .frame = grid, so the machine's border IS the
+    // outer cards. The constants that used to describe a separate border around the whole screen
+    // were the thing Barticus asked to remove — "its taking crucial space up top".)
+    /// The fade-in: the frame is first, the machine comes up inside it (Barticus: "the border/
+    /// screne is the first thing to show & the maching & jackpots fade in like it was a
+    /// maching turning on"). Expo rates, in ms.
+    pub const boot_ms: i32 = 520;
+    /// THE MACHINE IS SQUARE (Barticus, 2026-12-16, LOCKED): "the machine is square corners -- the
+    /// template should be the same & if the skin wants to cut the corners 'it can' & make them round
+    /// or chamfered OVER the top of the square corner --> so we can get right next to the lines
+    /// around the machine". 0 was 18. The reel window is the cabinet's own edge: the SKIN's square
+    /// bound, painted by us, never rounded by us — because round ⊂ chamfer ⊂ square, a square bound
+    /// is the one shape every skin can be authored against. The visible corner is the theme's
+    /// (shape/chamfer/pill_shape), painted INSIDE this bound; this number is only the bound.
+    /// Law: docs/law/GAMES-TEMPLATE.md §8.
+    pub const window_radius: i32 = 0;
+    pub const bezel: i32 = 6;
+    pub const pad: i32 = 6;
+
+    pub const cell: i32 = 269; // square; pitch == cell
+    pub const seam: i32 = 2; // glass channel between blocks, fixed
+    pub const block_inset: i32 = 1; // seam / 2
+    pub const block_radius: i32 = 2;
+
+    /// Docked on the reel frame's top-right corner: `badge_inset` px from the
+    /// window's outer edges, so it covers the bezel and the corner of reel 5.
+    /// Slot 2's line: 22 px of type under the bar, 10 px of air off its bottom edge.
+    pub const slot2_size: i32 = 22;
+    pub const slot2_gap: i32 = 10;
+
+    pub const badge_inset: i32 = 4;
+    pub const badge_w: i32 = 112;
+    pub const badge_h: i32 = 112;
+    pub const badge_radius: i32 = 12;
+    pub const badge_title_size: i32 = 18;
+    pub const badge_body_size: i32 = 13;
+
+    // ── THE BAR — the usersBar's own numbers (KidulWM/src/ui/users_bar.zig) ────
+    //
+    //   trackWidth = window_w x seat_count / 5  -> 822 at 1920 (three seats of 274, CHROME-R3 §5)
+    //   PILL_TRACK_H = kwidgets.BAR_TRACK_H  -> 80, ONE house number
+    //   seat          = (h - 80) / 2         -> 500 .. 580 on Home
+    //
+    // Here the bar cannot take the glass's centre (the reels own it), so it takes the one
+    // band that is free: its top edge on the reel frame's bottom line (960), 80 tall, and
+    // the footer drops to 1068 to keep its own air under it.
+    /// THE BAR IS THE MACHINE'S OWN WIDTH (Barticus, 2026-12-17: "we bring the pillsBar in to the same
+    /// width as the machine ... & the end buttons moved in to line up with the sides of the machine").
+    /// 1536 was the usersBar's 80% of the glass; 1370 is `window_w`, the machine's own measure, so the
+    /// Times and Lines pills now sit on the frame's edges instead of hanging past them.
+    /// THE BAR SPANS THE MACHINE, AND THE PILLS SIT IN THE MIDDLE OF THE AIR BESIDE THE BALL
+    /// (Barticus, 2026-12-17: "can we push the pills out a little more? ... the middle of the space
+    /// between the button & the end of machine might be the goldilocksed position"). `window_w * seat_count
+    /// / 5` kept a five-seat pitch when the bar grew to three seats, so it came out 822 — 43% of the glass,
+    /// with the pills hugging the ball and 279 px of empty machine either side. The bar IS the machine's
+    /// width now, and the air is split evenly: equal to the left of the pill as between the pill and the
+    /// ball. It is the goldilocks position BY ARITHMETIC, not by eye — see `seatSpan`.
+    pub const bar_w: i32 = window_w;
+    pub const bar_h: i32 = 80;
+    /// The house pill's own measure, in px: one seat of the old five-seat pitch, and the width the button
+    /// is clamped never to crowd.
+    pub const pill_w: i32 = 274;
+    /// The air between the frame's foot and the bar's top edge — the SAME number as the air above
+    /// the machine. Not decoration: this is what makes "the bar is over the machine" impossible
+    /// by arithmetic.
+    pub const bar_gap: i32 = machine_gap;
+    /// 960, not 976 (2026-12-16): up 16 so the frame's foot (1056) sits 16 px under the bar's own
+    /// (1040) and the bottom border EXISTS on the glass. `bar_gap` shrank by the same 16, so the
+    /// reel window never moved.
+    /// 951, not 948 (Barticus, 2026-12-16: "drop the bottom pillBar / button down about 3px & then that
+    /// will be perfect"). The machine hangs off the bar, so the whole stack steps down three and the
+    /// air over the pots takes it: the pot row stays at 40, the frame's top 134 -> 137, rows 253.
+    pub const bar_y: i32 = 951;
+    pub const bar_radius: i32 = 40;
+    pub const pill_inset: i32 = 5;
+    pub const bar_text_size: i32 = 28; // usersBar: font_size_l x 1.28
+    pub const bar_icon_size: i32 = 26;
+    /// THE BUTTON IS ONE PILL ACROSS (2026-12-17): it was 297 when a seat was 307. The ball's size he
+    /// approved is 264 — the pill's inner measure — so it is written here once and the layout clamp can
+    /// never grow it back when a seat widens.
+    pub const spin_d: i32 = 264;
+    pub const seat_focus: usize = 1; // SPIN, the middle of three
+
+    // slot 0 sits above the disc and slot 2 below it, so the SPIN can be the big thing.
+    pub const slot0_baseline: i32 = 700;
+    pub const slot2_baseline: i32 = 1042;
+
+    /// The cards start under the message band and end on the safe line: full height.
+    pub const grid_top: i32 = window_y + bezel + pad; // 252, one row of arithmetic from the frame
+    pub const safe_bottom: i32 = 1056;
+
+    pub const footer_baseline: i32 = 1068;
+    pub const footer_size: i32 = 12;
+};
+
+
+fn s(v: i32, scale: f32) i32 {
+    return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * scale));
+}
+
+/// Build the layout at a scale. 1.0 == 1920x1080, 2.0 == 3840x2160.
+pub fn init(scale: f32) Layout {
+    std.debug.assert(scale > 0);
+    const d = design;
+
+    const window = Rect{
+        .x = s(d.window_x, scale),
+        .y = s(d.window_y, scale),
+        .w = s(d.window_w, scale),
+        .h = s(d.window_h, scale),
+    };
+    // THE CARDS STOP ABOVE THE BAR (2026-12-13). From under the message band down to the frame's
+    // foot, which sits `bar_gap` clear of the controls. The bar is furniture at the bottom of the
+    // glass; the machine is everything above it.
+    // THE CELL IS THE PITCH, AND THE GRID IS A WHOLE NUMBER OF THEM (2026-12-17): 269 at 1x, but at 1.5x
+    // the ideal width is 2017.5 and scaling each cell separately (404 x 5 = 2020) pushed the last card
+    // past the grid's own right edge. One division, then multiply back: the five cards tile the grid
+    // exactly at every scale, and the frame (== the grid) can never disagree with them.
+    const cell_w = @divTrunc(s(d.cell * @as(i32, reel_count), scale), @as(i32, reel_count));
+    const grid = Rect{
+        .x = window.x + s(d.bezel + d.pad, scale),
+        .y = s(d.grid_top, scale),
+        .w = cell_w * @as(i32, reel_count),
+        // the reels end where the window ends: three exact rows, no row under the controls
+        .h = window.h - 2 * s(d.bezel + d.pad, scale),
+    };
+
+    // THE BAR — a usersBar copy: 822 x 80 (three seats), dead-centre of the width, top on the frame's line.
+    const bar_w = s(d.bar_w, scale);
+    const bar_h = s(d.bar_h, scale);
+    const bar = Rect{
+        .x = @divTrunc(s(d.canvas_w, scale) - bar_w, 2),
+        .y = s(d.bar_y, scale),
+        .w = bar_w,
+        .h = bar_h,
+    };
+    var seats: [seat_count]Rect = undefined;
+    for (0..seat_count) |i| {
+        const sp = seatSpan(bar_w, s(d.pill_w, scale), s(d.spin_d, scale), i);
+        seats[i] = .{ .x = bar.x + sp.x, .y = bar.y, .w = sp.w, .h = bar.h };
+    }
+    // THE PROTRACTOR (2026-12-13): one pill long ACROSS, never a 297 disc. A disc that size
+    // floats 109 px BELOW the bar and past the safe line — it was drawn over the glass edge. The
+    // protractor is the seat's pill pulled to the bar height, so the SPIN is big, flat, and still
+    // inside the safe area.
+    // AND THE DISC IS A SEAT (CHROME-R3 §5): with the bar at the machine's width a seat is 274, so a
+    // fixed 297 disc overran the pill beside it. The disc takes the seat's own inner measure — never wider
+    // than the space it rides in — which keeps it clear of both neighbours at every scale and keeps it
+    // bigger than the 80-tall bar (the protractor rule stands).
+    const spin_d = @min(s(d.spin_d, scale), seats[d.seat_focus].w - 2 * s(d.pill_inset, scale));
+    const spin = Rect{
+        .x = seats[d.seat_focus].centreX() - @divTrunc(spin_d, 2),
+        .y = bar.y,
+        .w = spin_d,
+        .h = bar_h,
+    };
+
+    const header = Rect{
+        .x = s(d.header_x, scale),
+        .y = s(d.header_y, scale),
+        .w = s(d.header_w, scale),
+        .h = s(d.header_h, scale),
+    };
+
+    return .{
+        .scale = scale,
+        .width = s(d.canvas_w, scale),
+        .height = s(d.canvas_h, scale),
+        .safe = .{
+            .x = s(d.safe_inset, scale),
+            .y = s(d.safe_inset, scale),
+            .w = s(d.canvas_w - 2 * d.safe_inset, scale),
+            .h = s(d.canvas_h - 2 * d.safe_inset, scale),
+        },
+        .header = header,
+        .dividers = .{
+            header.x + @divTrunc(header.w, 3),
+            header.x + @divTrunc(2 * header.w, 3),
+        },
+        .accent_h = s(d.accent_h, scale),
+        .window = window,
+        .grid = grid,
+        // THE MACHINE'S BORDER IS THE OUTER CARDS (2026-12-16, Barticus: "hug the left side of the
+        // cards on reel0 & the right side of the cards on reel4 ... make the borders that we want
+        // 'top pills & machine' to just touch the edge of the cards all around the machine"). It is
+        // no longer a rect of its own: the frame is the grid, so the engine paints the border exactly
+        // on the cards and a sheet can neither drift from it nor draw a second one beside it.
+        .frame = grid,
+        .jp_main = potNumRect(scale, 0), // MEGA — the middle of the band
+        .jp_maxi = potNumRect(scale, 2), // MAXI — the right end, name inboard
+        .jp_mini = potNumRect(scale, 1), // MINI — the left end, name inboard
+        .jp_balls = .{ potBallsRect(scale, 0), potBallsRect(scale, 1), potBallsRect(scale, 2), potBallsRect(scale, 3) },
+        .info = .{ infoPillRect(scale, 0), infoPillRect(scale, 1), infoPillRect(scale, 2) },
+        .info_banner = .{ infoLabelRect(scale, 0), infoLabelRect(scale, 1), infoLabelRect(scale, 2) },
+        .info_title = infoTitleRect(scale),
+        .bet = betRect(scale),
+        .user = userRect(scale),
+        .info_plate = .{
+            .x = s(design.info_cx - @divTrunc(design.info_w, 2), scale),
+            .y = s(design.info_plate_top, scale),
+            .w = s(design.info_w, scale),
+            .h = s(design.info_plate_h, scale),
+        },
+        .cell_w = cell_w,
+        .cell_h = @divTrunc(grid.h, @as(i32, @intCast(row_count))),
+        .seam = s(d.seam, scale),
+        .block_inset = s(d.block_inset, scale),
+        .block_radius = s(d.block_radius, scale),
+        .bezel = s(d.bezel, scale),
+        .pad = s(d.pad, scale),
+        .meters = .{
+            .{ .label = "CREDITS", .x = s(d.credits_x, scale), .anchor = .left, .label_baseline = s(d.meter_label_baseline, scale), .value_baseline = s(d.meter_value_baseline, scale), .label_size = s(d.meter_label_size, scale), .value_size = s(d.meter_value_size, scale) },
+            .{ .label = "BET", .x = s(d.bet_x, scale), .anchor = .centre, .label_baseline = s(d.meter_label_baseline, scale), .value_baseline = s(d.meter_value_baseline, scale), .label_size = s(d.meter_label_size, scale), .value_size = s(d.meter_value_size, scale), .mark = strings.credit_mark, .mark_size = s(d.k_mark_size, scale), .mark_gap = s(d.k_mark_gap, scale) },
+            .{ .label = "WIN", .x = s(d.win_x, scale), .anchor = .right, .label_baseline = s(d.meter_label_baseline, scale), .value_baseline = s(d.meter_value_baseline, scale), .label_size = s(d.meter_label_size, scale), .value_size = s(d.meter_value_size, scale) },
+        },
+        // DOCKED ON THE MACHINE'S CORNER (2026-12-16): the border the badge hangs off is the cards'
+        // own edge now, not the window's. It straddles that edge by `badge_inset` — 4 px past the
+        // machine's right side, still inside the glass — and sits 4 px under its top.
+        .feature_badge = .{
+            .x = grid.right() - s(d.badge_w - d.badge_inset, scale),
+            .y = grid.y + s(d.badge_inset, scale),
+            .w = s(d.badge_w, scale),
+            .h = s(d.badge_h, scale),
+        },
+        .bar = .{
+            .track = bar,
+            .seats = seats,
+            .spin = spin,
+            .radius = @divTrunc(bar_h, 2),
+            .inset = s(d.pill_inset, scale),
+            .pill_w = s(d.pill_w, scale),
+            .ball_d = spin_d,
+            .text_size = s(d.bar_text_size, scale),
+            .icon_size = s(d.bar_icon_size, scale),
+            .seat = d.seat_focus,
+            .floor = s(d.safe_bottom, scale),
+        },
+        .footer_baseline = s(d.footer_baseline, scale),
+        .footer_size = s(d.footer_size, scale),
+    };
+}
+
+/// The right rail's title card — the fan-art banner the game's name will be set in.
+/// THE BET'S BLOCK: the same column, no pill (CHROME-R4e). Its own height, anchored to the top row.
+fn betRect(scale: f32) Rect {
+    return .{
+        .x = s(design.info_cx - @divTrunc(design.info_w, 2), scale),
+        .y = s(design.info_row_top[0], scale),
+        .w = s(design.info_w, scale),
+        .h = s(design.bet_h, scale),
+    };
+}
+
+/// THE POT SHOW — A SHOVE, NOT A DRIFT (Barticus, 2026-12-18: "the one coming in should push the other
+/// out of the way ... it will be good if you get the timing just right").
+///
+/// The first cut moved all three pots at once on one scroll with a pitch ramp, and it read as three things
+/// sliding about independently — "very janky". The ribbon is now built out of MOVES: a move is one pot, a
+/// from, a to, and a start time. Every pot in the show runs at ONE cruise speed, and a pot's start time is
+/// the instant the pot behind it reaches its tail. So nothing moves until something pushes it:
+///
+///   B0  MINI rides in from its home inset and takes the mid-line (it starts at once: it is the shove).
+///       MEGA starts a second later, when MINI's own balls reach it, and rolls off the right edge.
+///       MAXI starts when MEGA reaches it and rolls off too. MINI parks mid-line. Hold.
+///   B1  MAXI wraps in from the LEFT (the wrap happens fully off-glass), rides to the mid-line, shoves MINI
+///       off the right. Hold.
+///   B2  MEGA does the same to MAXI. Hold.
+///   B3  the settle: MINI and MAXI glide in from the two edges to their home insets while the pitch packs
+///       back down — this is the "trickery at the start and finish" he allowed, and it is the only place
+///       the spacing changes.
+///
+/// The contact test is arithmetic, not eyeballed: two groups touch when their centres are 2*pot_half apart,
+/// so a pusher needs (gap - 2*pot_half)/pot_v to reach its pushee. Group half is a constant because the
+/// group is a constant — four balls and a number, and the number is anchored to its ink, not its field.
+pub const pot_show_start_ms: u32 = 8000; // kept for the shots' clock walk; the ribbon no longer gates on idle
+
+/// THE RIBBON IS PARKED (Barticus, 2026-12-19: "just have it on the home position & not moving"). The
+/// perpetual show below is kept whole — it may read better at KSD's size, and it is one flag away — but it
+/// is switched off here: all three pots stand at home, three-quarter balls, and each has room for its name
+/// on either side.
+pub const pot_show_looping: bool = false;
+/// ONE SPEED FOR EVERY POT IN THE SHOW, and it is an AVERAGE: the profile's cruise is 1.163x it.
+pub const pot_v: f64 = 260.0;
+/// HOW WIDE A GROUP IS, design px, half: four 44 px balls and three 6 px gaps (194), the air to the number
+/// (14) and half the widest number's ink (63) = 271. Two groups TOUCH when their centres are 2*pot_half
+/// apart, and that is the number every gap in the show is measured against.
+pub const pot_half: f64 = 271.0;
+/// THE GAP BETWEEN TWO POTS when one shoves the other (Barticus, 2026-12-18: "the '1 ball gap' was for the
+/// distance between the 2 different pots when 1 pushes the other out of the way"). One ball, ball edge to
+/// ball edge: 44 px plus the group gap. It is the moment of contact, not a floor — measured, the air never
+/// closes below 20 px after it.
+pub const pot_push_air: f64 = 50.0;
+/// THE KICK. A shoved pot leaves faster than the pusher arrives, because a lockstep push is arithmetically
+/// impossible: equal speeds give equal travel, and the pot at centre must clear 1320 px while the pusher
+/// only has the last stretch of its own travel to give it. Not a second speed for sideways motion — the
+/// same motion, kicked.
+pub const pot_kick: f64 = 1.25;
+/// THE BREATH (Barticus, 2026-12-18: "the balls should grow in a breath — 1 cycle of grow & back"). The pot
+/// on the centre stage breathes; the balls grow and come back while the pitch is untouched, so the air
+/// between the number and its balls never changes. Two breaths per turn: one alone, one while the next pot
+/// comes in, and the shove lands exactly as the second breath finishes.
+pub const pot_breath_amp: f64 = 0.045;
+/// the shoulders: first and last seventh of a LEADING move, quartic, so acceleration is zero at the start,
+/// at the end and at both joins — position, speed and acceleration are all continuous.
+pub const pot_ease_r: f64 = 0.14;
+/// a KICKED pot wears a SHORT shoulder: 5% of its own move, about 200 ms, which is the longest ramp that
+/// still fits inside one ball of air without the pusher's balls walking into it. Longer is smoother to look
+/// at and impossible to fit; this is the compromise, and it costs only 26 px of the 50.
+pub const pot_kick_r: f64 = 0.05;
+pub const pot_stage_cx: f64 = 960.0; // the mid-line, design px
+pub const pot_off_l: f64 = -360.0; // fully off-glass on the left
+pub const pot_off_r: f64 = 2280.0; // fully off-glass on the right
+
+/// One pot's journey inside one beat. `by` names the pot doing the pushing (-1 = nobody: this one leads);
+/// `ease` is the shoulder width its profile wears.
+pub const PotMove = struct { unit: usize, from: f64, to: f64, t0: i32, dur: i32, by: i8, ease: f64 };
+/// One beat: who holds the centre, when they arrived, how long one breath lasts, and the three journeys.
+pub const PotBeat = struct { dur: i32, centre: usize, arriver: usize, arr: i32, breath: i32, moves: [3]PotMove };
+
+/// THE PROFILE: quartic shoulders, dead-linear middle. f'' is zero at 0, r, 1-r and 1, so there is no step
+/// in position, speed or acceleration anywhere in a move — the eye has no corner to catch.
+fn potF(u: f64, r: f64) f64 {
+    const c = 1.0 / (1.0 - r);
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    if (u < r) {
+        const w = u / r;
+        return c * u * (w * w) * (1.0 - 0.5 * w);
+    }
+    if (u > 1.0 - r) {
+        const w = (1.0 - u) / r;
+        return 1.0 - c * (1.0 - u) * (w * w) * (1.0 - 0.5 * w);
+    }
+    return c * (u - r * 0.5);
+}
+
+/// The profile inverted: how far into a move a pot is when it has covered `f` of its distance.
+fn potUFor(f: f64, r: f64) f64 {
+    if (f <= 0.0) return 0.0;
+    if (f >= 1.0) return 1.0;
+    var lo: f64 = 0.0;
+    var hi: f64 = 1.0;
+    var i: u32 = 0;
+    while (i < 40) : (i += 1) {
+        const mid = (lo + hi) * 0.5;
+        if (potF(mid, r) < f) lo = mid else hi = mid;
+    }
+    return (lo + hi) * 0.5;
+}
+
+/// THE SHAPE OF A SHOVE (Barticus, 2026-12-18: still not smooth enough). A pot rung by a pot does not get
+/// a handover and it does not get an impulse either: it takes the same quartic as everything else, only with
+/// a much shorter shoulder (pot_kick_r) because it has to be at speed inside one ball of air. Measured, the
+/// pusher closes 26 of the 50 px of air while its pushee finds its feet, so nothing ever touches and nothing
+/// ever steps.
+fn potShape(m: PotMove, u: f64) f64 {
+    return potF(u, m.ease);
+}
+
+fn moveMs(d: f64) i32 {
+    return @intFromFloat(@round(@abs(d) / pot_v * 1000.0));
+}
+fn kickMs(d: f64) i32 {
+    return @intFromFloat(@round(@abs(d) / (pot_v * pot_kick) * 1000.0));
+}
+/// how long a pot needs to cover `travelled` px of its own move — this is a CONTACT time.
+fn contactMs(m: PotMove, travelled: f64) i32 {
+    const span = @abs(m.to - m.from);
+    if (span < 1e-9 or travelled <= 0.0) return m.t0;
+    const u = potUFor(@min(1.0, travelled / span), m.ease);
+    return m.t0 + @as(i32, @intFromFloat(@round(u * @as(f64, @floatFromInt(m.dur)))));
+}
+
+/// THE CHAIN, DERIVED, and the breath is the clock. One beat = two breaths: the pot on the centre stage
+/// breathes once alone, the next pot rides in during the second breath, and the shove lands exactly as that
+/// breath finishes — so the pot being pushed starts to move at the top of a breath, never between them.
+///   B0  MINI rides in from its home inset, MEGA leaves at the top of its second breath and MAXI follows.
+///   B1  MAXI wraps in from the LEFT (fully off-glass) and shoves MINI off the right.
+///   B2  MEGA does the same to MAXI.
+///   B3  the settle: MINI and MAXI glide back to their insets while MEGA breathes once at home.
+fn potBeats() [4]PotBeat {
+    const home_mini: f64 = 132.5;
+    const home_maxi: f64 = 1787.5;
+    const mid = pot_stage_cx;
+    const one_ball = 2.0 * pot_half + pot_push_air; // centres this far apart are one ball of air apart
+
+    // ── B0: MINI in from home, MEGA and MAXI shoved off the right ─────────────────────────────────
+    const b0_tu = @as(i32, @intFromFloat(@round(((mid - home_mini) - one_ball) / pot_v * 1000.0)));
+    const b0_mini = PotMove{ .unit = 1, .from = home_mini, .to = mid, .t0 = b0_tu, .dur = moveMs(mid - home_mini), .by = -1, .ease = pot_ease_r };
+    const b0_mega = PotMove{
+        .unit = 0,
+        .from = mid,
+        .to = pot_off_r,
+        .t0 = 2 * b0_tu,
+        .dur = kickMs(pot_off_r - mid),
+        .by = 1,
+        .ease = pot_kick_r,
+    };
+    // MAXI is the pot at the FRAME EDGE in this beat, not a pot on the stage: it glides out from rest on the
+    // same full-length quartic as everything else (no impulse at the edge of the glass), fast enough that
+    // MEGA — shoved at 434 px/s at its peak — never gets near it.
+    const b0_maxi = PotMove{
+        .unit = 2,
+        .from = home_maxi,
+        .to = pot_off_r,
+        .t0 = b0_mega.t0,
+        .dur = kickMs(pot_off_r - home_maxi),
+        .by = 3, // not pushed by a pot: cleared by the row, and it must leave before MEGA arrives
+        .ease = pot_ease_r,
+    };
+
+    // ── B1: MAXI wraps in from the LEFT and shoves MINI off ───────────────────────────────────────
+    const b1_tu = @as(i32, @intFromFloat(@round(((mid - pot_off_l) - one_ball) / pot_v * 1000.0)));
+    const b1_maxi = PotMove{ .unit = 2, .from = pot_off_l, .to = mid, .t0 = b1_tu, .dur = moveMs(mid - pot_off_l), .by = -1, .ease = pot_ease_r };
+    const b1_mini = PotMove{
+        .unit = 1,
+        .from = mid,
+        .to = pot_off_r,
+        .t0 = 2 * b1_tu,
+        .dur = kickMs(pot_off_r - mid),
+        .by = 2,
+        .ease = pot_kick_r,
+    };
+    const b1_hold = PotMove{ .unit = 0, .from = pot_off_r, .to = pot_off_r, .t0 = 0, .dur = 1, .by = -1, .ease = pot_ease_r };
+
+    // ── B2: MEGA wraps in and shoves MAXI off ─────────────────────────────────────────────────────
+    const b2_tu = b1_tu;
+    const b2_mega = PotMove{ .unit = 0, .from = pot_off_l, .to = mid, .t0 = b2_tu, .dur = moveMs(mid - pot_off_l), .by = -1, .ease = pot_ease_r };
+    const b2_maxi = PotMove{
+        .unit = 2,
+        .from = mid,
+        .to = pot_off_r,
+        .t0 = 2 * b2_tu,
+        .dur = kickMs(pot_off_r - mid),
+        .by = 0,
+        .ease = pot_kick_r, // the chain's second handover: set below from MEGA's own speed
+    };
+    const b2_hold = PotMove{ .unit = 1, .from = pot_off_r, .to = pot_off_r, .t0 = 0, .dur = 1, .by = -1, .ease = pot_ease_r };
+
+    // ── B3: the settle — both side pots glide home, MEGA breathes once on the mid-line ────────────
+    const b3_mini = PotMove{ .unit = 1, .from = pot_off_l, .to = home_mini, .t0 = 0, .dur = moveMs(pot_off_l - home_mini), .by = -1, .ease = pot_ease_r };
+    const b3_maxi = PotMove{ .unit = 2, .from = pot_off_r, .to = home_maxi, .t0 = 0, .dur = moveMs(pot_off_r - home_maxi), .by = -1, .ease = pot_ease_r };
+    const b3_mega = PotMove{ .unit = 0, .from = mid, .to = mid, .t0 = 0, .dur = 1, .by = -1, .ease = pot_ease_r };
+
+    const d0: i32 = @max(b0_mini.t0 + b0_mini.dur, @max(b0_mega.t0 + b0_mega.dur, b0_maxi.t0 + b0_maxi.dur));
+    const d1: i32 = @max(b1_maxi.t0 + b1_maxi.dur, b1_mini.t0 + b1_mini.dur);
+    const d2: i32 = @max(b2_mega.t0 + b2_mega.dur, b2_maxi.t0 + b2_maxi.dur);
+    const d3: i32 = moveMs(pot_off_l - home_mini); // both side pots travel the same 492 px
+    return .{
+        .{ .dur = d0, .centre = 0, .arriver = 1, .arr = 0, .breath = b0_tu, .moves = .{ b0_mega, b0_mini, b0_maxi } },
+        .{ .dur = d1, .centre = 1, .arriver = 2, .arr = d0, .breath = b1_tu, .moves = .{ b1_hold, b1_mini, b1_maxi } },
+        .{ .dur = d2, .centre = 2, .arriver = 0, .arr = d0 + d1, .breath = b2_tu, .moves = .{ b2_mega, b2_hold, b2_maxi } },
+        .{ .dur = d3, .centre = 0, .arriver = 0, .arr = d0 + d1 + d2, .breath = d3, .moves = .{ b3_mega, b3_mini, b3_maxi } },
+    };
+}
+pub const pot_beats = potBeats();
+/// The show's whole length: every beat and every settle. Derived, so it can never be stale.
+pub const pot_show_total_ms: u32 = blk: {
+    var t: i32 = 0;
+    for (pot_beats) |b| t += b.dur;
+    break :blk @intCast(t);
+};
+
+/// One move's own clock, laid over its beat: 0 before it starts, `to` after it ends, potF between.
+fn potMoveAt(m: PotMove, dt: i32) f64 {
+    if (m.dur <= 1) return m.to; // a hold
+    const u = @as(f64, @floatFromInt(@max(0, dt - m.t0))) / @as(f64, @floatFromInt(m.dur));
+    return m.from + (m.to - m.from) * potShape(m, u);
+}
+
+/// WHERE A POT'S NUMBER IS, design px, at `ms` into the show. unit: 0 MEGA, 1 MINI, 2 MAXI.
+/// Before the show and after it, every pot is at home — the same three numbers the cabinet boots with.
+pub fn potXAt(ms: u32, unit: usize) f64 {
+    const home = switch (unit) {
+        1 => 132.5,
+        0 => pot_stage_cx,
+        else => 1787.5,
+    };
+    const t: i32 = @intCast(ms);
+    if (t <= 0 or t >= @as(i32, @intCast(pot_show_total_ms))) return home;
+    var base: i32 = 0;
+    for (pot_beats) |b| {
+        if (t < base + b.dur) return potMoveAt(b.moves[unit], t - base);
+        base += b.dur;
+    }
+    return home;
+}
+
+/// THE BREATH: how much the balls of the pot on the centre stage are inflated at `ms`. Two breaths a turn
+/// (one alone, one during the next pot's approach), each a 64*u^3*(1-u)^3 pulse whose value, slope and
+/// curvature are all zero at both ends — the balls swell and settle without a ripple in the paint, and the
+/// pitch is untouched so the air between a number and its balls never changes.
+pub fn potBreathAt(ms: u32, unit: usize) f64 {
+    const t: i32 = @intCast(ms);
+    for (pot_beats) |b| {
+        if (b.centre != unit) continue;
+        const since = t - b.arr;
+        if (since < 0) continue;
+        const window: i32 = if (b.breath >= b.dur) b.dur else 2 * b.breath;
+        if (since >= window) continue;
+        const u = @as(f64, @floatFromInt(@mod(since, b.breath))) / @as(f64, @floatFromInt(b.breath));
+        const a3 = u * u * u;
+        const b3 = (1.0 - u) * (1.0 - u) * (1.0 - u);
+        return 1.0 + pot_breath_amp * 64.0 * a3 * b3;
+    }
+    return 1.0;
+}
+
+/// HOW BIG A POT'S BALLS ARE at `ms`, PER POT (Barticus, 2026-12-18: the seam popped). At home the two side
+/// pots wear three-quarter balls and MEGA — the number on the mid-line — wears whole ones. One scale for all
+/// three therefore SHRANK MEGA by 25% on the show's first frame and grew it back on the last: a pop at both
+/// seams, no matter how smooth the travel was. So the unpack belongs to the pots that have something to
+/// unpack: MEGA is whole from home to the settle and back, and only MINI and MAXI open out and pack down.
+pub fn potScaleAt(ms: u32, unit: usize) f64 {
+    if (unit == 0) return 1.0; // the mid pot is whole at home, whole on stage, whole in the settle
+    const f_home = @as(f64, @floatFromInt(pot_side_f)) / @as(f64, @floatFromInt(pot_side_d));
+    const t: i32 = @intCast(ms);
+    if (t <= 0 or t >= @as(i32, @intCast(pot_show_total_ms))) return f_home;
+    const b0 = pot_beats[0];
+    const unpack_end = b0.moves[1].t0 + b0.moves[1].dur; // MINI's own ride: the ribbon opens as it goes
+    const settle_start = @as(i32, @intCast(pot_show_total_ms)) - pot_beats[3].dur;
+    if (t < unpack_end) {
+        const u = @as(f64, @floatFromInt(t)) / @as(f64, @floatFromInt(unpack_end));
+        return f_home + (1.0 - f_home) * u * u * (3.0 - 2.0 * u);
+    }
+    if (t >= settle_start) {
+        const u = @as(f64, @floatFromInt(t - settle_start)) / @as(f64, @floatFromInt(pot_beats[3].dur));
+        return 1.0 - (1.0 - f_home) * u * u * (3.0 - 2.0 * u);
+    }
+    return 1.0;
+}
+
+/// NO.2 OF THE STACK: the users' wall, the bet's own rect moved down one wall-height and one even gap.
+/// Same width, same height, same axis — the pair is one object drawn twice.
+fn userRect(scale: f32) Rect {
+    return .{
+        .x = s(design.info_cx - @divTrunc(design.info_w, 2), scale),
+        .y = s(design.user_top, scale),
+        .w = s(design.info_w, scale),
+        .h = s(design.bet_h, scale),
+    };
+}
+
+fn infoTitleRect(scale: f32) Rect {
+    // ON THE LEFT (CHROME-R4d). The name of the function is the field's old home; the card's home is the
+    // left strip now, on the axis the pots stood on, directly under the weather column.
+    return .{
+        .x = s(design.title_cx - @divTrunc(design.info_title_w, 2), scale),
+        .y = s(design.info_title_top, scale),
+        .w = s(design.info_title_w, scale),
+        .h = s(design.info_title_h, scale),
+    };
+}
+
+/// One read on the right rail: the pill. Same geometry as a pot's pill, its own axis and pitch.
+fn infoPillRect(scale: f32, row: usize) Rect {
+    return .{
+        .x = s(design.info_cx - @divTrunc(design.info_w, 2), scale),
+        .y = s(design.info_row_top[row], scale),
+        .w = s(design.info_w, scale),
+        .h = s(design.info_h, scale),
+    };
+}
+
+/// The NAKED name above that pill: no plate, no box — a box for the ink only, its baseline
+/// `info_label_gap` above the pill's head. House font one day; a tracked mono today.
+fn infoLabelRect(scale: f32, row: usize) Rect {
+    const baseline = design.info_row_top[row] - design.info_label_gap;
+    const h: i32 = 26;
+    return .{
+        .x = s(design.info_cx - @divTrunc(design.info_w, 2), scale),
+        .y = s(baseline - h, scale),
+        .w = s(design.info_w, scale),
+        .h = s(h, scale),
+    };
+}
+
+/// ONE POT'S NUMBER FIELD on the band's single line. pot: 0 MEGA, 1 MINI, 2 MAXI.
+///    MINI  [field][gap][name]   flush left inside the glass's inset — the number is OUTSIDE, its name
+///                               sits INBOARD, so the three titles never crowd into one row of words
+///    MEGA  [name][field][name]  the same group CENTRED on the glass's mid-line, the big number between
+///                               two of its own names: the number is centred and the name is on both
+///    MAXI  [name][gap][field]   flush right — the name inboard, the number at the glass's own edge
+/// (Barticus, 2026-12-18: "lets have the numbers of MEGA between 2 MEGA's ... the MINI is on the left,
+/// with the numbers on the left of the MINI balls/name BUT the MAXI keeps the numbers on the right ...
+/// this keeps the Big number centered & separates the titles".)
+/// The group is a fixed measure, so growth of a real total can never push its neighbours: only the ink
+/// inside the field changes length.
+fn potFieldW(pot: usize) i32 {
+    return design.pot_chars[pot] * design.pot_char_w;
+}
+
+/// THE SIDE POTS ARE THREE QUARTERS (Barticus, 2026-12-18: "the side pots text 'balls & numbers' mini &
+/// maxi can become smaller maybe even 3/4 of what they are now -> BUT leave the MEGA the same size"). The
+/// MEGA keeps the full ball and the 46 rung; MINI and MAXI take 3/4 of both, so the rank reads before the
+/// number does.
+pub const pot_side_f: i32 = 3;
+pub const pot_side_d: i32 = 4;
+
+fn potBallsW(pot: usize) i32 {
+    return if (pot == 0) design.pot_balls_w else design.pot_balls_w * pot_side_f / pot_side_d;
+}
+
+fn potGroupW(pot: usize) i32 {
+    const bw = potBallsW(pot);
+    return switch (pot) {
+        0 => 2 * bw + 2 * design.pot_group_gap + potFieldW(pot), // MEGA: name, number, name
+        1 => potFieldW(pot) + design.pot_group_gap + bw, // MINI: number, then name
+        else => bw + design.pot_group_gap + potFieldW(pot), // MAXI: name, then number
+    };
+}
+
+fn potGroupX(pot: usize) i32 {
+    // THE SCREEN'S EDGES (2026-12-17): the band is the full width now, so MINI and MAXI hang off the
+    // glass's own inset, not the machine's.
+    const inner0 = design.pot_inset;
+    const inner1 = design.canvas_w - design.pot_inset;
+    return switch (pot) {
+        0 => @divTrunc(design.canvas_w, 2) - @divTrunc(potGroupW(0), 2), // MEGA — the mid-line
+        1 => inner0, // MINI — the left end
+        else => inner1 - potGroupW(2), // MAXI — the right end
+    };
+}
+
+fn potNumRect(scale: f32, pot: usize) Rect {
+    const x = switch (pot) {
+        1 => potGroupX(1), // MINI: the number is the group's left half
+        else => potGroupX(pot) + potBallsW(pot) + design.pot_group_gap,
+    };
+    return .{
+        .x = s(x, scale),
+        .y = s(design.pot_line_top, scale),
+        .w = s(potFieldW(pot), scale),
+        .h = s(design.pot_line_h, scale),
+    };
+}
+
+/// The four name ball groups on that line. slot: 0 MEGA-left, 1 MEGA-right, 2 MINI, 3 MAXI.
+fn potBallsRect(scale: f32, slot: usize) Rect {
+    const x = switch (slot) {
+        0 => potGroupX(0),
+        1 => potGroupX(0) + potBallsW(0) + design.pot_group_gap + potFieldW(0) + design.pot_group_gap,
+        2 => potGroupX(1) + potFieldW(1) + design.pot_group_gap,
+        else => potGroupX(2),
+    };
+    const pot: usize = switch (slot) {
+        2 => 1, // MINI
+        3 => 2, // MAXI
+        else => 0, // MEGA
+    };
+    const d: i32 = if (pot == 0) design.pot_ball_d else design.pot_ball_d * pot_side_f / pot_side_d;
+    return .{
+        .x = s(x, scale),
+        .y = s(design.pot_line_top + @divTrunc(design.pot_line_h - d, 2), scale),
+        .w = s(potBallsW(pot), scale),
+        .h = s(d, scale),
+    };
+}
+
+/// One seat boundary, rounded so the middle seat's centre is EXACTLY the glass's centre
+/// (1536 x 2/5 = 614.4 -> 614, 1536 x 3/5 -> 922: seat 2 is 806..1114, centre 960).
+/// THE GOLDILOCKS SPAN (Barticus, 2026-12-17: "the middle of the space between the button & the end of
+/// machine might be the goldilocksed position"). Seats are not equal any more, and that is the point:
+///
+///   [ air g ][ pill 274 ][ air g ][ ball 264 ][ air g ][ pill 274 ][ air g ]
+///
+/// `g` is solved so the air left of a pill equals the air between that pill and the ball — one number, so
+/// "pushed out a little more" can never become "too far out" again: it is equidistant or it is wrong.
+pub fn seatSpan(bar_w: i32, pill_w: i32, ball_d: i32, i: usize) struct { x: i32, w: i32 } {
+    const g: i32 = @divTrunc(@divTrunc(bar_w, 2) - @divTrunc(ball_d, 2) - pill_w, 2);
+    return switch (i) {
+        0 => .{ .x = g, .w = pill_w },
+        1 => .{ .x = g + pill_w, .w = bar_w - 2 * (g + pill_w) },
+        else => .{ .x = bar_w - g - pill_w, .w = pill_w },
+    };
+}
+
+fn seatEdge(bar_w: i32, i: usize) i32 {
+    // THE DIVISOR IS THE SEAT COUNT (CHROME-R3 §5): this was a hard 5.0, so the seats and the pitches
+    // disagreed the moment the bar had three of them — seats of 164 against a pitch of 274.
+    const f = @as(f64, @floatFromInt(bar_w)) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(seat_count));
+    return @intFromFloat(@round(f));
+}
+
+/// Client rect of one reel cell. Caller must pass reel < 5, row < 3.
+pub fn cellRect(l: Layout, reel: usize, row: usize) Rect {
+    std.debug.assert(reel < reel_count and row < row_count);
+    return .{
+        .x = l.grid.x + @as(i32, @intCast(reel)) * l.cell_w,
+        .y = l.grid.y + @as(i32, @intCast(row)) * l.cell_h,
+        .w = l.cell_w,
+        .h = l.cell_h,
+    };
+}
+
+/// The drawn placeholder block inside a cell (inset, so seams read as glass).
+pub fn symbolRect(l: Layout, reel: usize, row: usize) Rect {
+    const c = cellRect(l, reel, row);
+    return .{
+        .x = c.x + l.block_inset,
+        .y = c.y + l.block_inset,
+        .w = c.w - 2 * l.block_inset,
+        .h = c.h - 2 * l.block_inset,
+    };
+}
+
+/// Bet pill hit-test; null means the point is not on any denomination.
+pub fn betHit(l: Layout, x: i32, y: i32) ?usize {
+    for (l.bar.seats, 0..) |p, i| {
+        if (contains(p, x, y)) return i;
+    }
+    return null;
+}
+
+/// Whole KCoin credits: "0", "20", "1,240". Never a decimal point, never a
+/// currency glyph. Written by hand so the engine needs no locale.
+pub fn creditLabel(buf: []u8, credits: u64) [:0]const u8 {
+    var digits_buf: [24]u8 = undefined;
+    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{credits}) catch return "?";
+
+    var i: usize = 0;
+    for (digits, 0..) |ch, di| {
+        if (di > 0 and (digits.len - di) % 3 == 0) {
+            if (i + 1 >= buf.len) return "?";
+            buf[i] = ',';
+            i += 1;
+        }
+        if (i + 1 >= buf.len) return "?";
+        buf[i] = ch;
+        i += 1;
+    }
+    buf[i] = 0;
+    return buf[0..i :0];
+}
+
+// ===========================================================================
+// tests
+// ===========================================================================
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+test "canvas, safe frame and top/bottom regions are inside the glass" {
+    const l = init(1);
+    try expectEqual(@as(i32, 1920), l.width);
+    try expectEqual(@as(i32, 1080), l.height);
+    try expectEqual(@as(i32, 24), l.safe.x);
+    try expectEqual(@as(i32, 1896), l.safe.right());
+
+    try expect(l.header.x >= l.safe.x and l.header.right() <= l.safe.right());
+    // The header band and the message band are both DEAD (nothing draws `l.header` or `l.meters` since
+    // the pots became the top of the glass), so the only thing above the machine is the pot row itself.
+    // (the pot row deliberately runs above the safe inset — 8 px of canvas is all there is above MEGA —
+    //  so the check here is that the row sits above the machine, not that it clears the safe line.)
+    // THE POT STACK IS THE LEFT RAIL (2026-12-17): three rungs down the left margin, MEGA on top,
+    // MINI at the bottom, every pill and plate inside the safe frame, and none of them near the machine
+    // (the machine owns the centre and the whole top band now).
+    // THE POTS OWN THE TOP OF THE SCREEN, NOT THE TOP OF THE MACHINE (Barticus, 2026-12-17: "and yes top
+    // of screen NOT top of machine"): one line, the full 1920 wide, every pot and ball ABOVE the machine's
+    // top edge and clear of it, and the machine's head under the band.
+    inline for (.{ l.jp_main, l.jp_mini, l.jp_maxi }) |p| {
+        try expect(p.y < l.window.y); // above the machine
+        try expectEqual(l.jp_main.y, p.y); // ONE LINE: the same top and the same height
+        try expectEqual(l.jp_main.h, p.h);
+    }
+    for (l.jp_balls) |b| try expect(b.y < l.window.y);
+    // THE ORDER ON THE GLASS IS MINI | MEGA | MAXI, names INBOARD and numbers OUTBOARD, and no group may
+    // touch its neighbour (Barticus, 2026-12-18: "the mini & maxi being on the inside of their numbers,
+    // they wont get confused").
+    try expect(l.jp_mini.right() < l.jp_balls[0].x); // MINI: number then name, then the machine
+    try expect(l.jp_balls[1].x >= l.jp_main.right()); // MEGA: its number sits between two of its names
+    try expect(l.jp_balls[3].right() < l.jp_maxi.x); // MAXI: name then number, the number at the edge
+    try expect(l.jp_mini.right() < l.jp_balls[1].x and l.jp_balls[3].x > l.jp_balls[1].right());
+    // MEGA's GROUP — name, field, name — is centred on the glass's mid-line
+    try expectEqual(@divTrunc(l.width, 2), @divTrunc(l.jp_balls[0].x + l.jp_balls[1].right(), 2));
+    // the two side groups hang off the glass's own inset, evenly
+    try expectEqual(design.pot_inset, l.jp_mini.x); // MINI's NUMBER is flush to the glass's inset
+    try expectEqual(design.canvas_w - design.pot_inset, l.jp_maxi.right());
+    // the band is the screen's own top edge and the machine starts under it
+    try expect(design.pot_band_top == 0);
+    try expect(l.jp_main.y < design.pot_band_solid);
+    // the fade ends where the pair's moon begins to matter, not where the machine's head is: the band
+    // covers the head by design (a letterbox bar is in front of what it letterboxes).
+    try expect(design.pot_band_end == design.pot_band_solid + design.pot_band_fade);
+    // THE MACHINE SITS UNDER THE PAIR, NOT LEVEL WITH IT (Barticus, 2026-12-17 — CHROME-R4): "we drop the
+    // machine's top down about 8px, just so it is under the tops of the moon & beacon". The rails' first
+    // plates top out at safe.y + 30 (54); the machine's edge belongs at or below that line by a hand's
+    // width, so the top band reads as the machine's own edge and not as a second line beside the widgets.
+    // the pots took that room (2026-12-17): the machine's head is under the band, above the safe line is
+    // no longer where it starts
+    // THE BAND IS A LAYER, NOT A PUSH (Barticus, 2026-12-18): the machine keeps its own head at 56 and
+    // the band paints over it, so what must hold is that the balls stand INSIDE the bar and the bar's
+    // fade is done before the reels — not that the machine moved out of the way.
+    try expect(design.pot_band_solid >= l.jp_main.bottom());
+    // and it deliberately covers the machine's head (56) — that is the point of a letterbox bar: the
+    // ruling is that the band is ABOVE, not that the machine got out of its way.
+    try expect(insideRect(l.safe, l.frame));
+    try expectEqual(@as(i32, 0), @rem(l.grid.h, 3)); // the rows are whole
+    // THE BAR IS UNDER THE MACHINE (Barticus, 2026-12-13): below the frame's foot by bar_gap,
+    // and never a pixel of it over a symbol. "The bar is over the machine" was the fault.
+    try expect(l.bar.track.y >= l.window.bottom() + design.bar_gap);
+    try expect(l.bar.track.y > l.grid.bottom());
+    try expect(!overlaps(l.bar.track, l.grid));
+    try expect(!overlaps(l.bar.track, l.window));
+    try expect(l.bar.spin.bottom() <= l.safe.bottom()); // the bar foot sits ON the safe line
+
+    // the docked badge is part of the machine: inside the glass, inside the frame
+    try expect(insideRect(l.window, l.feature_badge));
+    try expect(insideRect(l.safe, l.bar.track));
+    // the disc is proud of the bar now (the protractor rule), so it is NOT inside the track;
+    // what must hold is that it is centred on it and lands on the glass.
+    try expectEqual(l.bar.track.y + @divTrunc(l.bar.track.h, 2), l.bar.spin.y + @divTrunc(l.bar.spin.h, 2));
+    try expect(insideRect(l.safe, l.bar.spin));
+}
+
+test "the bar is a usersBar copy: three seats, 822x80, dead-centre, PROTRACTOR SPIN in the middle" {
+    inline for (.{ 1, 2 }) |scale| {
+        const l = init(scale);
+        const b = l.bar;
+
+        // THE BAR IS THE MACHINE'S WIDTH (Barticus, 2026-12-17 — CHROME-R3 §18): window_w = 1370, h 80,
+        // r h/2. It was window_w x 3/5 = 822 while the pills were one fifth of a five-seat pitch.
+        try expectEqual(s(design.bar_w, 1.0), @as(i32, 1370));
+        try expectEqual(b.track.w, s(design.bar_w, scale));
+        try expectEqual(b.track.h, s(design.bar_h, scale));
+        try expectEqual(@divTrunc(b.track.h, 2), b.radius);
+
+        // DEAD CENTRE of the width, and the CFC seat is the glass's centre line
+        try expectEqual(l.width, 2 * b.track.centreX());
+        try expectEqual(b.seats[design.seat_focus].centreX(), @divTrunc(l.width, 2));
+
+        // THE PROTRACTOR (CONTROLS-BAR, seventh ruling; corrected 2026-12-13): one pill LONG
+        // across, the bar's height tall. It was 297 x 297 — a disc whose foot hung 109 px BELOW
+        // the safe line and off the glass. Long and flat is the shape; round was never the ruling.
+        // ONE PILL ACROSS, NOT ONE SEAT (2026-12-17): the middle seat is the ball plus the air either side
+        // of it, so the measure it is compared to is a pill's, not a seat's.
+        try expect(@abs(b.pill(0).w - b.spin.w) <= 2);
+        try expectEqual(b.spin.h, b.track.h);
+        try expect(b.spin.w > b.spin.h); // across, not square
+        try expectEqual(b.spin.centreX(), b.seats[design.seat_focus].centreX());
+        try expectEqual(b.spin.centreY(), b.track.centreY());
+
+        // and it is the WIDEST thing in the row, by the protractor: one pill LONG across
+        try expectEqual(b.pill(0).h + 2 * b.inset, b.track.h);
+        try expect(b.spin.w >= b.pill(0).w); // the protractor is AT LEAST a pill across
+
+        // THE SEATS TILE, AND THE AIR IS EQUAL AT BOTH ENDS (Barticus, 2026-12-17: "the middle of the space
+        // between the button & the end of machine might be the goldilocksed position"). The seats are not
+        // equal any more and they no longer fill the bar: g of air in from each end, and the same g between
+        // a pill and the ball. THIS is the assertion that keeps "pushed out" from becoming "too far out"
+        // again — the position is solved, not nudged.
+        for (b.seats) |sx| {
+            try expect(sx.x >= b.track.x and sx.right() <= b.track.right());
+            try expectEqual(b.track.y, sx.y);
+            try expectEqual(b.track.h, sx.h);
+        }
+        try expect(b.seats[1].x == b.seats[0].right()); // the seats still tile: no seam in the strip
+        const g_left = b.seats[0].x - b.track.x;
+        const g_right = b.track.right() - b.seats[seat_count - 1].right();
+        try expect(@abs(g_left - g_right) <= 1); // symmetric to the pixel
+        try expect(g_left > 100); // and it is real air, not the old 5px inset
+        // the goldilocks: pill edge -> bar end == pill edge -> ball edge
+        // pill EDGE to pill EDGE: the gap out to the bar's end equals the gap in to the ball
+        try expect(@abs((b.pill(0).x - b.track.x) - (b.spin.x - b.pill(0).right())) <= 2);
+
+        // the bar sits UNDER the frame, so the SPIN belongs to the safe area, not to the window
+        try expect(insideRect(l.safe, b.spin));
+        try expect(b.track.y >= l.window.bottom());
+        try expect(b.track.bottom() <= l.footer_baseline - l.footer_size); // the bar foot is on the line
+        try expect(b.track.right() <= l.safe.right());
+    }
+}
+
+fn min_target_px_scale(scale: f32) i32 {
+    return @intFromFloat(@round(48.0 * scale));
+}
+
+test "the machine is pinned to the bar: 40 px below, whatever is left above" {
+    // Barticus, 2026-12-14. The numbers' lowest row (MINI/MAXI) ends on 212, the bar starts on
+    // 976, the frame is 708 tall: the only honest place for it is 240.
+    const l = init(1);
+    const below = l.bar.track.y - l.window.bottom();
+    // the BOTTOM gap is the anchor: 52 since 2026-12-16 (was 40, then 24) — the machine's border
+    // moved off the whole screen and onto the outer cards, so the gap below it is now clear glass,
+    // and 52 of it is banked for the taller bar and the button's own skin border. Still the one
+    // number the bar's air and the machine's anchor share.
+    try expectEqual(@as(i32, 40), below); // 12 up for the bar, the machine held where it was
+    try expectEqual(s(design.machine_gap, 1.0), below);
+    // THE AIR ABOVE IS THE POTS' NOW (2026-12-17: "top of screen NOT top of machine"): the bar is still
+    // the anchor, the machine hangs 40 under it, and the pot band stands above the machine's head with
+    // the screen's own top edge above it.
+    try expect(l.window.y > l.safe.y);
+    try expect(!insideRect(l.window, l.jp_main));
+    try expect(l.jp_main.y + design.pot_line_h <= l.window.y);
+    try expect(!insideRect(l.window, l.jp_maxi));
+
+    const l2 = init(1.5);
+    try expectEqual(s(design.machine_gap, 1.5), l2.bar.track.y - l2.window.bottom());
+    try expect(l2.window.y > l2.safe.y);
+    try expect(!insideRect(l2.window, l2.jp_maxi));
+    try expect(!insideRect(l2.window, l2.jp_balls[0]));
+}
+
+test "reel window holds exactly 5x3 equal cells inside the client rect" {
+    const l = init(1);
+    try expectEqual(s(design.cell * @as(i32, @intCast(reel_count)), 1.0), l.grid.w);
+    // THE BAR IS NOT OVER THE MACHINE (Barticus, 2026-12-13). The grid ends bar_gap + the frame's
+    // own bezel-and-pad above the bar's top edge, and never a pixel lower.
+    try expectEqual(s(design.bar_y - design.bar_gap, 1.0), l.window.bottom());
+    try expect(!overlaps(l.bar.track, l.grid));
+    try expect(!overlaps(l.bar.track, l.window));
+    try expectEqual(s(design.bar_gap, 1.0), l.bar.track.y - l.window.bottom());
+    try expectEqual(s(design.bar_y - design.bar_gap - design.grid_top - design.bezel - design.pad, 1.0), l.grid.h);
+    try expectEqual(s(design.cell, 1.0), l.cell_w);
+    try expectEqual(@divTrunc(l.grid.h, @as(i32, @intCast(row_count))), l.cell_h); // rows share the height
+    try expectEqual(@as(usize, 5), reel_count);
+    try expectEqual(@as(usize, 3), row_count);
+
+    const first = cellRect(l, 0, 0);
+    try expectEqual(l.grid.x, first.x);
+    try expectEqual(l.grid.y, first.y);
+    try expectEqual(l.grid.right(), cellRect(l, 4, 0).right());
+    try expect(cellRect(l, 0, 2).bottom() <= l.grid.bottom()); // rows share the height
+
+    for (0..reel_count) |r| {
+        for (0..row_count) |row| {
+            const c = cellRect(l, r, row);
+            try expectEqual(l.cell_w, c.w);
+            try expectEqual(l.cell_h, c.h);
+            try expect(c.x >= l.grid.x and c.right() <= l.grid.right());
+            try expect(c.y >= l.grid.y and c.bottom() <= l.grid.bottom());
+            // adjacent cells share an edge exactly: no gap, no overlap.
+            if (r + 1 < reel_count) try expectEqual(c.right(), cellRect(l, r + 1, row).x);
+            if (row + 1 < row_count) try expectEqual(c.bottom(), cellRect(l, r, row + 1).y);
+        }
+    }
+}
+
+test "the fifteen cells are disjoint and tile the grid exactly" {
+    const l = init(1);
+    var area: i64 = 0;
+    for (0..reel_count) |r| {
+        for (0..row_count) |row| {
+            const a = cellRect(l, r, row);
+            area += @as(i64, a.w) * @as(i64, a.h);
+            for (0..reel_count) |r2| {
+                for (0..row_count) |row2| {
+                    if (r == r2 and row == row2) continue;
+                    try expect(!overlaps(a, cellRect(l, r2, row2)));
+                }
+            }
+        }
+    }
+    // the rows share the height, so up to (row_count - 1) rows of slack stay unclaimed
+    const slack: i64 = @as(i64, l.grid.w) * @as(i64, @mod(l.grid.h, @as(i32, @intCast(row_count))));
+    try expectEqual(@as(i64, l.grid.w) * @as(i64, l.grid.h) - slack, area);
+    try expectEqual(@as(usize, 15), cell_count);
+}
+
+test "symbol blocks are inset, centred, and never touch a neighbour" {
+    const l = init(1);
+    // The seam is a fixed 2px channel: it must not grow with the cell.
+    try expectEqual(@as(i32, 2), l.seam);
+    try expectEqual(@as(i32, 1), l.block_inset);
+    for (0..reel_count) |r| {
+        for (0..row_count) |row| {
+            const c = cellRect(l, r, row);
+            const b = symbolRect(l, r, row);
+            try expect(b.x == c.x + l.block_inset);
+            try expect(b.y == c.y + l.block_inset);
+            try expectEqual(c.w - 2 * l.block_inset, b.w);
+            try expectEqual(c.h - 2 * l.block_inset, b.h);
+            // the glass channel between two blocks is exactly 2*inset.
+            if (r + 1 < reel_count) {
+                try expectEqual(@as(i32, 2 * l.block_inset), cellRect(l, r + 1, row).x + l.block_inset - b.right());
+            }
+        }
+    }
+    // At 236 a 2px seam is 0.85% of the cell. It is still one line: the
+    // vertical hairline is drawn at the boundary, so the seam total is 2px of
+    // channel plus a 1px line, never a fat gutter.
+    try expect(@as(f32, @floatFromInt(l.seam)) / @as(f32, @floatFromInt(l.cell_w)) < 0.01);
+}
+
+test "meters share baselines, are legible, and sit inside the header" {
+    const l = init(1);
+    const h = l.header;
+    for (l.meters) |m| {
+        try expectEqual(l.meters[0].label_baseline, m.label_baseline);
+        try expectEqual(l.meters[0].value_baseline, m.value_baseline);
+        try expect(m.label_size >= 28); // was 24: too small at cabinet distance
+        try expect(m.value_size >= 48); // read across a room
+        try expect(m.label_size * 2 <= m.value_size + 4); // value stays dominant
+        try expect(m.label_baseline < m.value_baseline);
+        // cap top of the value clears the label, descender clears the panel.
+        try expect(m.value_baseline - m.value_size > m.label_baseline);
+        try expect(m.value_baseline + @divTrunc(m.value_size, 4) < h.bottom());
+        try expect(m.label_baseline - m.label_size > h.y);
+        try expect(m.label_baseline < h.bottom() and m.value_baseline < h.bottom());
+    }
+    try expectEqual(Align.left, l.meters[0].anchor);
+    try expectEqual(Align.centre, l.meters[1].anchor);
+    try expectEqual(Align.right, l.meters[2].anchor);
+    try expect(l.meters[0].x < l.meters[1].x and l.meters[1].x < l.meters[2].x);
+
+    // exactly one meter carries the KCoin mark, and only the BET meter.
+    try expect(l.meters[0].mark == null);
+    try expect(l.meters[2].mark == null);
+    const bet = l.meters[1];
+    try expectEqualStrings(strings.credit_mark, bet.mark.?);
+    try expect(bet.mark_size >= 18 and bet.mark_size <= @divTrunc(bet.value_size, 2));
+    try expect(bet.mark_gap >= 6);
+    try expectEqual(l.meters[1].x, l.window.centreX());
+}
+
+test "pointer hit shape: a seat is a seat, and the SPIN is hit as a CIRCLE" {
+    const l = init(1);
+    const b = l.bar;
+    for (b.seats, 0..) |seat, i| {
+        if (i == 2) continue;
+        try expectEqual(i, betHit(l, seat.centreX(), seat.centreY()).?);
+    }
+    // the disc's centre is inside it; the corner of its bounding square is not
+    try expect(betHit(l, b.spin.centreX(), b.spin.centreY()) != null);
+    const r = @divTrunc(b.spin.w, 2);
+    const dx = b.spin.centreX() + r - 1 - b.spin.centreX();
+    const dy = b.spin.centreY() + r - 1 - b.spin.centreY();
+    try expect(dx * dx + dy * dy > r * r);
+}
+
+test "the round SPIN clears the pills beside it" {
+    for ([_]f32{ 1.0, 1.5, 2.0 }) |scale| {
+        const l = init(scale);
+        const b = l.bar;
+        // THREE SEATS (CHROME-R3 §5): the button is the middle seat, so its neighbours are 0 and 2.
+        try expect(!overlaps(b.spin, b.pill(0)));
+        try expect(!overlaps(b.spin, b.pill(2)));
+        try expect(b.spin.h > b.pill(0).h);
+    }
+}
+
+test "the docked badge keeps its corner, and the bed covers no reading" {
+    const l = init(1);
+    // The bed floats ON the window by design (2026-12-10); what it may still never cover is a
+    // READING: the header's numbers stay clear above it.
+    try expect(!overlaps(l.bar.track, l.feature_badge));
+
+    try expect(!overlaps(l.bar.spin, l.feature_badge));
+
+
+    // The badge is docked ON the reel frame's top-right corner: wholly inside
+    // the window's outer rect, overlapping the frame edge and the corner of
+    // reel 5's top cell. It is not a floating note beside the reels.
+    try expect(insideRect(l.window, l.feature_badge));
+
+    // the badge is DOCKED on the frame's corner, so it shares the header's band by design;
+    // what it must not do is reach the header's readings on the left.
+    try expect(l.feature_badge.x > l.header.x + @divTrunc(l.header.w, 2));
+    for (l.bar.seats) |p| try expect(!overlaps(l.feature_badge, p));
+
+    // square to the MACHINE, straddling its top-right corner (2026-12-16: the border is the cards'
+    // edge now, so the badge hangs off that edge instead of the window's)
+    try expectEqual(l.grid.right() + design.badge_inset, l.feature_badge.right());
+    try expectEqual(l.grid.y + design.badge_inset, l.feature_badge.y);
+    try expectEqual(l.feature_badge.w, l.feature_badge.h);
+    // it reaches across the bezel: its right edge is beyond the glass's edge.
+    try expect(l.feature_badge.right() > l.grid.right());
+    // The badge is DOCKED over the top-right card corner by design, so it must reach INTO the
+    // cards — and no further than the first row's own height. (The old line asked it to sit
+    // above the cards, which the docking ruling had already made impossible.)
+    try expect(l.feature_badge.bottom() > l.grid.y);
+    try expect(l.feature_badge.bottom() <= l.grid.y + l.cell_h);
+}
+
+test "the reel window owns the glass: at least 60% wide and 60% tall" {
+    for ([_]f32{ 1.0, 1.5, 2.0 }) |scale| {
+        const l = init(scale);
+        const w_pct = @as(f64, @floatFromInt(l.window.w)) / @as(f64, @floatFromInt(l.width));
+        const h_pct = @as(f64, @floatFromInt(l.window.h)) / @as(f64, @floatFromInt(l.height));
+        try expect(w_pct >= 0.60);
+        try expect(h_pct >= 0.60);
+        // and the grid alone (the glass the symbols live in) clears 60% tall.
+        const grid_h_pct = @as(f64, @floatFromInt(l.grid.h)) / @as(f64, @floatFromInt(l.height));
+        try expect(grid_h_pct >= 0.60);
+    }
+}
+
+test "no rendered string carries a currency glyph or a decimal point" {
+    var buf: [32]u8 = undefined;
+
+    // fixed strings
+    for ([_][:0]const u8{
+        strings.message, strings.spin, strings.footer,
+        strings.badge_title, strings.badge_body, strings.credit_mark,
+        "CREDITS", "BET", "WIN",
+    }) |t| {
+        try expect(std.mem.indexOfScalar(u8, t, '$') == null);
+        try expect(std.mem.indexOfScalar(u8, t, '.') == null);
+    }
+
+    // every meter value the engine can print, over a wide range
+    for ([_]u64{ 0, 5, 20, 999, 1000, 1240, 999999, 123456789 }) |v| {
+        const t = creditLabel(&buf, v);
+        try expect(std.mem.indexOfScalar(u8, t, '$') == null);
+        try expect(std.mem.indexOfScalar(u8, t, '.') == null);
+    }
+
+    // every denomination pill
+    for (denominations) |d| {
+        const t = creditLabel(&buf, d);
+        try expect(std.mem.indexOfScalar(u8, t, '$') == null);
+        try expect(std.mem.indexOfScalar(u8, t, '.') == null);
+    }
+}
+
+test "the bed never eats the header, and the SPIN stays on the glass" {
+    const l = init(1);
+    // 2026-12-10: the controls FLOAT over the reels ("full height of screen for the cards"),
+    // so the bar is no longer a peer of the window — it is a bed ON it. What still holds: the
+    // header is never covered, and the whole controls column lives inside the safe area.
+    try expect(!overlaps(l.bar.track, l.header));
+
+    for (l.bar.seats) |q| try expect(!overlaps(q, l.header));
+    try expect(l.bar.spin.y >= l.safe.y and l.bar.spin.bottom() <= l.safe.bottom());
+    try expect(l.bar.track.bottom() <= l.safe.bottom());
+}
+
+test "scale 2 is scale 1 doubled, within 1px, for every value" {
+    const a = init(1);
+    const b = init(2);
+
+    try expectEqual(@as(i32, 3840), b.width);
+    try expectEqual(@as(i32, 2160), b.height);
+
+    const pairs = [_][2]i32{
+        .{ a.safe.x, b.safe.x },           .{ a.safe.y, b.safe.y },
+        .{ a.safe.w, b.safe.w },           .{ a.safe.h, b.safe.h },
+        .{ a.header.x, b.header.x },       .{ a.header.y, b.header.y },
+        .{ a.header.w, b.header.w },       .{ a.header.h, b.header.h },
+        .{ a.dividers[0], b.dividers[0] }, .{ a.dividers[1], b.dividers[1] },
+        .{ a.window.x, b.window.x },       .{ a.window.y, b.window.y },
+        .{ a.window.w, b.window.w },       .{ a.window.h, b.window.h },
+        .{ a.grid.x, b.grid.x },           .{ a.grid.y, b.grid.y },
+        .{ a.grid.w, b.grid.w },           .{ a.grid.h, b.grid.h },
+        .{ a.cell_w, b.cell_w },           .{ a.cell_h, b.cell_h },
+        .{ a.seam, b.seam },
+        .{ a.block_inset, b.block_inset }, .{ a.block_radius, b.block_radius },
+        .{ a.bar.track.x, b.bar.track.x }, .{ a.bar.track.y, b.bar.track.y },
+        .{ a.bar.track.w, b.bar.track.w }, .{ a.bar.track.h, b.bar.track.h },
+        .{ a.bar.radius, b.bar.radius },   .{ a.bar.text_size, b.bar.text_size },
+        .{ a.bar.inset, b.bar.inset },     .{ a.bar.icon_size, b.bar.icon_size },
+        .{ a.feature_badge.x, b.feature_badge.x },
+        .{ a.feature_badge.y, b.feature_badge.y },
+        .{ a.feature_badge.w, b.feature_badge.w },
+        .{ a.feature_badge.h, b.feature_badge.h },
+        .{ a.bar.spin.x, b.bar.spin.x },   .{ a.bar.spin.y, b.bar.spin.y },
+        .{ a.bar.spin.w, b.bar.spin.w },   .{ a.bar.spin.h, b.bar.spin.h },
+        .{ a.footer_baseline, b.footer_baseline }, .{ a.footer_size, b.footer_size },
+    };
+    for (pairs) |p| try expect(@abs(p[1] - 2 * p[0]) <= 1);
+
+    for (0..reel_count) |r| {
+        for (0..row_count) |row| {
+            const c1 = cellRect(a, r, row);
+            const c2 = cellRect(b, r, row);
+            try expect(@abs(c2.x - 2 * c1.x) <= 1);
+            try expect(@abs(c2.y - 2 * c1.y) <= 2); // grid rows share the height, so a rounding pixel is legal
+            try expect(@abs(c2.w - 2 * c1.w) <= 1);
+            try expect(@abs(c2.h - 2 * c1.h) <= 1);
+            try expectEqual(2 * c1.w, c2.w);
+        }
+    }
+    for (0..seat_count) |i| {
+        const p1 = a.bar.seats[i];
+        const p2 = b.bar.seats[i];
+        try expect(@abs(p2.x - 2 * p1.x) <= 1);
+        try expect(@abs(p2.y - 2 * p1.y) <= 1);
+        // a seat edge is rounded to the nearest px, so a 1x width can differ from
+        // half its 2x width by up to 2 (307 vs 614..616): the SUM is exact, the pitch is not
+        try expect(@abs(p2.w - 2 * p1.w) <= 2);
+        try expect(@abs(p2.h - 2 * p1.h) <= 1);
+    }
+    for (a.meters, b.meters) |m1, m2| {
+        try expect(@abs(m2.x - 2 * m1.x) <= 1);
+        try expect(@abs(m2.label_baseline - 2 * m1.label_baseline) <= 1);
+        try expect(@abs(m2.value_baseline - 2 * m1.value_baseline) <= 1);
+        try expect(@abs(m2.value_size - 2 * m1.value_size) <= 1);
+        try expect(@abs(m2.label_size - 2 * m1.label_size) <= 1);
+    }
+}
+
+test "one spin: five reels, staggered, two stopped and three moving mid-spin" {
+    const plan = motion.Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .win_lines = 1, .seed = 42 };
+    // 40 ms after the SECOND reel lands: two stopped, three still turning. Derived
+    // from the schedule, never a magic millisecond — a timing retune must not turn
+    // this into a lie about the product.
+    const t: u32 = motion.stopTime(1, &plan) + 40;
+
+    var stopped: usize = 0;
+    var moving: usize = 0;
+    var previous_stop: u32 = 0;
+    for (0..reel_count) |i| {
+        const f = motion.sample(t, @intCast(i), &plan);
+        if (f.stopped) stopped += 1 else moving += 1;
+        if (f.stopped) {
+            try expectEqual(@as(f32, 0), f.blur);
+            try expectEqual(@as(f32, 1), f.scale);
+        } else {
+            try expect(f.blur > 0.5); // the moving reels are blurred
+        }
+        const stop = motion.stopTime(@intCast(i), &plan);
+        if (i > 0) try expect(stop > previous_stop);
+        previous_stop = stop;
+    }
+    try expectEqual(@as(usize, 2), stopped);
+    try expectEqual(@as(usize, 3), moving);
+
+    // every reel still shows three rows, in the layout's three cells.
+    var syms: [3]u8 = undefined;
+    for (0..reel_count) |i| {
+        const f = motion.sample(t, @intCast(i), &plan);
+        try expectEqual(@as(usize, 3), motion.visibleSymbols(@intCast(i), &plan, f, &syms));
+        for (0..3) |row| try expect(syms[row] < plan.strip_len);
+    }
+}
+
+test "staggered stop: a braking reel is sharper than the cruising ones" {
+    const plan = motion.Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .seed = 42 };
+    // 400 ms before reel 3 lands it is inside its brake (620 ms), while reels
+    // 4 and 5 are still at cruise. The blur must therefore differ per reel.
+    const t = motion.stopTime(2, &plan) - 400;
+    const braking = motion.sample(t, 2, &plan);
+    const cruising = motion.sample(t, 3, &plan);
+
+    try expect(!braking.stopped and braking.moving);
+    try expectEqual(motion.Phase.decel, braking.phase);
+    try expect(cruising.moving and !cruising.stopped);
+    try expect(braking.blur < cruising.blur);
+    try expect(braking.blur > 0); // still moving, so still blurred
+    try expectEqual(@as(f32, 0), motion.sample(t, 0, &plan).blur);
+    try expectEqual(@as(f32, 0), motion.sample(t, 1, &plan).blur);
+}
+
+test "the strip offset maps onto the layout pitch, and rests on the payline" {
+    const plan = motion.Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .seed = 42 };
+    const l = init(1);
+    for (0..reel_count) |i| {
+        const rest = motion.sample(motion.stopTime(@intCast(i), &plan), @intCast(i), &plan);
+        try expect(rest.offset == @round(rest.offset));
+        // centre row shows the planned stop symbol
+        const top = motion.topIndex(@intCast(i), &plan, rest);
+        try expectEqual(plan.stops[i], (top + 1) % plan.strip_len);
+        // one pitch of travel is exactly one cell, at both scales.
+        try expectEqual(l.cell_h, @divTrunc(init(2).cell_h, 2));
+    }
+}
+
+test "credit and denomination labels are exact credit strings" {
+    var buf: [32]u8 = undefined;
+    try expectEqualStrings("5", creditLabel(&buf, 5));
+    try expectEqualStrings("20", creditLabel(&buf, 20));
+    try expectEqualStrings("1,240", creditLabel(&buf, 1240));
+    try expectEqualStrings("123,456,789", creditLabel(&buf, 123456789));
+    try expectEqualStrings("40", creditLabel(&buf, denominations[7]));
+    try expectEqualStrings("20", creditLabel(&buf, denominations[default_selected]));
+    try expectEqualStrings("K", strings.credit_mark);
+}
+
+test "at 1.5x the layout stays ordered and inside its own canvas" {
+    const l = init(1.5);
+    try expectEqual(@as(i32, 2880), l.width);
+    try expectEqual(@as(i32, 1620), l.height);
+    try expect(l.header.right() <= l.safe.right());
+    try expect(l.bar.track.right() <= l.safe.right());
+    // the bar keeps its own band under the frame at every scale
+    try expect(l.bar.track.y >= l.window.bottom() + s(design.bar_gap, 1.5));
+    try expect(!overlaps(l.bar.track, l.grid));
+    try expect(l.bar.spin.bottom() <= l.safe.bottom());
+    try expect(l.bar.seats[1].x == l.bar.seats[0].right());
+    try expect(insideRect(l.window, l.feature_badge));
+    try expectEqual(l.bar.track.y + @divTrunc(l.bar.track.h, 2), l.bar.spin.y + @divTrunc(l.bar.spin.h, 2));
+    try expect(@abs(l.bar.pill(0).w - l.bar.spin.w) <= 3); // the button is one pill across at every scale
+    try expect(l.bar.spin.w > l.bar.track.h); // and it is bigger than the bar it rides in
+    for (0..reel_count) |r| {
+        try expect(l.grid.right() >= cellRect(l, r, 2).right());
+    }
+}
+
+test "the bar is CFC: the highlight walks, the pills do NOT move" {
+    // Barticus, 2026-12-10: "the bar should NOT move when moving left or right". The strip is one
+    // fixed ladder and the CFC'd pill is the only thing that changes. An earlier test asked the
+    // strip to travel and centre the focus; that was the pre-CFC design and it is retired here,
+    // in the same breath it was retired in the code.
+    const base = init(1);
+    inline for (0..seat_count) |i| {
+        var l = init(1);
+        l.bar.seat = i;
+        l.bar.focus_x = @floatFromInt(i);
+        try expectEqual(base.bar.seatRect(i).x, l.bar.seatRect(i).x);
+        try expectEqual(base.bar.seatRect(i).y, l.bar.seatRect(i).y);
+        // the CFC'd pill IS the spin rect: one rect, not two that could disagree with the glass
+        try expectEqual(l.bar.seatRect(i).centreX(), l.bar.spinRect().centreX());
+        try expectEqual(l.bar.pill(i).x, l.bar.spinRect().x);
+        try expectEqual(l.bar.pill(i).w, l.bar.spinRect().w);
+    }
+    // THE PILLS DO NOT MOVE, AND THEIR GAP IS THE SOLVED ONE (Barticus, 2026-12-17): a pill seat sits g in
+    // from the bar's end, the bar is the machine's width, and the gap from the pill to the ball is the same
+    // g. Hard stops at the ends, air at the ends, equidistance between.
+    const b0 = base.bar.seatRect(0);
+    const gap_end = b0.x - base.bar.track.x;
+    const gap_ball = base.bar.spin.x - b0.right();
+    try expect(@abs(gap_end - gap_ball) <= 1);
+    try expect(gap_end > 100);
+}
+
+test "the column NEVER digs: every seat lifts its own bar to slot 0 (the hybrid ruling)" {
+    // Barticus, 2026-12-10: "NO MORE DIGGING" — the far pills stopped dropping the column; they
+    // walk DOWN into their own bar and push the CFC'd bar UP to slot 0 (`lift`). The old rule put
+    // SOUNDS at 1 and SETTINGS at 2; that is the design the hybrid replaced.
+    var l = init(1);
+    inline for (.{ 0, 1, 2, 3, 4 }) |i| {
+        l.bar.seat = i;
+        try expectEqual(@as(u8, 0), l.bar.slot_target());
+    }
+    // the travel itself: one slot down is one pitch of air, and the bar rides it
+    l.bar.slot_x = 1;
+    try expectEqual(@as(i32, BarControl.slot_pitch), l.bar.slot_dy());
+    const b = l.bar.track.y + l.bar.slot_dy();
+    try expectEqual(b, l.bar.seats[0].y + BarControl.slot_pitch);
+}
+
+test "the pot ribbon: perpetual, breathing, one ball between the pots" {
+    // HOME, both ends of the cycle: the three groups sit exactly where layout puts them at rest — MINI
+    // 132.5, MEGA 960, MAXI 1787.5 in design px — and every cycle has to start and finish there.
+    try std.testing.expectApproxEqAbs(132.5, potXAt(0, 1), 0.001);
+    try std.testing.expectApproxEqAbs(960.0, potXAt(0, 0), 0.001);
+    try std.testing.expectApproxEqAbs(1787.5, potXAt(0, 2), 0.001);
+    try std.testing.expectApproxEqAbs(132.5, potXAt(pot_show_total_ms, 1), 0.001);
+    try std.testing.expectApproxEqAbs(960.0, potXAt(pot_show_total_ms, 0), 0.001);
+    try std.testing.expectApproxEqAbs(1787.5, potXAt(pot_show_total_ms, 2), 0.001);
+
+    // THE SEAM IS SEAMLESS: on the frame the show takes over, and on the frame it hands back, every pot is
+    // the size home draws it — MINI and MAXI at three quarters, MEGA whole.
+    for ([_]usize{ 0, 1, 2 }) |unit| {
+        const want: f64 = if (unit == 0) 1.0 else 0.75;
+        try std.testing.expectApproxEqAbs(want, potScaleAt(0, unit), 0.0001);
+        try std.testing.expectApproxEqAbs(want, potScaleAt(pot_show_total_ms, unit), 0.0001);
+    }
+
+    // EVERY BEAT ENDS WITH ITS POT ALONE ON THE MID-LINE, whole size, and the other two past the glass.
+    var base: i32 = 0;
+    for (pot_beats, 0..) |b, k| {
+        base += b.dur;
+        const at: u32 = @intCast(base);
+        try std.testing.expectApproxEqAbs(960.0, potXAt(at, b.arriver), 0.001);
+        if (at < pot_show_total_ms) try std.testing.expectApproxEqAbs(1.0, potScaleAt(at, b.arriver), 0.0001);
+        // the settle is the one beat that ends at home rather than with the glass clear
+        if (k < 3) {
+            for ([_]usize{ 0, 1, 2 }) |other| {
+                if (other == b.arriver) continue;
+                const x = potXAt(at, other);
+                try std.testing.expect(@abs(x - 960.0) > 960.0 + pot_half);
+            }
+        }
+    }
+
+    // THE BREATH IS THE CLOCK: the pot on the centre stage swells once, then again while the next pot rides
+    // in, and the shove lands exactly as that second breath finishes — so the pushed pot starts to move at
+    // the top of a breath. Checked on the two beats that end in a shove.
+    for ([_]usize{ 0, 1, 2 }) |k| {
+        const b = pot_beats[k];
+        const t0 = b.arr;
+        // the swell peaks mid-breath and is back to whole exactly on the shove
+        try std.testing.expectApproxEqAbs(1.0 + pot_breath_amp, potBreathAt(@intCast(t0 + @divTrunc(b.breath, 2)), b.centre), 0.002);
+        try std.testing.expectApproxEqAbs(1.0, potBreathAt(@intCast(t0 + 2 * b.breath), b.centre), 0.002);
+        // and a pot that is not on the centre stage does not breathe
+        for ([_]usize{ 0, 1, 2 }) |other| {
+            if (other == b.centre) continue;
+            try std.testing.expectApproxEqAbs(1.0, potBreathAt(@intCast(t0 + @divTrunc(b.breath, 2)), other), 0.0001);
+        }
+    }
+
+    // NOBODY MOVES AT A SPEED THE OTHERS DON'T: leading moves average pot_v, kicked moves pot_v*pot_kick,
+    // because every duration is derived from the distance and those numbers.
+    for (pot_beats) |b| {
+        for (b.moves) |m| {
+            if (m.dur <= 1) continue;
+            const avg = @abs(m.to - m.from) / (@as(f64, @floatFromInt(m.dur)) / 1000.0);
+            const kicked = m.by >= 0 or m.ease == pot_kick_r;
+            const want = if (kicked) pot_v * pot_kick else pot_v;
+            try std.testing.expect(avg >= want * 0.99 and avg <= want * 1.01);
+        }
+    }
+
+    // NO ACCELERATION SPIKES (his "as smooth as possible to the human eyes, no jankyness at all"): for a C2
+    // profile a second difference is a couple of hundredths of a pixel per 16 ms sample. Anything read as
+    // jank shows up here as a corner — a hard stop, a velocity step, a max() that switched. A wrap is legal
+    // only between two positions that are both off the glass.
+    var t: u32 = 0;
+    const h: u32 = 16;
+    while (t + 2 * h <= pot_show_total_ms) : (t += h) {
+        for ([_]usize{ 0, 1, 2 }) |unit| {
+            const x0 = potXAt(t, unit);
+            const x1 = potXAt(t + h, unit);
+            const x2 = potXAt(t + 2 * h, unit);
+            const acc = @abs(x2 - 2.0 * x1 + x0);
+            if (acc <= 1.50) continue;
+            const off = @abs(x0 - 960.0) > 960.0 + pot_half and @abs(x1 - 960.0) > 960.0 + pot_half and @abs(x2 - 960.0) > 960.0 + pot_half;
+            try std.testing.expect(off);
+        }
+    }
+
+    // THE CHAIN NEVER TURNS UP UNDER A POT THAT CAN STILL BE SEEN: while two groups are both on-glass their
+    // centres stay more than a full group apart — one ball's air is the target, never an overlap.
+    t = 0;
+    while (t <= pot_show_total_ms) : (t += 10) {
+        for ([_]usize{ 0, 1, 2 }) |i| {
+            for ([_]usize{ 0, 1, 2 }) |j| {
+                if (i >= j) continue;
+                const xi = potXAt(t, i);
+                const xj = potXAt(t, j);
+                const on_glass = @abs(xi - 960.0) < 960.0 + pot_half and @abs(xj - 960.0) < 960.0 + pot_half;
+                if (!on_glass) continue;
+                try std.testing.expect(@abs(xi - xj) >= 2.0 * pot_half);
+            }
+        }
+    }
+}

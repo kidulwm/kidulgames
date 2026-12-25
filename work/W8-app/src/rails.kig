@@ -1,0 +1,388 @@
+//! rails.kig — THE TWO SIDE RAILS (Barticus, 2026-12-17, third pass).
+//!
+//! His verdict on the second pass, kept because it is the spec:
+//!   "the titles on both sides should be CFC'd 'the center of screen' ... so titles dead center -> &
+//!    the info below ... the sizing of the info on the right is 'spot on!', just needs to come down
+//!    under the 'to be' CFC'd titles ... the userInfo on the right is 'perfectly aligned with the
+//!    Kwidget above' BUT the gameInfo on the left is not aligned, so whatever you did under the Time
+//!    Kwidget to the usersInfo, do the same to the gamesInfo on the left under the weather Kwidget to
+//!    keep them straight underneath each other ... the 2 bottom things on either side — the 'game
+//!    info' & 'lowest bet price' — can actually go [beside the bar] but even a little lower, on a glass
+//!    button each ... down in the bottom corners on their own alignment together".
+//!
+//! So the rails are now ONE GRID: each side is a single column, both the same width, both carrying a
+//! CFC'd title on the screen's centre line and its information underneath.
+//!
+//!   LEFT (game-dependent)  — the game's name, CFC'd; under it the three records; at the foot, in the
+//!                            corner, an EMERALD GLASS disc with a chevron. It BREATHES: a slow glow
+//!                            and the words GAME INFO surfacing now and then, because there is a whole
+//!                            game down there and the corner has to hint at it.
+//!   RIGHT (same on every machine) — KTOKES, CFC'd; under it the tokens in hand and the daily limit
+//!                            (UNLIMITED by default); at the foot, in the corner, a BLACK GLASS disc
+//!                            carrying the LOWEST BET PRICE: what one spin costs at 1 line x 1x. It
+//!                            does NOT breathe. It is the rock-solid price that never moves.
+//!
+//! THE LBP IS THE MACHINE'S PRICE (his correction: the 24,000 pill was wrong — "the Ktokes per machine
+//! is what is to be on the button ... it will only be probably max 1-50 tokes per '1 line x Times 1'").
+//! One to ten today, fifty one day, never more than TWO DIGITS — which is why the price lives in a
+//! disc and always in the same place on every cabinet.
+//!
+//! THE TYPE IS THE GLASS'S OWN TABLE (type.kig); nothing is below .label. Widths are arithmetic: the
+//! pair's columns do not sit in the middle of their margins (the clock's axis is ~100 px from the
+//! screen edge, the weather's ~220 from the frame), so ONE cap — the tightest of them — sets both
+//! columns' width, and every rung gives way to it.
+
+const std = @import("std");
+const c = @import("c");
+const L = @import("vendor/layout.kig");
+const typ = @import("type.kig");
+const scores = @import("scores.kig");
+const kwidgets = @import("kwidgets");
+const kcontrols = @import("kcontrols.kig");
+
+/// The wall clock main hands the rails each frame. The scores module needs it for the moon's lunation
+/// and for the 24-hour window; a headless run sets it.
+pub var now_s: i64 = 0;
+
+/// THE GAME'S NAME, CFC'd, on the left — game-dependent, and only ever one name: `KIDUL'S CAVE` for
+/// the underwater screen, `JUNGLE TREASURE` for the jungle screens. Two short lines because a single
+/// line of tracked capitals will not fit the column the pair leaves.
+pub var game_title: [2][:0]const u8 = .{ "JUNGLE", "TREASURE" };
+
+/// SET BY THE DECK, not by the rails: `render.setDeck` hands the world's own name down, so Kidul's Cave
+/// never plays under the jungle's logo again.
+pub fn setWorldTitle(t: [2][:0]const u8) void {
+    game_title = t;
+}
+
+/// THE BRAND, CFC'd, on the right — the same on every machine, whatever game is in the cabinet.
+const brand: [:0]const u8 = "KTOKES";
+
+/// THE LOWEST BET PRICE: what one spin costs at one line and one times — 1 to 10 today, 50 one day for
+/// whales, and never more than two digits, so the disc never has to grow. PLACEHOLDER: 1 to start.
+pub const price_per_spin_ktokes: u64 = 1;
+
+/// THE DAILY LIMIT as the cabinet ships: `null` = unlimited, and the rail says so in a word rather
+/// than drawing a zero or an empty slot.
+pub const daily_limit: ?u64 = null;
+
+/// MONOTONIC milliseconds. The wall clock only has seconds (std.time.millisecond is gone in this std),
+/// so a 4.4-second breath stepped four times a cycle — a stutter, not a breath. The conductor's own
+/// weather module reads its clock exactly this way.
+fn monoMs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    if (std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+fn at(v: i32) f64 {
+    return @floatFromInt(v);
+}
+
+fn setInk(cr: *c.cairo_t, col: anytype, a: f64) void {
+    c.cairo_set_source_rgba(cr, col.r, col.g, col.b, col.a * a);
+}
+
+fn mono(cr: *c.cairo_t, bold: bool, size: f64) void {
+    c.cairo_select_font_face(cr, typ.mono_family.ptr, c.FONT_SLANT_NORMAL, if (bold) c.FONT_WEIGHT_BOLD else c.FONT_WEIGHT_NORMAL);
+    c.cairo_set_font_size(cr, size);
+}
+
+fn extents(cr: *c.cairo_t, t: [:0]const u8) c.TextExtents {
+    var e: c.TextExtents = undefined;
+    c.cairo_text_extents(cr, t.ptr, &e);
+    return e;
+}
+
+fn drawText(cr: *c.cairo_t, t: [:0]const u8, x: f64, baseline: f64, anchor: L.Align) void {
+    const e = extents(cr, t);
+    const start = switch (anchor) {
+        .left => x,
+        .centre => x - e.width / 2.0,
+        .right => x - e.x_advance,
+    };
+    c.cairo_move_to(cr, start - e.x_bearing, baseline);
+    c.cairo_show_text(cr, t.ptr);
+}
+
+// ---------------------------------------------------------------------------
+// TRACKED TYPE — the "subtitle fancy text": capitals opened up by a fixed gap, drawn glyph by glyph.
+// A title or a brand is a mark, not a sentence, and the tracking is what makes it read as one.
+// ---------------------------------------------------------------------------
+
+fn trackedWidth(cr: *c.cairo_t, t: []const u8, size: f64, track: f64, bold: bool) f64 {
+    mono(cr, bold, size);
+    var total: f64 = 0;
+    var buf: [2]u8 = undefined;
+    for (t, 0..) |ch, i| {
+        buf[0] = ch;
+        buf[1] = 0;
+        total += extents(cr, buf[0..1 :0]).x_advance;
+        if (i + 1 < t.len) total += track;
+    }
+    return total;
+}
+
+fn tracked(cr: *c.cairo_t, t: []const u8, cx: f64, baseline: f64, size: f64, track: f64, bold: bool) void {
+    const total = trackedWidth(cr, t, size, track, bold);
+    var x = cx - total / 2.0;
+    var buf: [2]u8 = undefined;
+    for (t) |ch| {
+        buf[0] = ch;
+        buf[1] = 0;
+        const z = buf[0..1 :0];
+        const e = extents(cr, z);
+        c.cairo_move_to(cr, x - e.x_bearing, baseline);
+        c.cairo_show_text(cr, z.ptr);
+        x += e.x_advance + track;
+    }
+}
+
+/// A chamfered rectangle — the house's FRAMING corner language (round is for interactive things; a
+/// plate is not a button).
+fn chamferPath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, d: f64) void {
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, x + d, y);
+    c.cairo_line_to(cr, x + w - d, y);
+    c.cairo_line_to(cr, x + w, y + d);
+    c.cairo_line_to(cr, x + w, y + h - d);
+    c.cairo_line_to(cr, x + w - d, y + h);
+    c.cairo_line_to(cr, x + d, y + h);
+    c.cairo_line_to(cr, x, y + h - d);
+    c.cairo_line_to(cr, x, y + d);
+    c.cairo_close_path(cr);
+}
+
+fn roundRectPath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
+    const pi = std.math.pi;
+    const rr = @min(r, @min(w / 2.0, h / 2.0));
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, x + w - rr, y + rr, rr, -pi / 2.0, 0.0);
+    c.cairo_arc(cr, x + w - rr, y + h - rr, rr, 0.0, pi / 2.0);
+    c.cairo_arc(cr, x + rr, y + h - rr, rr, pi / 2.0, pi);
+    c.cairo_arc(cr, x + rr, y + rr, rr, pi, 1.5 * pi);
+    c.cairo_close_path(cr);
+}
+
+/// A downward chevron, DRAWN — never a glyph, so no font can turn the cue into a tofu box.
+fn chevronDown(cr: *c.cairo_t, cx: f64, cy: f64, w: f64, h: f64) void {
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, cx - w / 2.0, cy - h / 2.0);
+    c.cairo_line_to(cr, cx, cy + h / 2.0);
+    c.cairo_line_to(cr, cx + w / 2.0, cy - h / 2.0);
+    c.cairo_stroke(cr);
+}
+
+/// 1234567 -> "1,234,567". A number is read at a distance; an unbroken run of digits is not.
+fn commas(buf: []u8, v: u64) [:0]const u8 {
+    var tmp: [24]u8 = undefined;
+    const raw = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch "0";
+    var n: usize = 0;
+    for (raw, 0..) |ch, i| {
+        if (i != 0 and (raw.len - i) % 3 == 0 and n < buf.len - 1) {
+            buf[n] = ',';
+            n += 1;
+        }
+        if (n < buf.len - 1) {
+            buf[n] = ch;
+            n += 1;
+        }
+    }
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
+// ---------------------------------------------------------------------------
+// THE GLASS DISC — the dome pill's skill, cut round. He named it one of the best things here, so it
+// is built once, in one place, and both corner buttons wear it.
+// ---------------------------------------------------------------------------
+
+fn glassDisc(cr: *c.cairo_t, cx: f64, cy: f64, r: f64, s: f64, tint: anytype, tint_a: f64, rim: [4]f64) void {
+    // THE DISC IS THE MEASURE OF THE GLASS (2026-12-17). Its shading was the one Barticus named as right
+    // — "the colors you have on the small green button are much nicer, the real glass look" — so it is
+    // no longer its own painter: it builds its circle and hands it to the same body the bar's pills and
+    // the SPIN ball wear. A glass that is one function cannot drift into two looks.
+    const pi = std.math.pi;
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r, 0.0, 2.0 * pi);
+    kcontrols.glassBody(cr, cx - r, cy - r, r * 2.0, r * 2.0, s,
+        .{ tint.r, tint.g, tint.b, 1.0 }, tint_a, rim, rim[3]);
+}
+
+// ---------------------------------------------------------------------------
+// the rails
+// ---------------------------------------------------------------------------
+
+pub fn paint(cr: *c.cairo_t, l: L.Layout, v: anytype, pal: anytype) void {
+    const s: f64 = @floatCast(l.scale);
+    if (s <= 0.0) return;
+    _ = scores.expire(now_s);
+
+    const seat = kwidgets.seat(@ptrCast(cr), at(l.width), at(l.height), s);
+    if (!seat.fits) return; // no pair, no axis to centre on: the rails stay off rather than guess
+
+    // ONE CAP, BOTH COLUMNS. The pair's columns are not centred in their margins — the clock's axis is
+    // ~100 px from the screen's edge, the weather's ~220 from the frame's — so the tightest of the four
+    // distances sets the width, and both sides take it. Same width, same grid, "straight underneath
+    // each other".
+    const pad = 10.0 * s;
+    const frame_x = at(l.frame.x);
+    const sw = at(l.width);
+    const sh = at(l.height);
+    const half = @min(@min(seat.weather_cx - pad, frame_x - seat.weather_cx - pad), sw - seat.time_cx - pad);
+    const width = 2.0 * half;
+
+    // ── THE TWO CORNER DISCS RIDE THE PAIR'S OWN COLUMNS, LEVEL WITH THE BAR (Barticus, 2026-12-17)
+    // "then lift the 2 small butons to be the same centers as the bottom bar so they can come up a bit &
+    // ... just ensure that the bottom 'small buttons' are aligned vertically with the moon on the left for
+    // the green 'down' button & the beacon on the right with the black 'price' button & both are level
+    // with the buttons on the bottom bar".
+    //
+    // They were centred in the gaps beside the bar's ends and sat on the floor. Both of those were
+    // guesses about the glass; this is not — the pair already publishes its two column axes
+    // (`seat.weather_cx` is the moon's centre, `seat.time_cx` the beacon's), and the bar publishes its
+    // own centre line. So the down disc stands under the moon, the price disc under the beacon, and both
+    // sit on the bottom bar's centre — one datum, taken from the things themselves, no measured guess.
+    const disc_l = seat.weather_cx;
+    const disc_r = seat.time_cx;
+    const disc_cy = at(l.bar.track.y) + at(l.bar.track.h) * 0.5;
+
+    // THE CORNER DISCS ARE THE PILLS' HEIGHT (Barticus, 2026-12-19: "the small buttons at the bottom can be
+    // bigger 'pill height but round still'"). The pill's height is the bar's track less the track's own
+    // inset — the same expression render.kig uses when it reports the cap datum — so the disc is a pill
+    // with its two caps joined into a ball, exactly as he described it. The old DISC_R was a constant and
+    // the bar grew past it.
+    const pill_h = at(l.bar.track.h) - 2.0 * at(l.bar.inset);
+    const disc_rad = @max(DISC_R * s * 0.5, pill_h * 0.5);
+
+    paintLeft(cr, sh, s, pal, disc_l, disc_cy, disc_rad);
+    paintRight(cr, seat.time_cx, width, sh, s, v, pal, disc_r, disc_cy, disc_rad);
+}
+
+/// A CFC'd title, centred on `mid`, fitted to `width`: the rung and the tracking give way before a line
+/// leaves the column. Returns the baseline of its last line, so the rule under it and the information
+/// below hang off it.
+fn paintTitle(cr: *c.cairo_t, lines: []const [:0]const u8, cx: f64, mid: f64, width: f64, s: f64, pal: anytype) f64 {
+    const ladder = [_]typ.Rung{ .head, .subhead, .label };
+    var rung: typ.Rung = .label;
+    var track = 2.0 * s;
+    outer: for (ladder) |r| {
+        var t = 5.0 * s;
+        while (t >= 1.0 * s) : (t -= 1.0 * s) {
+            var fits = true;
+            for (lines) |ln| {
+                if (trackedWidth(cr, ln, typ.px(r, s), t, true) > width - 6.0 * s) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (fits) {
+                rung = r;
+                track = t;
+                break :outer;
+            }
+        }
+    }
+    const size = typ.px(rung, s);
+    const lead = size * 1.36;
+    const n: f64 = @floatFromInt(lines.len);
+    setInk(cr, pal.gold, 0.94);
+    var last: f64 = mid;
+    for (lines, 0..) |ln, i| {
+        const off = (@as(f64, @floatFromInt(i)) - (n - 1.0) / 2.0) * lead;
+        last = mid + off + size * 0.34;
+        _ = tracked(cr, ln, cx, last, size, track, true);
+    }
+    // the rule under the mark: the second line of a title, not a border
+    c.cairo_rectangle(cr, cx - width * 0.28, last + 13.0 * s, width * 0.56, 1.2 * s);
+    setInk(cr, pal.gold, 0.55);
+    c.cairo_fill(cr);
+    return last;
+}
+
+fn paintLeft(cr: *c.cairo_t, sh: f64, s: f64, pal: anytype, disc_cx: f64, disc_cy: f64, disc_r: f64) void {
+    _ = sh; // the disc is on the bar's centre line now; the screen's height no longer places it
+    // THE LEFT RAIL IS THE POT STACK NOW (Barticus, 2026-12-17). The game's title and the two records
+    // that lived under it have moved to the right rail — "we move the stats from the left too 'just
+    // under the clock'" — because the three pot banners need the whole left column between them and the
+    // bottom corner. What is left here is the corner furniture: the breathing disc that opens the game's
+    // own screen. The pots themselves are painted by the engine (render.paintPotBanner), not by a rail:
+    // they are the machine's furniture, laid out by layout.kig like the pills always were.
+
+    // ── THE WAY DOWN, in the bottom corner: an emerald glass disc with a chevron. IT NO LONGER BREATHES
+    // (Barticus, 2026-12-19: "the small down arrow button on left should stop breathing, & stay at the
+    // darkest color you set it to now 'most transparent'"). So the pulse is gone at the source, not zeroed
+    // by a flag: focus is the constant 0, which is the dim end of the old cycle — halo 0.20, fill 0.26,
+    // the idle border. The disc is glass, and glass at rest is dark.
+    const focus: f64 = 0.0;
+
+    const r = disc_r;
+    // LEVEL WITH THE BAR, UNDER THE MOON (Barticus, 2026-12-17) — the y is the bar's own centre line now,
+    // not the corner: "lift the 2 small butons to be the same centers as the bottom bar".
+    const cy = disc_cy;
+    const dcx = disc_cx; // the weather column's axis: directly under the moon
+
+    // the halo, before the disc so the disc sits on top of it
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, dcx, cy, r + 3.0 * s, 0.0, 2.0 * std.math.pi);
+    setInk(cr, pal.emerald_hi, 0.20 + 0.55 * focus);
+    c.cairo_set_line_width(cr, 2.2 * s);
+    c.cairo_stroke(cr);
+
+    // THE DISC'S BORDER IS THE HOUSE BORDER NOW (Barticus, 2026-12-17): it used to ramp its own alpha
+    // with focus — a breathing rim — and the right-hand disc wore plain paper at 0.42, which on a black
+    // cabinet is no border at all ("the black button gets lost without a border on the black background").
+    // One ink, one weight, no ramp: the same contour the pills and the button wear.
+    glassDisc(cr, dcx, cy, r, s, pal.emerald, 0.26 + 0.24 * focus, if (focus > 0.5) pal.border else pal.border_idle);
+    setInk(cr, pal.paper, 0.92);
+    c.cairo_set_line_width(cr, 2.4 * s);
+    chevronDown(cr, dcx, cy, r * 0.46, r * 0.23);
+
+    // THE WORDS ARE GONE (Barticus, 2026-12-17: "the 'games info' title that flashes with the green button
+    // 'needs to go' but the rest looks just right"). The glow alone is the invitation now — a chevron on
+    // a glass disc in the corner of a machine does not need naming twice, and a caption that pulses
+    // beside a pulsing ring was two things saying one thing.
+}
+
+fn paintRight(cr: *c.cairo_t, cx: f64, width: f64, sh: f64, s: f64, v: anytype, pal: anytype, disc_cx: f64, disc_cy: f64, disc_r: f64) void {
+    _ = sh; // as left: the bar's centre line places the price disc
+    _ = cx;
+    const lim_buf: [24]u8 = undefined;
+    var num_buf: [24]u8 = undefined;
+
+    // THE NAME HAS A CARD NOW (Barticus, 2026-12-17: "a big 'fanArt' banner title under the clock").
+    // It is no longer rail ink at y 240 — render.paintTitleCard draws the bordered banner on
+    // layout.info_title (215..327, level with MEGA's), and the art will replace the words in it. A
+    // title in a plate AND a title in the rail would have been two names for one game.
+    _ = width;
+
+    // ── THE DAILY LIMIT IS OFF THE GLASS (Barticus, 2026-12-17: "remove the 'daily limit' text all
+    // together 'again' we can put that stuff down under the game 'in the game cellars' beneath the game").
+    // It is a rule, not a reading: you check it when you go looking for it, and the CELLARS is where you
+    // go looking (docs/law/CELLARS.md). `daily_limit` stays the cabinet's own fact — the loop still
+    // honours it on every press — it just is not ink on the play screen any more.
+    _ = daily_limit;
+    _ = lim_buf;
+
+    // ── THE LOWEST BET PRICE, in the bottom corner: a black glass disc, the same shape and the same
+    // place on every cabinet, carrying nothing but the number. IT DOES NOT BREATHE — it is the price
+    // that never moves.
+    const r = disc_r;
+    const pcy = disc_cy; // the bar's centre line: "both are level with the buttons on the bottom bar"
+    const dcx = disc_cx; // the clock column's axis: directly under the beacon
+    glassDisc(cr, dcx, pcy, r, s, pal.ink, 0.0, pal.border_idle);
+    setInk(cr, pal.paper, 0.99);
+    // THE NUMBER IS THE MACHINE'S LIVE LBP, NOT A CONSTANT (Barticus, 2026-12-19: "the LBP button at the
+    // bottom right is showing 1 when the machine is using 2, so they will need to be 'tightly linked' to
+    // represent the truth ALWAYS"). It drew `price_per_spin_ktokes`, a compile-time 1, so it lied the
+    // moment the level moved. It reads the loop's own lbp now: one source, no second copy to go stale.
+    const px_size = @max(10.0 * s, r * 0.62);
+    mono(cr, true, px_size);
+    drawText(cr, commas(&num_buf, v.lbp), dcx, pcy + px_size * 0.36, .centre);
+}
+
+/// THE CORNER FURNITURE'S OWN GEOMETRY. One radius, one gap, both discs the same, one line: the gap
+/// from the bottom edge is the gap from the side edge. They are furniture, not information, so they do
+/// not take the rail's axis — they take the corner, "on their own alignment together".
+const DISC_R: f64 = 31.0;
+const CORNER_GAP: f64 = 24.0;

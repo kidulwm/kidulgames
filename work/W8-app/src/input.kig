@@ -1,0 +1,298 @@
+//! input.zig — the machine's input surface, exactly the five verbs.
+//!
+//! CONTROLS.md (LOCKED): SPIN, BET UP, BET DOWN, INFO, MUTE. Nothing else.
+//! There is no reset, buy, top-up, cash-out, auto-spin, gamble or manual stop
+//! in this vocabulary — they are absent, not disabled.
+//!
+//! Two ways in, one vocabulary:
+//!   * a scripted queue (`Queue`) the shot harness pushes named Events into, and
+//!   * stdin text lines, one named verb per line.
+//! A real keyboard handler drops on top of `Event` without touching the loop.
+//! Everything is fixed-size: parsing a line never allocates.
+
+const std = @import("std");
+
+/// THE FIVE VERBS. A test elsewhere asserts this enum has exactly five fields
+/// and none of the forbidden names.
+pub const Verb = enum {
+    spin,
+    bet_up,
+    bet_down,
+    info,
+    mute,
+};
+
+/// THE CHROME'S OWN WALK — not a verb. ←/→ walk the bar's five seats with HARD STOPS
+/// (CONTROLS-BAR §2): the walk is the CFC, it never wraps, and an arrow at an end is a null,
+/// never a back-out. It lives here, beside the verbs, so the surface and the machine speak one
+/// input language — but folding it INTO `Verb` made the enum seven members and killed the guard
+/// that keeps reset/buy/cash-out/top-up/auto-spin out of the machine (CONTROLS.md, LOCKED).
+/// A chrome key moves the highlight; it must never be able to move money.
+pub const SeatWalk = enum { left, right };
+
+/// A player action: one of the five verbs, or a direct pill selection (the
+/// expert shortcut, CONTROLS.md "1..8 bet directly"). The pill IS an event;
+/// the state machine handles stepping and direct selection through one path.
+pub const Event = union(enum) {
+    verb: Verb,
+    walk: SeatWalk, // chrome: the bar's own CFC walk (see SeatWalk)
+    bet_index: u8, // 0..7, the direct-selection shortcut
+    seat_index: u8, // 0..4, the seat a pointer press landed on
+};
+
+pub const Path = struct {
+    buf: [96]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn set(self: *Path, s: []const u8) void {
+        const n = @min(s.len, self.buf.len - 1);
+        @memcpy(self.buf[0..n], s[0..n]);
+        self.buf[n] = 0;
+        self.len = @intCast(n);
+    }
+
+    pub fn slice(self: *const Path) [:0]const u8 {
+        return self.buf[0..self.len :0];
+    }
+};
+
+/// One parsed stdin line. Driver-level commands (wait/shot/status/seed/
+/// repeat/quit) are the harness, not the machine: `quit` is the KSD shell's
+/// "leave the machine", never a button on the glass.
+pub const Command = union(enum) {
+    event: Event,
+    seed: u64,
+    wait: u32,
+    shot: Path,
+    status,
+    repeat_spin: u32,
+    // PROOF HOOKS (harness only, never a verb): the ceremony layer, drawn at a forced weight and
+    // clock so a win can be looked at without waiting for the RNG to deal one. Not on the glass.
+    ceremony: f32,
+    ceremony_t: f64,
+    /// THE KWIDGET TRIAL: on or off, from the script.
+    kwidgets: bool,
+    quit,
+    blank,
+    unknown: [64]u8,
+};
+
+fn copyUnknown(s: []const u8) [64]u8 {
+    var out: [64]u8 = @splat(0);
+    const n = @min(s.len, out.len - 1);
+    @memcpy(out[0..n], s[0..n]);
+    return out;
+}
+
+fn verbFor(name: []const u8) ?Verb {
+    if (std.mem.eql(u8, name, "spin")) return .spin;
+    if (std.mem.eql(u8, name, "bet_up")) return .bet_up;
+    if (std.mem.eql(u8, name, "bet_down")) return .bet_down;
+    if (std.mem.eql(u8, name, "info")) return .info;
+    if (std.mem.eql(u8, name, "mute")) return .mute;
+    return null;
+}
+
+/// Parse one line. Comments start at '#' and run to end of line.
+pub fn parse(line_in: []const u8) Command {
+    var line = std.mem.trim(u8, line_in, " \t\r\n");
+    if (line.len == 0) return .blank;
+    if (line[0] == '#') return .blank;
+    if (std.mem.indexOfScalar(u8, line, '#')) |hash| {
+        line = std.mem.trim(u8, line[0..hash], " \t");
+    }
+    if (line.len == 0) return .blank;
+
+    var it = std.mem.tokenizeAny(u8, line, " \t");
+    const cmd = it.next() orelse return .blank;
+
+    if (verbFor(cmd)) |v| return .{ .event = .{ .verb = v } };
+
+    // the CHROME walk, parsed beside the verbs but never into the Verb enum
+    if (std.mem.eql(u8, cmd, "seat_left") or std.mem.eql(u8, cmd, "left"))
+        return .{ .event = .{ .walk = .left } };
+    if (std.mem.eql(u8, cmd, "seat_right") or std.mem.eql(u8, cmd, "right"))
+        return .{ .event = .{ .walk = .right } };
+
+    // "bet up" / "bet down": the remote and keyboard label, same verb.
+    if (std.mem.eql(u8, cmd, "bet")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        if (std.mem.eql(u8, arg, "up")) return .{ .event = .{ .verb = .bet_up } };
+        if (std.mem.eql(u8, arg, "down")) return .{ .event = .{ .verb = .bet_down } };
+        return .{ .unknown = copyUnknown(line) };
+    }
+    if (std.mem.eql(u8, cmd, "bet_index")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const i = std.fmt.parseInt(u8, arg, 10) catch
+            return .{ .unknown = copyUnknown(line) };
+        return .{ .event = .{ .bet_index = i } };
+    }
+    if (std.mem.eql(u8, cmd, "status")) return .status;
+    if (std.mem.eql(u8, cmd, "quit")) return .quit;
+
+    if (std.mem.eql(u8, cmd, "seed")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const v = std.fmt.parseInt(u64, arg, 10) catch
+            return .{ .unknown = copyUnknown(line) };
+        return .{ .seed = v };
+    }
+    if (std.mem.eql(u8, cmd, "wait")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const v = std.fmt.parseInt(u32, arg, 10) catch
+            return .{ .unknown = copyUnknown(line) };
+        return .{ .wait = v };
+    }
+    if (std.mem.eql(u8, cmd, "shot")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        var p = Path{};
+        p.set(arg);
+        return .{ .shot = p };
+    }
+    if (std.mem.eql(u8, cmd, "ceremony")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const v = std.fmt.parseFloat(f32, arg) catch return .{ .unknown = copyUnknown(line) };
+        return .{ .ceremony = v };
+    }
+    if (std.mem.eql(u8, cmd, "kwidgets")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const on = std.mem.eql(u8, arg, "1") or std.mem.eql(u8, arg, "on");
+        return .{ .kwidgets = on };
+    }
+    if (std.mem.eql(u8, cmd, "ceremony_t")) {
+        const arg = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const v = std.fmt.parseFloat(f64, arg) catch return .{ .unknown = copyUnknown(line) };
+        return .{ .ceremony_t = v };
+    }
+    if (std.mem.eql(u8, cmd, "repeat")) {
+        const n = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        const what = it.next() orelse return .{ .unknown = copyUnknown(line) };
+        if (!std.mem.eql(u8, what, "spin")) return .{ .unknown = copyUnknown(line) };
+        const v = std.fmt.parseInt(u32, n, 10) catch
+            return .{ .unknown = copyUnknown(line) };
+        return .{ .repeat_spin = v };
+    }
+    return .{ .unknown = copyUnknown(line) };
+}
+
+/// The scripted queue: fixed capacity, no allocator, FIFO.
+pub const Queue = struct {
+    pub const capacity = 32;
+    buf: [capacity]Event = undefined,
+    head: usize = 0,
+    len: usize = 0,
+
+    pub fn push(self: *Queue, ev: Event) bool {
+        if (self.len == capacity) return false;
+        self.buf[(self.head + self.len) % capacity] = ev;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn pop(self: *Queue) ?Event {
+        if (self.len == 0) return null;
+        const ev = self.buf[self.head];
+        self.head = (self.head + 1) % capacity;
+        self.len -= 1;
+        return ev;
+    }
+
+    pub fn clear(self: *Queue) void {
+        self.head = 0;
+        self.len = 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+
+test "the five named verbs parse to the five events" {
+    const s = parse("spin");
+    try expect(s == .event and s.event.verb == .spin);
+    const u = parse("bet_up");
+    try expect(u == .event and u.event.verb == .bet_up);
+    const d = parse("bet_down");
+    try expect(d == .event and d.event.verb == .bet_down);
+    const i = parse("info");
+    try expect(i == .event and i.event.verb == .info);
+    const m = parse("mute");
+    try expect(m == .event and m.event.verb == .mute);
+}
+
+test "the remote labels 'bet up' / 'bet down' map to the same two verbs" {
+    const u = parse("bet up");
+    try expect(u == .event and u.event.verb == .bet_up);
+    const d = parse("bet down");
+    try expect(d == .event and d.event.verb == .bet_down);
+}
+
+test "bet_index selects a pill, 0..7; the range check belongs to the loop" {
+    const p = parse("bet_index 3");
+    try expect(p == .event and p.event.bet_index == 3);
+    const z = parse("bet_index 0");
+    try expect(z == .event and z.event.bet_index == 0);
+    const nine = parse("bet_index 9");
+    try expect(nine == .event and nine.event.bet_index == 9);
+    const bad = parse("bet_index x");
+    try expect(bad == .unknown);
+}
+
+test "the old placeholder syntax and every forbidden verb are UNKNOWN" {
+    for ([_][]const u8{
+        "bet +",     "bet -",   "bet 7",  "reset", "credits 5000",
+        "buy",       "cash out", "cashout", "top up", "topup",
+        "auto spin", "autospin", "gamble", "stop",  "lever",
+    }) |line| {
+        try expect(parse(line) == .unknown);
+    }
+}
+
+test "driver commands parse: seed, wait, shot, status, repeat, quit" {
+    const sd = parse("seed 20261209");
+    try expect(sd == .seed and sd.seed == 20261209);
+    const wt = parse("wait 1900");
+    try expect(wt == .wait and wt.wait == 1900);
+    const sh = parse("shot frame-idle.png");
+    try expect(sh == .shot and std.mem.eql(u8, sh.shot.slice(), "frame-idle.png"));
+    try expect(parse("status") == .status);
+    try expect(parse("quit") == .quit);
+    const rp = parse("repeat 200 spin");
+    try expect(rp == .repeat_spin and rp.repeat_spin == 200);
+    try expect(parse("repeat 200 bet_up") == .unknown);
+}
+
+test "blank lines and comments are ignored; rubbish is named, not guessed" {
+    try expect(parse("") == .blank);
+    try expect(parse("   \t") == .blank);
+    try expect(parse("# a note") == .blank);
+    try expect(parse("spin  # after the spin") == .event);
+    const bad = parse("lever pull");
+    try expect(bad == .unknown);
+    try expect(std.mem.startsWith(u8, &bad.unknown, "lever pull"));
+}
+
+test "the queue is FIFO, bounded, and refuses overflow instead of growing" {
+    var q = Queue{};
+    try expect(q.pop() == null);
+    try expect(q.push(.{ .verb = .spin }));
+    try expect(q.push(.{ .bet_index = 2 }));
+    try expect(q.pop().? == .verb);
+    const e = q.pop().?;
+    try expect(e == .bet_index and e.bet_index == 2);
+    var i: usize = 0;
+    while (i < Queue.capacity) : (i += 1) try expect(q.push(.{ .verb = .spin }));
+    try expect(!q.push(.{ .verb = .spin })); // full: refused, not a hidden allocation
+    var n: usize = 0;
+    while (q.pop()) |_| n += 1;
+    try expectEqual(Queue.capacity, n);
+}
+
+test "a shot path longer than the buffer is truncated, never overrun" {
+    var p = Path{};
+    var long: [200]u8 = @splat('x');
+    p.set(&long);
+    try expectEqual(@as(u8, 95), p.len);
+    try expect(p.slice()[94] == 'x');
+    try expect(p.slice()[95] == 0);
+}

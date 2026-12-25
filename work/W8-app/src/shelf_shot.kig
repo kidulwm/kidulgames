@@ -1,0 +1,57 @@
+//! THE SHELF AT ANY SCALE, rasterised — the glass pack's own proof (2026-12-17).
+//!
+//! The shelf has no window in this build: `paintLibrary` is reached only by `writeLibraryPng`, which is
+//! reached by nothing. So the pills bar and the focused tile cannot be looked at from the cabinet, and a
+//! change to their glass would ship unseen. This probe is that eye: the real layout, the real painter,
+//! one PNG — at 1x by default, or at any scale the design claims to hold.
+//!
+//!   kig build shelfshot   ->  /tmp/shelf.png      (1920x1080)  and  /tmp/shelf@2x.png (3840x2160)
+//!                             /tmp/shelf-purple.png — the SAME glass under a purple-bordered theme
+//!
+//! Both sizes every run: the design claims to hold at 4K, and a claim nobody rasterises is a comment.
+//! The purple pass is the answer to "the colours can change & it can still have the same glass look?",
+//! measured rather than promised: only `theme.border` / `theme.border_idle` move, and not one stop of
+//! the body's shading is touched.
+
+const std = @import("std");
+const layout = @import("vendor/layout.kig");
+const render = @import("render.kig");
+
+pub fn main() !void {
+    const item = render.Item{
+        .text = "JUNGLE TREASURE",
+        .section = "Shows",
+    };
+    const scales = [_]f32{ 1.0, 2.0 };
+    const paths = [_][:0]const u8{ "/tmp/shelf.png", "/tmp/shelf@2x.png" };
+    for (scales, paths) |scale, path| {
+        const l = layout.init(scale);
+        const r = try render.writeLibraryPng(l, path, 0, item);
+        std.debug.print("shelf {d}x{d} -> {s}\n", .{ r.w, r.h, path });
+    }
+
+
+    // THE WEIGHT LADDER: the same pills at four widths, so the choice is made by looking at pixels
+    // rather than by trusting a number in a header. 1.6 is the house default; everything writes
+    // /tmp/border-w<N>.png for the sheet.
+    const kc = @import("kcontrols.kig");
+    const widths = [_]f64{ 1.6, 2.4, 3.2, 4.0 };
+    const names = [_][:0]const u8{ "/tmp/border-w16.png", "/tmp/border-w24.png", "/tmp/border-w32.png", "/tmp/border-w40.png" };
+    render.theme.border = .{ 0.0, 0.533, 0.333, 0.92 };
+    render.theme.border_idle = .{ 0.0, 0.533, 0.333, 0.92 };
+    for (widths, names) |w, path| {
+        kc.border_w = w;
+        const lw = layout.init(1.0);
+        const rw = try render.writeLibraryPng(lw, path, 0, item);
+        std.debug.print("border {d:.1}px -> {s} {d}x{d}\n", .{ w, path, rw.w, rw.h });
+    }
+    kc.border_w = 1.6;
+
+    // THE THEME'S OWN GREEN, REPLACED BY GRANNY'S PURPLE: two inks, nothing else. If the shading moved
+    // when the border moved, the body would not be separate from the colour — this is that proof.
+    render.theme.border = .{ 0.62, 0.30, 0.86, 0.95 };
+    render.theme.border_idle = .{ 0.44, 0.20, 0.66, 0.95 };
+    const lp = layout.init(1.0);
+    const rp = try render.writeLibraryPng(lp, "/tmp/shelf-purple.png", 0, item);
+    std.debug.print("shelf {d}x{d} -> /tmp/shelf-purple.png\n", .{ rp.w, rp.h });
+}

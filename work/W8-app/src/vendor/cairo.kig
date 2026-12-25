@@ -1,0 +1,155 @@
+//! cairo.zig — the small, explicit slice of libcairo this engine uses.
+//!
+//! Zig 0.17-dev has no @cImport, so the ABI is declared by hand. Only the
+//! functions the cabinet renderer calls are here; each signature matches
+//! cairo.h (doubles, cairo_bool_t == int, enums == c_int).
+
+// ONE SHIM, TWO CALLING CONVENTIONS: our own renderer says `@import("c")` and calls `c.cairo_*`
+// flat, while the vendored pill pack says `@import("dm").c`. `c = @This()` lets the same module
+// answer both, so the house keeps ONE explicit cairo slice instead of a translated full header.
+pub const c = @This();
+
+pub const cairo_t = opaque {};
+pub const cairo_path_t = opaque {};
+pub const cairo_surface_t = opaque {};
+pub const cairo_pattern_t = opaque {};
+
+pub const TextExtents = extern struct {
+    x_bearing: f64,
+    y_bearing: f64,
+    width: f64,
+    height: f64,
+    x_advance: f64,
+    y_advance: f64,
+};
+
+pub const FontExtents = extern struct {
+    ascent: f64,
+    descent: f64,
+    height: f64,
+    max_x_advance: f64,
+    max_y_advance: f64,
+};
+
+pub const FORMAT_ARGB32: c_int = 0;
+pub const FORMAT_A8: c_int = 2; // alpha-only: the tattoo mask (the balls, as a stencil)
+pub const FONT_SLANT_NORMAL: c_int = 0;
+pub const FONT_WEIGHT_NORMAL: c_int = 0;
+pub const FONT_WEIGHT_BOLD: c_int = 1;
+pub const LINE_CAP_BUTT: c_int = 0;
+pub const LINE_CAP_ROUND: c_int = 1;
+pub const LINE_JOIN_ROUND: c_int = 1;
+
+pub extern fn cairo_image_surface_create(format: c_int, width: c_int, height: c_int) *cairo_surface_t;
+pub extern fn cairo_image_surface_create_for_data(data: [*c]u8, format: c_int, width: c_int, height: c_int, stride: c_int) *cairo_surface_t;
+pub extern fn cairo_surface_flush(surface: *cairo_surface_t) void;
+pub extern fn cairo_create(target: *cairo_surface_t) *cairo_t;
+pub extern fn cairo_destroy(cr: *cairo_t) void;
+pub extern fn cairo_surface_destroy(surface: *cairo_surface_t) void;
+pub extern fn cairo_surface_write_to_png(surface: *cairo_surface_t, filename: [*:0]const u8) c_int;
+
+pub extern fn cairo_set_source_rgb(cr: *cairo_t, r: f64, g: f64, b: f64) void;
+pub extern fn cairo_set_source_rgba(cr: *cairo_t, r: f64, g: f64, b: f64, a: f64) void;
+pub extern fn cairo_set_source(cr: *cairo_t, pattern: *cairo_pattern_t) void;
+pub extern fn cairo_paint(cr: *cairo_t) void;
+// THE PATH AS A VALUE — needed to fill, then clip-and-shade, then stroke the same outline: cairo_clip
+// consumes the current path, and `save`/`restore` does not save it. copy -> clip -> paint -> append.
+pub extern fn cairo_copy_path(cr: *cairo_t) *cairo_path_t;
+pub extern fn cairo_append_path(cr: *cairo_t, path: *cairo_path_t) void;
+pub extern fn cairo_path_destroy(path: *cairo_path_t) void;
+pub extern fn cairo_paint_with_alpha(cr: *cairo_t, alpha: f64) void;
+
+pub extern fn cairo_new_path(cr: *cairo_t) void;
+pub extern fn cairo_new_sub_path(cr: *cairo_t) void;
+pub extern fn cairo_close_path(cr: *cairo_t) void;
+pub extern fn cairo_rectangle(cr: *cairo_t, x: f64, y: f64, w: f64, h: f64) void;
+pub extern fn cairo_arc(cr: *cairo_t, xc: f64, yc: f64, radius: f64, a1: f64, a2: f64) void;
+pub extern fn cairo_arc_negative(cr: *cairo_t, xc: f64, yc: f64, radius: f64, a1: f64, a2: f64) void;
+pub extern fn cairo_move_to(cr: *cairo_t, x: f64, y: f64) void;
+pub extern fn cairo_line_to(cr: *cairo_t, x: f64, y: f64) void;
+// the cards' own curves (suit marks, crowns): a cubic Bezier, exactly cairo.h's four points
+pub extern fn cairo_curve_to(cr: *cairo_t, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) void;
+pub extern fn cairo_fill(cr: *cairo_t) void;
+pub extern fn cairo_fill_preserve(cr: *cairo_t) void;
+pub extern fn cairo_path_extents(cr: *cairo_t, x1: ?*f64, y1: ?*f64, x2: ?*f64, y2: ?*f64) void;
+pub extern fn cairo_stroke(cr: *cairo_t) void;
+pub extern fn cairo_stroke_preserve(cr: *cairo_t) void;
+pub extern fn cairo_clip(cr: *cairo_t) void;
+
+pub extern fn cairo_save(cr: *cairo_t) void;
+pub extern fn cairo_restore(cr: *cairo_t) void;
+pub extern fn cairo_translate(cr: *cairo_t, tx: f64, ty: f64) void;
+pub extern fn cairo_rotate(cr: *cairo_t, angle: f64) void;
+pub extern fn cairo_scale(cr: *cairo_t, sx: f64, sy: f64) void;
+/// THE CTM, read back. Added 2026-12-22 for the background cache: a cached room must be rendered at
+/// the DEVICE's own scale (then blitted 1:1) or the blit pays the same resample the direct paint did,
+/// which is exactly the cost the cache exists to remove. cairo_matrix_t is six doubles, in this order.
+pub const Matrix = extern struct { xx: f64, yx: f64, xy: f64, yy: f64, x0: f64, y0: f64 };
+pub extern fn cairo_get_matrix(cr: *cairo_t, matrix: *Matrix) void;
+/// 2026-12-23: the reel-scene cache paints into a surface of its own at the GLASS'S OWN transform, so the
+/// copy back is 1:1 device pixels and cannot resample. Setting a whole matrix is how that transform is
+/// replayed without re-deriving translate+scale and hoping the arithmetic agrees to the last bit.
+pub extern fn cairo_set_matrix(cr: *cairo_t, matrix: *const Matrix) void;
+
+pub extern fn cairo_set_line_width(cr: *cairo_t, width: f64) void;
+pub extern fn cairo_set_line_cap(cr: *cairo_t, line_cap: c_int) void;
+pub extern fn cairo_set_line_join(cr: *cairo_t, line_join: c_int) void;
+pub extern fn cairo_set_dash(cr: *cairo_t, dashes: [*]const f64, n: c_int, offset: f64) void;
+
+pub extern fn cairo_select_font_face(cr: *cairo_t, family: [*:0]const u8, slant: c_int, weight: c_int) void;
+pub extern fn cairo_set_font_size(cr: *cairo_t, size: f64) void;
+pub extern fn cairo_show_text(cr: *cairo_t, utf8: [*:0]const u8) void;
+pub extern fn cairo_text_extents(cr: *cairo_t, utf8: [*:0]const u8, extents: *TextExtents) void;
+pub extern fn cairo_font_extents(cr: *cairo_t, extents: *FontExtents) void;
+
+pub extern fn cairo_pattern_create_linear(x0: f64, y0: f64, x1: f64, y1: f64) *cairo_pattern_t;
+/// added 2026-12-14 for the house ball: the offset radial is what makes a disc read as a lit sphere.
+pub extern fn cairo_pattern_create_radial(x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64) *cairo_pattern_t;
+pub extern fn cairo_pattern_add_color_stop_rgba(pattern: *cairo_pattern_t, offset: f64, r: f64, g: f64, b: f64, a: f64) void;
+pub extern fn cairo_pattern_destroy(pattern: *cairo_pattern_t) void;
+pub extern fn cairo_pattern_create_for_surface(surface: *cairo_surface_t) *cairo_pattern_t;
+pub extern fn cairo_pattern_set_filter(pattern: *cairo_pattern_t, filter: c_int) void;
+/// CAIRO_FILTER_NEAREST — a sprite copied 1:1 must not be resampled on the way.
+pub const FILTER_NEAREST: c_int = 3;
+// The bindings were translated as a subset and this one was missing: a surface used as an ALPHA mask,
+// which is how the house emblem is cut out of the button's plastic (kcontrols.paintMarkCut). The
+// signature is libcairo's own, so the ABI is right by definition.
+pub extern fn cairo_mask_surface(cr: *cairo_t, surface: *cairo_surface_t, x: f64, y: f64) void;
+
+// ── THE DRIFT, CLOSED 2026-12-13 ─────────────────────────────────────────────────────────────────
+// The cabinet renderer calls eight functions this file did not declare: the group stack, the sprite
+// blits, the PNG wall and the glyph outline. The vendor COPY in W8-app/src/vendor had grown them, so
+// the copy was ahead of its origin and `cmp` (the vendored-pair proof) would have failed — except the
+// script still cited `.zig` names after the sweep, so the check never ran. Both are fixed here: the
+// origin gains the declarations and the copy is re-cut from the origin, never the other way round.
+pub extern fn cairo_set_source_surface(cr: *cairo_t, surface: *cairo_surface_t, x: f64, y: f64) void;
+pub extern fn cairo_image_surface_create_from_png(filename: [*:0]const u8) *cairo_surface_t;
+
+/// THE EMBEDDED MARK, DECODED FROM MEMORY. The house art is `@embedFile`d (docs/law/mark.md: one
+/// master, one pin), so it must be readable without touching the filesystem — a PNG write-out to a
+/// temp path would be a second artefact to trust and a path the installed binary cannot find.
+/// `cairo_read_func_t`: cairo_status_t (*)(void *closure, unsigned char *data, unsigned int length).
+pub const CAIRO_STATUS_SUCCESS: c_int = 0;
+pub const CAIRO_STATUS_READ_ERROR: c_int = 5;
+
+pub const ReadFunc = ?*const fn (?*anyopaque, [*c]u8, c_uint) callconv(.c) c_int;
+pub extern fn cairo_image_surface_create_from_png_stream(read: ReadFunc, closure: ?*anyopaque) *cairo_surface_t;
+pub extern fn cairo_image_surface_get_width(surface: *cairo_surface_t) c_int;
+pub extern fn cairo_image_surface_get_height(surface: *cairo_surface_t) c_int;
+pub extern fn cairo_surface_status(surface: *cairo_surface_t) c_int;
+pub extern fn cairo_push_group(cr: *cairo_t) void;
+pub extern fn cairo_pop_group_to_source(cr: *cairo_t) void;
+/// THE GLYPH OUTLINE, as a path — what the house's halo strokes before it fills the letter.
+pub extern fn cairo_text_path(cr: *cairo_t, utf8: [*:0]const u8) void;
+
+// ── ADDED 2026-12-23 for the tattoo walk (kcontrols.paintHeroBallsTattoo) ──────────────────────────
+// A surface pattern needs BOTH of these to be placed off-origin, and libcairo defaults a fresh pattern
+// to EXTEND_NONE — which, in this cairo, paints NOTHING at all (silently, no status). The veil sprite
+// has transparent end columns, so PAD is exact and NONE is not just slow, it is blank.
+pub const FILTER_GOOD: c_int = 1; // bilinear: the veil must sample smoothly between pixels
+pub const EXTEND_NONE: c_int = 0;
+pub const EXTEND_REPEAT: c_int = 1;
+pub const EXTEND_REFLECT: c_int = 2;
+pub const EXTEND_PAD: c_int = 3;
+pub extern fn cairo_pattern_set_matrix(pattern: *cairo_pattern_t, matrix: *const Matrix) void;
+pub extern fn cairo_pattern_set_extend(pattern: *cairo_pattern_t, extend: c_int) void;

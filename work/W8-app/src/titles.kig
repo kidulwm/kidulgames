@@ -1,0 +1,498 @@
+//! titles.zig — WHOSE title is this? The per-item retrieval, ported from kmedia's film art matching
+//! (Player.logoByPrefix) because that code already does the one thing that matters: an item's title and
+//! its art are matched to THAT item and never to a neighbour. "XXX movie doesn't show over Bluey for the
+//! kids" is the whole requirement — a wrong title is worse than no title, so every path here either
+//! returns THIS item's art or nothing at all.
+//!
+//! TWO PASSES, in this order:
+//!   1. EXACT NORMALISED MATCH — case, separators and a parenthesised year removed. This is the pass
+//!      that survives the library naming a thing with dots and the art naming it with spaces.
+//!   2. PREFIX MATCH on the ORIGINAL name — "<Title> (<year>)-logo.png" continues with a space, and
+//!      the byte after the prefix must be a separator, so "<Titlex>-logo.png" can never match "<Title>".
+//! If neither pass matches, the answer is null: the house title draws, and no other item's art is
+//! borrowed. Absence is legal; wrongness is not.
+
+const std = @import("std");
+
+/// What a shipped banner can be called, best first. The role suffix is the media layout's own naming, so
+/// one folder of art serves a film, a game or anything else that ships a logo.
+pub const roles = [_][]const u8{ "-logo.png", "-clearart.png", "-banner.png", "-title.png" };
+
+/// Lowercase alphanumerics only, with any parenthesised group (a year, typically) dropped.
+pub fn normKey(buf: []u8, s: []const u8) []const u8 {
+    var n: usize = 0;
+    var depth: usize = 0;
+    for (s) |ch| {
+        if (n == buf.len) break;
+        switch (ch) {
+            '(' => depth += 1,
+            ')' => {
+                if (depth > 0) depth -= 1;
+            },
+            else => {
+                if (depth != 0) continue;
+                if (std.ascii.isAlphanumeric(ch)) {
+                    buf[n] = std.ascii.toLower(ch);
+                    n += 1;
+                }
+            },
+        }
+    }
+    return buf[0..n];
+}
+
+/// Case-insensitive prefix, where the byte after the prefix must be a separator — the rule that stops a
+/// longer sibling's name from matching a shorter item's.
+pub fn prefixEq(name: []const u8, stem: []const u8) bool {
+    if (stem.len == 0 or name.len < stem.len) return false;
+    for (name[0..stem.len], stem) |a, b| {
+        if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
+    }
+    if (name.len == stem.len) return false; // the bare stem is not art
+    return name[stem.len] == ' ' or name[stem.len] == '-';
+}
+
+/// The art file for THIS stem, out of a list of names, or null. Two passes; exact beats prefix.
+pub fn pickFrom(names: []const []const u8, stem: []const u8) ?[]const u8 {
+    var stem_buf: [512]u8 = undefined;
+    const want = normKey(&stem_buf, stem);
+    if (want.len == 0) return null;
+
+    var key_buf: [512]u8 = undefined;
+    for (roles) |role| {
+        for (names) |name| {
+            if (!std.mem.endsWith(u8, name, role)) continue;
+            const base = name[0 .. name.len - role.len];
+            if (std.mem.eql(u8, normKey(&key_buf, base), want)) return name;
+        }
+    }
+    for (roles) |role| {
+        for (names) |name| {
+            if (!std.mem.endsWith(u8, name, role)) continue;
+            if (prefixEq(name[0 .. name.len - role.len], stem)) return name;
+        }
+    }
+    return null;
+}
+
+// ── the folder, through libc: this build's std has no directory API, and a file list is all we need ──
+const DIR = opaque {};
+const dirent = extern struct {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+    d_name: [256]u8,
+};
+extern fn opendir(path: [*:0]const u8) ?*DIR;
+extern fn readdir(d: *DIR) ?*dirent;
+extern fn closedir(d: *DIR) c_int;
+extern fn open(path: [*:0]const u8, flags: c_int, mode: c_int) c_int;
+extern fn read(fd: c_int, buf: [*]u8, n: usize) isize;
+extern fn close(fd: c_int) c_int;
+const O_RDONLY: c_int = 0;
+
+/// The canonical role files, best first: `art/logo.png` and friends, named by ROLE because the folder is
+/// already the item (docs/law/placement.md §7 — art/ is canonical everywhere).
+pub const canonical_roles = [_][]const u8{ "logo", "clearart", "banner", "title", "poster", "fanart" };
+pub const ART_EXTS = [_][]const u8{ "png", "jpg", "jpeg", "webp", "jxl" };
+
+fn extIsArt(name: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const ext = name[dot + 1 ..];
+    for (ART_EXTS) |e| if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    return false;
+}
+
+/// THE ROLE A CALLER WANTS. A poster is not a logo: the banner wants the wordmark, the tile body wants the
+/// cover, and one "any art" lookup hands whichever file happens to sort first to both (docs/law/placement.md).
+pub const Role = enum { logo, poster, clearart, banner, title, fanart };
+
+pub fn roleName(r: Role) []const u8 {
+    return switch (r) {
+        .logo => "logo",
+        .poster => "poster",
+        .clearart => "clearart",
+        .banner => "banner",
+        .title => "title",
+        .fanart => "fanart",
+    };
+}
+
+/// A role-named art file (`logo.png`, `Logo.JPG`) out of a list, or null.
+fn pickCanonical(names: []const []const u8, role: []const u8) ?[]const u8 {
+    for (names) |name| {
+        if (!extIsArt(name)) continue;
+        const dot = std.mem.lastIndexOfScalar(u8, name, '.').?;
+        if (std.ascii.eqlIgnoreCase(name[0..dot], role)) return name;
+    }
+    return null;
+}
+
+fn listNames(d: *DIR, names: [][]const u8) usize {
+    var n: usize = 0;
+    while (readdir(d)) |e| {
+        if (n == names.len) break;
+        const name = std.mem.span(@as([*:0]u8, @ptrCast(&e.d_name)));
+        if (name.len == 0 or name[0] == '.') continue;
+        if (e.d_type == 4) continue; // DT_DIR
+        names[n] = name;
+        n += 1;
+    }
+    return n;
+}
+
+fn joinPath(buf: []u8, a: []const u8, b: []const u8, c: []const u8, d: []const u8) ?[:0]const u8 {
+    const p = std.fmt.bufPrint(buf, "{s}{s}{s}{s}", .{ a, b, c, d }) catch return null;
+    if (p.len + 1 > buf.len) return null;
+    buf[p.len] = 0;
+    return buf[0..p.len :0];
+}
+
+/// The path of this item's art inside `dir`, written into `buf` (sentinel-terminated), or null.
+/// PRECEDENCE: `<dir>/art/<role>` (canonical) first, then `<dir>/<stem>-<role>` (legacy, read-only).
+pub fn findArt(dir_path: []const u8, stem: []const u8, buf: []u8) ?[:0]const u8 {
+    var dz: [1200]u8 = undefined;
+    if (dir_path.len + 1 > dz.len) return null;
+    @memcpy(dz[0..dir_path.len], dir_path);
+    dz[dir_path.len] = 0;
+    var names: [256][]const u8 = undefined;
+
+    // 1. the canonical seat: one file per ROLE in art/
+    var adz: [1400]u8 = undefined;
+    if (dir_path.len + 5 <= adz.len) {
+        @memcpy(adz[0..dir_path.len], dir_path);
+        @memcpy(adz[dir_path.len..][0..4], "/art");
+        adz[dir_path.len + 4] = 0;
+        if (opendir(@ptrCast(&adz))) |ad| {
+            defer _ = closedir(ad);
+            const an = listNames(ad, &names);
+            for (canonical_roles) |role| {
+                if (pickCanonical(names[0..an], role)) |pick|
+                    return joinPath(buf, dir_path, "/art/", pick, "");
+            }
+        }
+    }
+
+    // 2. legacy beside the item, matched to THIS stem and never to a neighbour
+    const d = opendir(@ptrCast(&dz)) orelse return null;
+    defer _ = closedir(d);
+    const n = listNames(d, &names);
+    const pick = pickFrom(names[0..n], stem) orelse return null;
+    return joinPath(buf, dir_path, "/", pick, "");
+}
+
+/// A "nicer text pack": this item's title as its own words, `<stem>-title.txt`, first line. Null if the
+/// item ships none — the house title then draws the item's plain name, and that is legal.
+pub fn packText(dir_path: []const u8, stem: []const u8, buf: []u8) ?[]const u8 {
+    var pbuf: [1400]u8 = undefined;
+    const p = std.fmt.bufPrint(&pbuf, "{s}/{s}-title.txt", .{ dir_path, stem }) catch return null;
+    if (p.len + 1 > pbuf.len) return null;
+    pbuf[p.len] = 0;
+    const fd = open(@ptrCast(&pbuf), O_RDONLY, 0);
+    if (fd < 0) return null;
+    defer _ = close(fd);
+    const got = read(fd, buf.ptr, buf.len);
+    if (got <= 0) return null;
+    const line = std.mem.trim(u8, buf[0..@intCast(got)], " \t\r\n");
+    if (line.len == 0) return null;
+    @memcpy(buf[0..line.len], line);
+    return buf[0..line.len];
+}
+
+// ————— tests: the wrong-item guarantee, first —————
+
+test "an item never wears a neighbour's art — Bluey keeps its own logo, Toy Story never appears" {
+    const names = [_][]const u8{
+        "Bluey-note.txt",
+        "Bluey-cover.png",
+        "Bluey (2018)-logo.png",
+        "Toy Story 4 (2019)-logo.png",
+        "Toy Story 4 (2019)-clearart.png",
+    };
+    try std.testing.expectEqualStrings("Bluey (2018)-logo.png", pickFrom(&names, "Bluey").?);
+    try std.testing.expectEqualStrings("Toy Story 4 (2019)-logo.png", pickFrom(&names, "Toy Story 4").?);
+    // an item with NO art of its own gets NONE — it must never borrow the neighbour's
+    try std.testing.expect(pickFrom(&names, "Paw Patrol") == null);
+    try std.testing.expect(pickFrom(&names, "Bluey S02") == null);
+}
+
+test "the two naming disagreements kmedia hit: dots vs spaces, and a split word" {
+    const names = [_][]const u8{
+        "How to Train Your Dragon 2 (2014)-logo.png",
+        "Back.To.The.Outback (2021)-logo.png",
+        "Bluey Christmas Special (2020)-logo.png",
+    };
+    // the library names it with dots, the art with spaces
+    try std.testing.expectEqualStrings("How to Train Your Dragon 2 (2014)-logo.png", pickFrom(&names, "How.to.Train.Your.Dragon.2").?);
+    // a word the art keeps whole: dropping separators is what finds it, and it must not confuse siblings
+    try std.testing.expectEqualStrings("Back.To.The.Outback (2021)-logo.png", pickFrom(&names, "Back.To.The.Out.back").?);
+    try std.testing.expect(pickFrom(&names, "How to Train Your Dragon 3") == null);
+    // the prefix pass: an item with extras after its name still owns that art, and nothing else does
+    try std.testing.expectEqualStrings("Bluey Christmas Special (2020)-logo.png", pickFrom(&names, "Bluey").?);
+}
+
+test "exact beats prefix, and a longer sibling never steals a shorter title" {
+    const names = [_][]const u8{
+        "Alien (1999)-logo.png",
+        "Alien Resurrection (1997)-logo.png",
+    };
+    try std.testing.expectEqualStrings("Alien (1999)-logo.png", pickFrom(&names, "Alien").?);
+    try std.testing.expectEqualStrings("Alien Resurrection (1997)-logo.png", pickFrom(&names, "Alien Resurrection").?);
+    // "<Alienx>" must not match "<Alien>"
+    try std.testing.expect(pickFrom(&names, "Alienx") == null);
+}
+
+test "the year is not part of the key, and separators are not either" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("bluey", normKey(&b, "Bluey (2018)"));
+    try std.testing.expectEqualStrings("blueys01e01", normKey(&b, "Bluey.S01E01"));
+    try std.testing.expectEqualStrings("toystorey", normKey(&b, "Toy.Stor_ey")); // separators are DROPPED, not spaced
+}
+
+// ── art/ IS CANONICAL (docs/law/placement.md §7) ─────────────────────────────────────────────────────
+test "a role file in art/ is found by ROLE, whatever its extension's case" {
+    const names = [_][]const u8{ "poster.jpg", "Logo.PNG", "banner.webp" };
+    try std.testing.expectEqualStrings("Logo.PNG", pickCanonical(&names, "logo").?);
+    try std.testing.expectEqualStrings("banner.webp", pickCanonical(&names, "banner").?);
+    try std.testing.expect(pickCanonical(&names, "clearart") == null);
+}
+
+test "in art/ only the ROLE names count: a decorated or invented name is not a role" {
+    const names = [_][]const u8{ "bluey.png", "poster-final-v2.jpg", "notes.txt" };
+    try std.testing.expect(pickCanonical(&names, "logo") == null);
+    try std.testing.expect(pickCanonical(&names, "poster") == null); // poster-final-v2 is not poster
+    for (canonical_roles) |role| try std.testing.expect(pickCanonical(&names, role) == null);
+}
+
+test "only art extensions count: a logo.txt in art/ is not a title treatment" {
+    try std.testing.expect(!extIsArt("logo.txt"));
+    try std.testing.expect(extIsArt("logo.jxl"));
+    try std.testing.expect(extIsArt("x.JPEG"));
+}
+
+/// THE ROLE'S OWN FILE, canonical seat first, then the legacy names a Jellyfin/Kodi-shaped folder uses.
+/// `<stem>-poster.png` and `poster.jpg` are the poster; `<stem>-logo.png` and `logo.png` are the logo.
+/// Nothing here returns "some art" — a caller that does not ask for a role gets nothing, and that is the
+/// point: the wall's banner and the wall's tile must not wear the same picture.
+pub fn findArtRole(dir_path: []const u8, stem: []const u8, r: Role, buf: []u8) ?[:0]const u8 {
+    var adz: [1400]u8 = undefined;
+    var names: [256][]const u8 = undefined;
+    if (dir_path.len + 5 <= adz.len) {
+        @memcpy(adz[0..dir_path.len], dir_path);
+        @memcpy(adz[dir_path.len..][0..4], "/art");
+        adz[dir_path.len + 4] = 0;
+        if (opendir(@ptrCast(&adz))) |ad| {
+            defer _ = closedir(ad);
+            const an = listNames(ad, &names);
+            if (pickCanonical(names[0..an], roleName(r))) |pick|
+                return joinPath(buf, dir_path, "/art/", pick, "");
+        }
+    }
+    var dz: [1200]u8 = undefined;
+    if (dir_path.len + 1 > dz.len) return null;
+    @memcpy(dz[0..dir_path.len], dir_path);
+    dz[dir_path.len] = 0;
+    const d = opendir(@ptrCast(&dz)) orelse return null;
+    defer _ = closedir(d);
+    const n = listNames(d, &names);
+    const role = roleName(r);
+    // <stem>-<role>.<ext> first: it names both the item and the role, so neighbours can never collide
+    for (ART_EXTS) |ext| {
+        var want: [320]u8 = undefined;
+        const w = std.fmt.bufPrint(&want, "{s}-{s}.{s}", .{ stem, role, ext }) catch continue;
+        for (names[0..n]) |name| if (asciiEql(name, w)) return joinPath(buf, dir_path, "/", name, "");
+    }
+    // then the bare role name inside the item's own folder: poster.jpg, logo.png, folder-style
+    for (ART_EXTS) |ext| {
+        var want: [320]u8 = undefined;
+        const w = std.fmt.bufPrint(&want, "{s}.{s}", .{ role, ext }) catch continue;
+        for (names[0..n]) |name| if (asciiEql(name, w)) return joinPath(buf, dir_path, "/", name, "");
+    }
+    return null;
+}
+
+fn asciiEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (std.ascii.toLower(x) != std.ascii.toLower(y)) return false;
+    return true;
+}
+
+test "the role picks its own file, and a role it does not ship is nothing" {
+    // THE LISTING, WITHOUT A FILESYSTEM: this is exactly what an art/ folder offers the wall
+    const names = [_][]const u8{ "poster.png", "logo.png", "banner.jpg", "notes.txt" };
+    try std.testing.expectEqualStrings("poster.png", pickCanonical(&names, "poster").?);
+    try std.testing.expectEqualStrings("logo.png", pickCanonical(&names, "logo").?);
+    // a role the item does not ship returns NOTHING — "some art" is the defect findArtRole exists to stop
+    try std.testing.expect(pickCanonical(&names, "clearart") == null);
+    // a near-miss is not a role: poster-final.png is a decorated name, not a poster
+    const decorated = [_][]const u8{"poster-final.png", "bluey-poster.jpg"};
+    try std.testing.expect(pickCanonical(&decorated, "poster") == null);
+    try std.testing.expectEqualStrings("poster", roleName(.poster));
+    try std.testing.expect(asciiEql("Poster.PNG", "poster.png"));
+    try std.testing.expect(!asciiEql("poster.png", "poster.jpg"));
+}
+
+// ── THE CONTRACT ────────────────────────────────────────────────────────────────────────────────────────
+// A shelf is checked BEFORE a byte is written: absence is legal, wrongness is not (docs/law/SHELF.md §2,
+// §4c). These are the rules the wall can prove from a plain directory, and each one names what it refused
+// instead of silently dropping it — a wall that quietly discards the fourth film is a lie the same way a
+// wrong banner is.
+
+pub const Rule = enum {
+    no_folder,
+    two_of_a_role,
+    not_a_role,
+    bare_name,
+};
+
+pub fn ruleId(r: Rule) []const u8 {
+    return switch (r) {
+        .no_folder => "R02",
+        .two_of_a_role => "R03",
+        .not_a_role => "R04",
+        .bare_name => "R05",
+    };
+}
+
+pub fn ruleText(r: Rule) []const u8 {
+    return switch (r) {
+        .no_folder => "the manifest names a folder that is not there",
+        .two_of_a_role => "two files claim one role — the wall asks for a role once and must get one answer",
+        .not_a_role => "a file in art/ names no role, so nothing can ask for it",
+        .bare_name => "a bare name beside the item is not art and will be ignored",
+    };
+}
+
+pub const Finding = struct {
+    rule: Rule,
+    file: [200]u8 = undefined,
+    file_len: usize = 0,
+    refuse: bool, // a refusal stops the item; an advisory is printed and the item stands
+};
+
+pub const Audit = struct { refusals: usize = 0, advisories: usize = 0 };
+
+fn push(out: []Finding, n: *usize, rule: Rule, what: []const u8, refuse: bool) void {
+    if (n.* >= out.len) return;
+    var f = Finding{ .rule = rule, .refuse = refuse };
+    const k = @min(what.len, f.file.len);
+    @memcpy(f.file[0..k], what[0..k]);
+    f.file_len = k;
+    out[n.*] = f;
+    n.* += 1;
+}
+
+/// Which role does this file in `art/` claim? `poster.png` claims poster; `<stem>-poster.jpg` claims poster
+/// for THIS item; anything else claims nothing, and a file that claims nothing has no seat in the house.
+fn roleOfArt(name: []const u8, stem: []const u8) ?Role {
+    if (!extIsArt(name)) return null;
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const base = name[0..dot];
+    for ([_]Role{ .logo, .poster, .clearart, .banner, .title, .fanart }) |r| {
+        if (asciiEql(base, roleName(r))) return r;
+    }
+    // <stem>-role: the legacy Kodi-shaped name, only when it names THIS item
+    for ([_]Role{ .logo, .poster, .clearart, .banner, .title, .fanart }) |r| {
+        const rn = roleName(r);
+        if (base.len > rn.len + 1 and asciiEql(base[base.len - rn.len ..], rn) and base[base.len - rn.len - 1] == '-') {
+            const prefix = base[0 .. base.len - rn.len - 1];
+            if (asciiEql(prefix, stem)) return r;
+        }
+    }
+    return null;
+}
+
+/// Check one item's folder. Two lists so a caller can refuse on one and mention the other.
+pub fn auditArt(dir_path: []const u8, stem: []const u8, out: []Finding) Audit {
+    var n: usize = 0;
+    var a = Audit{};
+    var dz: [1200]u8 = undefined;
+    if (dir_path.len + 1 > dz.len) {
+        push(out, &n, .no_folder, stem, true);
+        a.refusals += 1;
+        return .{ .refusals = 1 };
+    }
+    @memcpy(dz[0..dir_path.len], dir_path);
+    dz[dir_path.len] = 0;
+    const d = opendir(@ptrCast(&dz)) orelse {
+        push(out, &n, .no_folder, stem, true);
+        return .{ .refusals = 1 };
+    };
+    var names: [256][]const u8 = undefined;
+    const n_names = listNames(d, &names);
+    _ = closedir(d);
+
+    // 1. art/ must hold roles, one file per role, and nothing else
+    var adz: [1400]u8 = undefined;
+    if (dir_path.len + 5 <= adz.len) {
+        @memcpy(adz[0..dir_path.len], dir_path);
+        @memcpy(adz[dir_path.len..][0..4], "/art");
+        adz[dir_path.len + 4] = 0;
+        if (opendir(@ptrCast(&adz))) |ad| {
+            var an_names: [256][]const u8 = undefined;
+            const an = listNames(ad, &an_names);
+            _ = closedir(ad);
+            var seen: [6]bool = .{ false, false, false, false, false, false };
+            for (an_names[0..an]) |name| {
+                const r = roleOfArt(name, stem) orelse {
+                    push(out, &n, .not_a_role, name, true);
+                    a.refusals += 1;
+                    continue;
+                };
+                const idx = @intFromEnum(r);
+                if (seen[idx]) {
+                    push(out, &n, .two_of_a_role, name, true);
+                    a.refusals += 1;
+                    continue;
+                }
+                seen[idx] = true;
+            }
+        }
+    }
+
+    // 2. a bare `<stem>.png` beside the item is not art (it is ignored, and saying so saves an hour)
+    for (names[0..n_names]) |name| {
+        if (!extIsArt(name)) continue;
+        const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse continue;
+        if (asciiEql(name[0..dot], stem)) {
+            push(out, &n, .bare_name, name, false);
+            a.advisories += 1;
+        }
+    }
+    return a;
+}
+
+test "the contract refuses a second poster and a nameless file, and only ADVISES on a bare name" {
+    // committed fixtures, read relative to THIS tree. The suite runs from work/W8-app (run.sh
+    // cds there); a repo-root path made every audit return .no_folder and the test failed on a
+    // path, not on a rule — a red herring dressed as a contract violation.
+    const root = "testdata/contract";
+    var f: [8]Finding = undefined;
+
+    const two = auditArt(root ++ "/two-posters/bluey", "bluey", &f);
+    try std.testing.expectEqual(@as(usize, 1), two.refusals);
+    try std.testing.expectEqual(Rule.two_of_a_role, f[0].rule);
+    try std.testing.expectEqualStrings("R03", ruleId(f[0].rule));
+
+    var g: [8]Finding = undefined;
+    const nameless = auditArt(root ++ "/not-a-role/bluey", "bluey", &g);
+    try std.testing.expectEqual(@as(usize, 1), nameless.refusals);
+    try std.testing.expectEqual(Rule.not_a_role, g[0].rule);
+
+    var h: [8]Finding = undefined;
+    const bare = auditArt(root ++ "/bare-name/bluey", "bluey", &h);
+    try std.testing.expectEqual(@as(usize, 0), bare.refusals);
+    try std.testing.expectEqual(@as(usize, 1), bare.advisories);
+    try std.testing.expectEqual(Rule.bare_name, h[0].rule);
+
+    var k: [8]Finding = undefined;
+    const ghost = auditArt(root ++ "/no-folder/ghost", "ghost", &k);
+    try std.testing.expectEqual(@as(usize, 1), ghost.refusals);
+    try std.testing.expectEqual(Rule.no_folder, k[0].rule);
+
+    var m: [8]Finding = undefined;
+    const good = auditArt(root ++ "/good/bluey", "bluey", &m);
+    try std.testing.expectEqual(@as(usize, 0), good.refusals);
+    try std.testing.expectEqual(@as(usize, 0), good.advisories);
+}

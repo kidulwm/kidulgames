@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The vendored house pack, built the way the house builds it.
+//!
+//! pill_skin.zig is byte-identical to KidulWM/src/ui/pill_skin.zig (same
+//! sha256, recorded in lib/README.md). It imports "dm" exactly as the
+//! compositor does, so this build must supply that module or the bytes change.
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    // THE KIG LAW (docs/law/KIG.md): the Kidul toolchain, and nothing else.
+    if (!@hasDecl(std, "k")) @panic("build refused: not Kig (see docs/law/KIG.md)");
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const c_tc = b.addTranslateC(.{
+        .root_source_file = b.path("cairo.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const c_bindings = c_tc.createModule();
+
+    const c_mod = b.createModule(.{
+        .root_source_file = b.path("c.kig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "c_bindings", .module = c_bindings }},
+    });
+
+    const dm_mod = b.createModule(.{
+        .root_source_file = b.path("dm.kig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = c_mod }},
+    });
+    dm_mod.linkSystemLibrary("cairo", .{});
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("probe.kig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "dm", .module = dm_mod }},
+    });
+    exe_mod.linkSystemLibrary("cairo", .{});
+
+    const exe = b.addExecutable(.{ .name = "pack-probe", .root_module = exe_mod });
+    b.installArtifact(exe);
+
+    const run = b.addRunArtifact(exe);
+    b.step("run", "Print the house pills pack as this repo reads it").dependOn(&run.step);
+}

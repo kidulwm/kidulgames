@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! wl/c.kig — the translated Wayland client surface, imported as module `wl`.
+pub const c = @import("c_translated");

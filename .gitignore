@@ -1,0 +1,5 @@
+.kig-cache/
+kig-out/
+zig-out/
+*.argb
+*.log

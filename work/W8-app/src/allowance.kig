@@ -1,0 +1,173 @@
+//! allowance.zig — the FREE side's calendar and its ceiling (W20-KGAMES).
+//!
+//! The law (Barticus, 2026-12-11): "Daily allowance: 144,000 tokens is the ceiling, divided by the
+//! seven days — 20,571 a day, three left over. Free play is topped up to that, and never past it."
+//!
+//! Read as the only reading that uses both numbers:
+//!   * 144,000 is a HARD CEILING. No balance can ever sit above it.
+//!   * +20,571 is credited per CIVIL DAY that passes, however many days passed — the credit is
+//!     itself capped by the ceiling, so a month away is worth exactly one ceiling, not thirty days.
+//!   * A machine that has never been played boots with one ceiling in hand (a week's play, and three
+//!     tokens more than seven days can ever accrue: 7 x 20,571 = 143,997).
+//!   * The clock only ever moves forward. A backdated day grants NOTHING and says so.
+//!
+//! What is absent, not disabled: there is no purchase, no top-up-by-money, no gift, no network and
+//! no second source of tokens. This file cannot mint from anything except the passage of a day.
+//!
+//! The calendar is the caller's: a civil day number is (unix + utc_offset) / 86,400. W4/kcoin owns
+//! DST and local midnight; this module only does the arithmetic it is handed.
+
+const std = @import("std");
+
+/// A week of play, and the ceiling no balance may pass.
+pub const ceiling: u64 = 144_000;
+/// One day's credit. Seven of them leave three tokens unspent (143,997).
+pub const per_day: u64 = 20_571;
+/// The three tokens a fresh machine starts ahead of a week's accrual.
+pub const welcome_extra: u64 = ceiling - 7 * per_day;
+
+pub const Error = error{
+    /// The stated day is later than today: refuse, credit nothing, keep the balance.
+    ClockWentBackwards,
+    /// A stored balance can never be above the ceiling; refuse rather than silently trim.
+    BalanceAboveCeiling,
+};
+
+pub const Grant = struct {
+    credited: u64,
+    balance: u64,
+    day: u32,
+    /// True when the ceiling, not the elapsed days, is what limited the credit.
+    capped: bool,
+    /// True when this was a first boot (no prior day).
+    first: bool,
+};
+
+/// Civil day number in the caller's local calendar. Floor division, so instants before the epoch
+/// still land on a whole day instead of folding to zero.
+pub fn civilDay(unix: i64, utc_offset_s: i32) u32 {
+    const shifted: i64 = unix + @as(i64, utc_offset_s);
+    const d: i64 = @divFloor(shifted, 86_400);
+    if (d < 0) return 0;
+    if (d > std.math.maxInt(u32)) return std.math.maxInt(u32);
+    return @intCast(d);
+}
+
+/// The whole free-side mint: last seen day + balance in, today's grant out.
+pub fn boot(last_day: ?u32, balance_in: u64, today: u32) Error!Grant {
+    if (balance_in > ceiling) return Error.BalanceAboveCeiling;
+
+    if (last_day == null) {
+        return .{
+            .credited = ceiling - balance_in,
+            .balance = ceiling,
+            .day = today,
+            .capped = false,
+            .first = true,
+        };
+    }
+
+    const last = last_day.?;
+    if (today < last) return Error.ClockWentBackwards;
+
+    const days: u64 = @as(u64, today - last);
+    if (days == 0) {
+        return .{ .credited = 0, .balance = balance_in, .day = today, .capped = false, .first = false };
+    }
+
+    const room = ceiling - balance_in;
+    const earned = std.math.mul(u64, days, per_day) catch ceiling;
+    const credited = @min(earned, room);
+    return .{
+        .credited = credited,
+        .balance = balance_in + credited,
+        .day = today,
+        .capped = credited < earned,
+        .first = false,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// tests — the law above, one assertion per clause
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "the ceiling is a week and three tokens" {
+    try testing.expectEqual(@as(u64, 143_997), 7 * per_day);
+    try testing.expectEqual(@as(u64, 3), welcome_extra);
+    try testing.expectEqual(@as(u64, 144_000), ceiling);
+}
+
+test "a fresh machine boots with one ceiling" {
+    const g = try boot(null, 0, 20_650);
+    try testing.expectEqual(@as(u64, 144_000), g.credited);
+    try testing.expectEqual(@as(u64, 144_000), g.balance);
+    try testing.expect(g.first);
+}
+
+test "one day of play is repaid by one day's allowance, never more" {
+    // played the ceiling down by 50,000 yesterday
+    const g = try boot(20_650, 94_000, 20_651);
+    try testing.expectEqual(@as(u64, 20_571), g.credited);
+    try testing.expectEqual(@as(u64, 114_571), g.balance);
+    try testing.expect(!g.capped);
+}
+
+test "seven days away is worth a ceiling, not seven allowances" {
+    const g = try boot(20_650, 10_000, 20_657);
+    try testing.expectEqual(@as(u64, 134_000), g.credited); // room to the ceiling, not 143,997
+    try testing.expectEqual(ceiling, g.balance);
+    try testing.expect(g.capped);
+}
+
+test "a month away is still exactly one ceiling" {
+    const g = try boot(20_500, 0, 20_530);
+    try testing.expectEqual(ceiling, g.balance);
+    try testing.expectEqual(@as(u64, 144_000), g.credited);
+    try testing.expect(g.capped);
+}
+
+test "a balance already at the ceiling is never topped past it" {
+    const g = try boot(20_650, ceiling, 20_651);
+    try testing.expectEqual(@as(u64, 0), g.credited);
+    try testing.expectEqual(ceiling, g.balance);
+}
+
+test "two boots in one civil day grant once" {
+    const a = try boot(20_650, 100_000, 20_651);
+    const b = try boot(a.day, a.balance, 20_651);
+    try testing.expectEqual(@as(u64, 0), b.credited);
+    try testing.expectEqual(a.balance, b.balance);
+}
+
+test "a clock that goes backwards grants nothing and says so" {
+    try testing.expectError(Error.ClockWentBackwards, boot(20_651, 50_000, 20_650));
+}
+
+test "a stored balance above the ceiling is refused, not trimmed" {
+    try testing.expectError(Error.BalanceAboveCeiling, boot(20_650, ceiling + 1, 20_651));
+}
+
+test "a hundred days cannot beat the ceiling" {
+    var bal: u64 = 0;
+    var day: u32 = 20_000;
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        const g = try boot(day, bal, day + 1);
+        try testing.expect(g.balance <= ceiling);
+        bal = g.balance;
+        day = g.day;
+        bal = 0; // burn it all every day, the worst case for the house and the best for the player
+    }
+}
+
+test "civil day is floor division, in the caller's offset" {
+    // 2026-12-12T00:00:00Z is 20_729 days after the epoch
+    const midnight_utc: i64 = 20_729 * 86_400;
+    try testing.expectEqual(@as(u32, 20_729), civilDay(midnight_utc, 0));
+    try testing.expectEqual(@as(u32, 20_728), civilDay(midnight_utc - 1, 0)); // one second before
+    try testing.expectEqual(@as(u32, 20_729), civilDay(midnight_utc + 10 * 3600, 36000)); // AEST +10
+    // 23:00 UTC on day N is already day N+1 in Brisbane
+    try testing.expectEqual(@as(u32, 20_730), civilDay(midnight_utc + 23 * 3600, 36_000));
+}

@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! present.kig — THE PRESENTER.
+//!
+//! One Wayland surface, two shm buffers, one clock, and nothing else. It knows how to be a window;
+//! it knows nothing about slots, cards, racks, files or pills. The app hands it three callbacks and
+//! gets a window that is always on the glass.
+//!
+//!     draw(ctx, data, stride, w, h)   paint one frame of pixels  (ARGB8888, top-down)
+//!     key(ctx, keysym)                a key went down             -> true = redraw
+//!     tick(ctx, dt_ms)                time passed                 -> true = keep animating
+//!     done(ctx)                       should the window close?    -> true = close
+//!
+//! The seam is the PIXEL BUFFER, not a cairo handle: the presenter owns the wl_shm memory, the app
+//! owns the drawing. That is why this file imports no cairo and can serve the cabinet (whose cairo
+//! lives in a hand-written slice), kfiles (translated headers) and kgames at once.
+//!
+//! Proven shape: kfiles/src/Wayland.kig (wl_shm + xdg-shell + xkb, double buffered, frame-locked).
+//! Dropped from that copy for the glass: cursor images, xdg-activation, pointer motion. Pointer input
+//! is not implemented in any cabinet yet and a dead listener is a claim nobody tested.
+
+const std = @import("std");
+const c = @import("wl").c;
+
+pub const Hooks = struct {
+    ctx: *anyopaque,
+    draw: *const fn (ctx: *anyopaque, data: [*]u8, stride: i32, w: i32, h: i32) void,
+    key: *const fn (ctx: *anyopaque, keysym: u32) bool,
+    tick: *const fn (ctx: *anyopaque, dt_ms: u32) bool,
+    done: *const fn (ctx: *anyopaque) bool,
+    title: [:0]const u8 = "KidulGames",
+    app_id: [:0]const u8 = "com.kidulworks.kgames",
+    width: i32 = 1280,
+    height: i32 = 800,
+};
+
+pub const Presenter = struct {
+    alloc: std.mem.Allocator,
+    hooks: Hooks,
+
+    display: ?*c.struct_wl_display,
+    registry: ?*c.struct_wl_registry,
+    compositor: ?*c.struct_wl_compositor,
+    xdg_wm_base: ?*c.struct_xdg_wm_base,
+    shm: ?*c.struct_wl_shm,
+    seat: ?*c.struct_wl_seat,
+    keyboard: ?*c.struct_wl_keyboard,
+
+    surface: ?*c.struct_wl_surface,
+    xdg_surface: ?*c.struct_xdg_surface,
+    xdg_toplevel: ?*c.struct_xdg_toplevel,
+
+    width: i32,
+    height: i32,
+    pending_width: i32,
+    pending_height: i32,
+    configured: bool,
+    closed: bool,
+    frames: u64,
+    last_ms: i64,
+
+    frame_callback: ?*c.struct_wl_callback,
+    frame_pending: bool,
+    frame_pending_since: i64,
+    animating: bool,
+    need_redraw: bool,
+
+    shm_pool: ?*c.struct_wl_shm_pool,
+    shm_data: ?*anyopaque,
+    shm_size: i32,
+    buffer_size: i32,
+    buffers: [2]?*c.struct_wl_buffer,
+    buffer_released: [2]bool,
+    committed_buffer: u1,
+
+    xkb_ctx: ?*c.struct_xkb_context,
+    xkb_keymap: ?*c.struct_xkb_keymap,
+    xkb_state: ?*c.struct_xkb_state,
+
+    const Self = @This();
+
+    pub fn open(alloc: std.mem.Allocator, hooks: Hooks) !*Self {
+        const p = try alloc.create(Self);
+        p.* = .{
+            .alloc = alloc,
+            .hooks = hooks,
+            .display = null,
+            .registry = null,
+            .compositor = null,
+            .xdg_wm_base = null,
+            .shm = null,
+            .seat = null,
+            .keyboard = null,
+            .surface = null,
+            .xdg_surface = null,
+            .xdg_toplevel = null,
+            .width = hooks.width,
+            .height = hooks.height,
+            .pending_width = 0,
+            .pending_height = 0,
+            .configured = false,
+            .closed = false,
+            .frames = 0,
+            .last_ms = nowMs(),
+            .frame_callback = null,
+            .frame_pending = false,
+            .frame_pending_since = 0,
+            .animating = false,
+            .need_redraw = true,
+            .shm_pool = null,
+            .shm_data = null,
+            .shm_size = 0,
+            .buffer_size = 0,
+            .buffers = .{ null, null },
+            .buffer_released = .{ true, true },
+            .committed_buffer = 0,
+            .xkb_ctx = null,
+            .xkb_keymap = null,
+            .xkb_state = null,
+        };
+
+        p.display = c.wl_display_connect(null);
+        if (p.display == null) return error.NoCompositor;
+
+        p.registry = c.wl_display_get_registry(p.display.?);
+        if (p.registry == null) return error.NoRegistry;
+        _ = c.wl_registry_add_listener(p.registry, &registry_listener, p);
+        _ = c.wl_display_roundtrip(p.display.?);
+
+        if (p.compositor == null or p.xdg_wm_base == null or p.shm == null) return error.MissingGlobals;
+
+        p.surface = c.wl_compositor_create_surface(p.compositor.?);
+        if (p.surface == null) return error.NoSurface;
+
+        p.xdg_surface = c.xdg_wm_base_get_xdg_surface(p.xdg_wm_base.?, p.surface.?);
+        if (p.xdg_surface == null) return error.NoXdgSurface;
+        _ = c.xdg_surface_add_listener(p.xdg_surface, &xdg_surface_listener, p);
+
+        p.xdg_toplevel = c.xdg_surface_get_toplevel(p.xdg_surface.?);
+        if (p.xdg_toplevel == null) return error.NoToplevel;
+        _ = c.xdg_toplevel_add_listener(p.xdg_toplevel, &xdg_toplevel_listener, p);
+        c.xdg_toplevel_set_title(p.xdg_toplevel.?, p.hooks.title.ptr);
+        c.xdg_toplevel_set_app_id(p.xdg_toplevel.?, p.hooks.app_id.ptr);
+
+        c.wl_surface_commit(p.surface.?);
+        _ = c.wl_display_roundtrip(p.display.?);
+
+        if (p.seat) |seat| {
+            p.keyboard = c.wl_seat_get_keyboard(seat);
+            if (p.keyboard) |kbd| _ = c.wl_keyboard_add_listener(kbd, &keyboard_listener, p);
+        }
+
+        p.xkb_ctx = c.xkb_context_new(0);
+        if (p.xkb_ctx) |ctx| {
+            p.xkb_keymap = c.xkb_keymap_new_from_names(ctx, null, c.XKB_KEYMAP_COMPILE_NO_FLAGS);
+            if (p.xkb_keymap) |km| p.xkb_state = c.xkb_state_new(km);
+        }
+
+        _ = c.wl_display_roundtrip(p.display.?);
+        return p;
+    }
+
+    pub fn destroy(p: *Self) void {
+        if (p.frame_callback) |cb| c.wl_callback_destroy(cb);
+        for (p.buffers) |b| {
+            if (b) |buf| c.wl_buffer_destroy(buf);
+        }
+        if (p.shm_pool) |pool| {
+            if (p.shm_data) |d| _ = std.os.linux.munmap(@alignCast(@ptrCast(d)), @intCast(p.shm_size));
+            c.wl_shm_pool_destroy(pool);
+        }
+        if (p.keyboard) |k| c.wl_keyboard_destroy(k);
+        if (p.xkb_state) |s| c.xkb_state_unref(s);
+        if (p.xkb_keymap) |km| c.xkb_keymap_unref(km);
+        if (p.xkb_ctx) |ctx| c.xkb_context_unref(ctx);
+        if (p.xdg_toplevel) |t| c.xdg_toplevel_destroy(t);
+        if (p.xdg_surface) |s| c.xdg_surface_destroy(s);
+        if (p.surface) |s| c.wl_surface_destroy(s);
+        if (p.display) |d| c.wl_display_disconnect(d);
+        p.alloc.destroy(p);
+    }
+
+    /// THE LOOP. Poll the socket, tick the clock, draw when the frame is free.
+    pub fn run(p: *Self) !void {
+        const d = p.display orelse return error.NoDisplay;
+        while (!p.closed) {
+            _ = c.wl_display_flush(d);
+            _ = c.wl_display_dispatch_pending(d);
+
+            if (p.configured) {
+                p.configured = false;
+                p.need_redraw = true;
+                p.frame_pending = false;
+                if (p.frame_callback) |cb| {
+                    c.wl_callback_destroy(cb);
+                    p.frame_callback = null;
+                }
+            }
+
+            const now = nowMs();
+            var dt = now - p.last_ms;
+            if (dt < 0) dt = 0;
+            if (dt > 250) dt = 250;
+            p.last_ms = now;
+
+            // A FRAME CALLBACK IS AN OPTIMISATION, NOT A LOCK. KidulWM does not always answer
+            // wl_surface.frame (it drove one frame, released the buffer, and stayed quiet), so a
+            // presenter that waits forever for the done event draws exactly one frame and hangs.
+            // After 40 ms the callback is dropped and the next frame goes out anyway.
+            if (p.frame_pending and now - p.frame_pending_since > 40) {
+                if (p.frame_callback) |cb| c.wl_callback_destroy(cb);
+                p.frame_callback = null;
+                p.frame_pending = false;
+                if (p.animating) p.need_redraw = true;
+            }
+
+            const animating = p.hooks.tick(p.hooks.ctx, @intCast(dt));
+            p.animating = animating;
+            if (animating) p.need_redraw = true;
+            if (p.hooks.done(p.hooks.ctx)) p.closed = true;
+
+            if (p.need_redraw and !p.frame_pending) {
+                _ = p.render();
+                p.need_redraw = false;
+            }
+
+            if (p.closed) break;
+
+            while (c.wl_display_prepare_read(d) != 0) {
+                _ = c.wl_display_dispatch_pending(d);
+            }
+
+            const wl_fd = c.wl_display_get_fd(d);
+            var fds = [1]c.pollfd{c.pollfd{ .fd = wl_fd, .events = c.POLLIN, .revents = 0 }};
+            const rc = c.poll(&fds, 1, 8);
+            if (rc < 0) {
+                c.wl_display_cancel_read(d);
+                return error.PollFailed;
+            }
+
+            if ((fds[0].revents & c.POLLIN) != 0) {
+                _ = c.wl_display_read_events(d);
+            } else {
+                c.wl_display_cancel_read(d);
+            }
+        }
+    }
+
+    fn allocateBuffers(p: *Self) !void {
+        const stride = p.width * 4;
+        const size = stride * p.height;
+        if (size <= 0) return error.BadSize;
+        if (p.buffer_size == size) return;
+
+        for (p.buffers, 0..) |b, i| {
+            if (b) |buf| c.wl_buffer_destroy(buf);
+            p.buffers[i] = null;
+        }
+        if (p.shm_pool) |pool| {
+            if (p.shm_data) |dd| _ = std.os.linux.munmap(@alignCast(@ptrCast(dd)), @intCast(p.shm_size));
+            c.wl_shm_pool_destroy(pool);
+        }
+        p.shm_pool = null;
+        p.shm_data = null;
+        p.shm_size = 0;
+
+        const fd = memfd_create("kgames-shm", 0);
+        if (fd < 0) return error.ShmOpenFailed;
+        defer _ = std.c.close(fd);
+
+        if (std.c.ftruncate(fd, @intCast(size * 2)) < 0) return error.ShmTruncateFailed;
+
+        const prot = std.os.linux.PROT{ .READ = true, .WRITE = true };
+        const flags = std.os.linux.MAP{ .TYPE = .SHARED };
+        const data = std.c.mmap(null, @intCast(size * 2), prot, flags, fd, 0);
+        if (@intFromPtr(data) == @as(usize, @bitCast(@as(isize, -1)))) return error.ShmMmapFailed;
+
+        p.shm_pool = c.wl_shm_create_pool(p.shm.?, fd, size * 2);
+        if (p.shm_pool == null) return error.ShmPoolFailed;
+        p.shm_data = data;
+        p.shm_size = size * 2;
+        p.buffer_size = size;
+
+        for (p.buffers, 0..) |_, i| {
+            const offset = @as(i32, @intCast(i)) * size;
+            p.buffers[i] = c.wl_shm_pool_create_buffer(p.shm_pool.?, offset, p.width, p.height, stride, c.WL_SHM_FORMAT_ARGB8888);
+            if (p.buffers[i] == null) return error.BufferCreateFailed;
+            _ = c.wl_buffer_add_listener(p.buffers[i].?, &buffer_listener, p);
+            p.buffer_released[i] = true;
+        }
+    }
+
+    /// Paint into the free buffer, commit it, ask for the next frame. Returns false when both
+    /// buffers are still in flight (the compositor is behind us, so there is nothing to do).
+    pub fn render(p: *Self) bool {
+        p.allocateBuffers() catch return false;
+
+        const back: u1 = 1 - p.committed_buffer;
+        if (!p.buffer_released[back]) return false;
+        p.buffer_released[back] = false;
+
+        const stride = p.width * 4;
+        var base = @as([*]u8, @ptrCast(p.shm_data));
+        base += @as(usize, @intCast(@as(i32, @intCast(back)) * p.buffer_size));
+        p.hooks.draw(p.hooks.ctx, base, stride, p.width, p.height);
+
+        c.wl_surface_attach(p.surface.?, p.buffers[back].?, 0, 0);
+        c.wl_surface_damage_buffer(p.surface.?, 0, 0, p.width, p.height);
+        c.wl_surface_commit(p.surface.?);
+        _ = c.wl_display_flush(p.display.?);
+
+        p.committed_buffer = back;
+        p.frames += 1;
+
+        p.frame_callback = c.wl_surface_frame(p.surface.?);
+        _ = c.wl_callback_add_listener(p.frame_callback.?, &frame_listener, p);
+        p.frame_pending = true;
+        p.frame_pending_since = nowMs();
+        return true;
+    }
+
+    extern "c" fn memfd_create(name: [*:0]const u8, flags: c_uint) c_int;
+
+    fn bufferRelease(wptr: ?*anyopaque, buffer: ?*c.struct_wl_buffer) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        for (p.buffers, 0..) |b, i| {
+            if (b == buffer) {
+                p.buffer_released[i] = true;
+                break;
+            }
+        }
+    }
+
+    fn xdgWmBasePing(_: ?*anyopaque, base: ?*c.struct_xdg_wm_base, serial: u32) callconv(.c) void {
+        c.xdg_wm_base_pong(base.?, serial);
+    }
+
+    fn xdgSurfaceConfigure(wptr: ?*anyopaque, surf: ?*c.struct_xdg_surface, serial: u32) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        if (p.pending_width > 0 and p.pending_height > 0) {
+            p.width = p.pending_width;
+            p.height = p.pending_height;
+        }
+        c.xdg_surface_ack_configure(surf.?, serial);
+        p.configured = true;
+        p.need_redraw = true;
+    }
+
+    fn xdgToplevelConfigure(wptr: ?*anyopaque, _: ?*c.struct_xdg_toplevel, width: i32, height: i32, _: ?*c.struct_wl_array) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        // 0 means "your preferred size": keep the previous pending value so the configure is not lost.
+        if (width > 0) p.pending_width = width;
+        if (height > 0) p.pending_height = height;
+    }
+
+    fn xdgToplevelClose(wptr: ?*anyopaque, _: ?*c.struct_xdg_toplevel) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        p.closed = true;
+    }
+
+    fn keyboardKeymap(wptr: ?*anyopaque, _: ?*c.struct_wl_keyboard, format: u32, fd: i32, size: u32) callconv(.c) void {
+        if (format != c.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+            _ = std.c.close(fd);
+            return;
+        }
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        const map = std.c.mmap(null, size, std.os.linux.PROT{ .READ = true }, std.os.linux.MAP{ .TYPE = .PRIVATE }, fd, 0);
+        _ = std.c.close(fd);
+        if (@intFromPtr(map) == @as(usize, @bitCast(@as(isize, -1)))) return;
+        defer _ = std.os.linux.munmap(@alignCast(@ptrCast(map)), size);
+        if (p.xkb_keymap) |km| c.xkb_keymap_unref(km);
+        if (p.xkb_state) |s| c.xkb_state_unref(s);
+        p.xkb_keymap = c.xkb_keymap_new_from_buffer(p.xkb_ctx.?, @ptrCast(map), size, c.XKB_KEYMAP_FORMAT_TEXT_V1, c.XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (p.xkb_keymap) |km| p.xkb_state = c.xkb_state_new(km);
+    }
+
+    fn keyboardEnter(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, _: ?*c.struct_wl_surface, _: ?*c.struct_wl_array) callconv(.c) void {}
+
+    fn keyboardLeave(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, _: ?*c.struct_wl_surface) callconv(.c) void {}
+
+    fn keyboardKey(wptr: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, _: u32, key: u32, state: u32) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        if (state != c.WL_KEYBOARD_KEY_STATE_PRESSED) return;
+        const ks = p.xkb_state orelse return;
+        // +8 is the evdev->XKB keycode offset the protocol requires.
+        const keysym = c.xkb_state_key_get_one_sym(ks, key + 8);
+        if (p.hooks.key(p.hooks.ctx, @intCast(keysym))) {
+            p.need_redraw = true;
+            p.frame_pending = false;
+            if (p.frame_callback) |cb| {
+                c.wl_callback_destroy(cb);
+                p.frame_callback = null;
+            }
+        }
+    }
+
+    fn keyboardModifiers(wptr: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, dep: u32, latch: u32, lock: u32, group: u32) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        if (p.xkb_state) |s| _ = c.xkb_state_update_mask(s, dep, latch, lock, 0, 0, group);
+    }
+
+    fn keyboardRepeatInfo(_: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: i32, _: i32) callconv(.c) void {}
+
+    fn frameDone(wptr: ?*anyopaque, cb: ?*c.struct_wl_callback, _: u32) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        c.wl_callback_destroy(cb.?);
+        if (p.frame_callback == cb) p.frame_callback = null;
+        p.frame_pending = false;
+        p.need_redraw = true;
+    }
+
+    fn registryGlobal(wptr: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32, interface: [*c]const u8, version: u32) callconv(.c) void {
+        const p: *Self = @ptrCast(@alignCast(wptr.?));
+        const iface = std.mem.span(interface);
+        if (std.mem.eql(u8, iface, "wl_compositor")) {
+            p.compositor = @ptrCast(c.wl_registry_bind(p.registry.?, name, &c.wl_compositor_interface, @min(4, version)));
+        } else if (std.mem.eql(u8, iface, "xdg_wm_base")) {
+            p.xdg_wm_base = @ptrCast(c.wl_registry_bind(p.registry.?, name, &c.xdg_wm_base_interface, @min(2, version)));
+            _ = c.xdg_wm_base_add_listener(p.xdg_wm_base, &xdg_wm_base_listener, p);
+        } else if (std.mem.eql(u8, iface, "wl_shm")) {
+            p.shm = @ptrCast(c.wl_registry_bind(p.registry.?, name, &c.wl_shm_interface, @min(1, version)));
+        } else if (std.mem.eql(u8, iface, "wl_seat")) {
+            p.seat = @ptrCast(c.wl_registry_bind(p.registry.?, name, &c.wl_seat_interface, @min(5, version)));
+        }
+    }
+
+    fn registryRemove(_: ?*anyopaque, _: ?*c.struct_wl_registry, _: u32) callconv(.c) void {}
+
+    const xdg_wm_base_listener = c.struct_xdg_wm_base_listener{
+        .ping = xdgWmBasePing,
+    };
+    const xdg_surface_listener = c.struct_xdg_surface_listener{
+        .configure = xdgSurfaceConfigure,
+    };
+    const xdg_toplevel_listener = c.struct_xdg_toplevel_listener{
+        .configure = xdgToplevelConfigure,
+        .close = xdgToplevelClose,
+    };
+    const buffer_listener = c.struct_wl_buffer_listener{
+        .release = bufferRelease,
+    };
+    const frame_listener = c.struct_wl_callback_listener{
+        .done = frameDone,
+    };
+    const keyboard_listener = c.struct_wl_keyboard_listener{
+        .keymap = keyboardKeymap,
+        .enter = keyboardEnter,
+        .leave = keyboardLeave,
+        .key = keyboardKey,
+        .modifiers = keyboardModifiers,
+        .repeat_info = keyboardRepeatInfo,
+    };
+    const registry_listener = c.struct_wl_registry_listener{
+        .global = registryGlobal,
+        .global_remove = registryRemove,
+    };
+};
+
+pub fn nowMs() i64 {
+    var ts: c.struct_timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+    return @as(i64, ts.tv_sec) * 1000 + @divTrunc(@as(i64, ts.tv_nsec), 1_000_000);
+}

@@ -1,0 +1,541 @@
+//! CARD ART — the gold, the gradient, and the rank's own ornament.
+//!
+//! HIS RULING (Barticus, 2026-12-19), which reversed the first build:
+//!   "the ones before were better & 'the letter to have the gradient & borders' NOT the cards -> the
+//!    cards should be transparent & only the artwork showing 'with the color of the letter or number in
+//!    the gradient' & a really fancy border 'like 3D real gold looking borders' & or crowns on the K &
+//!    armour for the jack, tiara for the Q".
+//!
+//! So the card has NO body — no plate, no tint, no frame. It is transparent, and what stands in the cell
+//! is ART: the rank as a gradient-filled letter inside a moulded gold rim, with its royal ornament above.
+//! The colour still carries the reading (§8's hue law) — it just lives in the letterform now, not in a
+//! rectangle round it.
+//!
+//! The gold is not a colour, it is a LIGHT: four stops lit from the top-left, the same direction the
+//! house's glass and pills take their light from. A flat #C9A227 letter with an outline reads as a sticker;
+//! a gradient rim with a bright inner edge and a dark foot reads as a moulding. Order matters and is fixed:
+//! shadow → foot → bevel → lit edge → face, widest first, so the fill lands last and stays the brightest.
+
+const std = @import("std");
+const c = @import("c");
+
+// The metal. Not one gold: a highlight you only see on the top-left of a bevel, the body, and a foot deep
+// enough to be a shadow rather than a darker yellow.
+pub const gold_hi = [4]f64{ 1.00, 0.98, 0.86, 1.0 };
+pub const gold_lit = [4]f64{ 0.99, 0.87, 0.52, 1.0 };
+pub const gold_mid = [4]f64{ 0.90, 0.70, 0.26, 1.0 };
+pub const gold_deep = [4]f64{ 0.46, 0.26, 0.02, 1.0 };
+pub const gold_shadow = [4]f64{ 0.06, 0.03, 0.00, 0.92 };
+
+/// The bevel's own light, top-left to bottom-right: `x, y` is the top-left of the area being gilt.
+/// Returns a pattern the caller MUST destroy. Alpha is the whole frame's weight (a dimmed reel dims it).
+pub fn goldSource(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, a: f64) *c.cairo_pattern_t {
+    _ = cr;
+    const p = c.cairo_pattern_create_linear(x, y, x + w, y + h);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.00, 1.00, 1.00, 0.96, gold_hi[3] * a); // the hotspot
+    c.cairo_pattern_add_color_stop_rgba(p, 0.13, gold_hi[0], gold_hi[1], gold_hi[2], gold_hi[3] * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.34, gold_lit[0], gold_lit[1], gold_lit[2], gold_lit[3] * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.58, gold_mid[0], gold_mid[1], gold_mid[2], gold_mid[3] * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.80, gold_deep[0] * 1.25, gold_deep[1] * 1.25, gold_deep[2] * 1.25, gold_deep[3] * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.00, gold_deep[0] * 0.80, gold_deep[1] * 0.80, gold_deep[2] * 0.80, gold_deep[3] * a);
+    return p;
+}
+
+/// The face's own colour: the deck's hue as a lit-to-deep gradient, top to foot. This is the "colour of
+/// the letter in the gradient" — the whole of what the hue says now that the card has no body.
+pub fn faceSource(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, hi: [3]f64, lo: [3]f64, a: f64) *c.cairo_pattern_t {
+    _ = cr;
+    _ = w;
+    const p = c.cairo_pattern_create_linear(x, y, x, y + h);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.00, hi[0], hi[1], hi[2], a);
+    // the middle keeps the colour rather than fading toward black — a muddy letter is a lost reading
+    const mr = hi[0] * 0.55 + lo[0] * 0.45;
+    const mg = hi[1] * 0.55 + lo[1] * 0.45;
+    const mb = hi[2] * 0.55 + lo[2] * 0.45;
+    c.cairo_pattern_add_color_stop_rgba(p, 0.58, mr, mg, mb, a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.00, lo[0], lo[1], lo[2], a);
+    return p;
+}
+
+/// Fill the CURRENT PATH with the metal, then edge it with the dark foot line. One place, so every
+/// ornament and every suit mark is gilt the same way.
+pub fn goldFillPath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, s: f64, a: f64) void {
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    const p = goldSource(cr, x, y, w, h, a);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(p);
+    c.cairo_set_source_rgba(cr, gold_shadow[0], gold_shadow[1], gold_shadow[2], gold_shadow[3] * a);
+    c.cairo_set_line_width(cr, 1.7 * s);
+    c.cairo_stroke(cr);
+}
+
+/// A jewel: deep colour, a lit top-left, one specular dot. Small, but at 96 px a flat dot reads as a
+/// blemish and this reads as a stone.
+pub fn jewel(cr: *c.cairo_t, cx: f64, cy: f64, r: f64, col: [3]f64, a: f64) void {
+    // A STONE IS SET, NOT LAID. Four passes, and each one is the reason the last looks expensive:
+    // its own shadow (it sits IN the metal), a bezel with a dark girdle (a setting), four PRONGS over the
+    // edge (the thing the eye reads as held), then the stone itself with a facet and a point glint.
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy + r * 0.16, r * 1.62, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.42 * a);
+    c.cairo_fill(cr);
+
+    const bg = goldSource(cr, cx - r * 1.5, cy - r * 1.5, r * 3.0, r * 3.0, a);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r * 1.44, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source(cr, bg);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(bg);
+    c.cairo_set_source_rgba(cr, gold_shadow[0], gold_shadow[1], gold_shadow[2], 0.92 * a);
+    c.cairo_set_line_width(cr, r * 0.32);
+    c.cairo_stroke(cr);
+
+    // the girdle: the dark valley between setting and stone
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r * 1.10, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source_rgba(cr, gold_shadow[0], gold_shadow[1], gold_shadow[2], 0.95 * a);
+    c.cairo_set_line_width(cr, r * 0.26);
+    c.cairo_stroke(cr);
+
+    const p = c.cairo_pattern_create_radial(cx - r * 0.38, cy - r * 0.44, r * 0.05, cx, cy, r * 1.05);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.00, @min(col[0] + 0.50, 1.0), @min(col[1] + 0.45, 1.0), @min(col[2] + 0.38, 1.0), a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.48, col[0], col[1], col[2], a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.00, col[0] * 0.30, col[1] * 0.30, col[2] * 0.30, a);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(p);
+    c.cairo_set_source_rgba(cr, gold_shadow[0], gold_shadow[1], gold_shadow[2], 0.75 * a);
+    c.cairo_set_line_width(cr, r * 0.22);
+    c.cairo_stroke(cr);
+
+    // THE FACET — a cabochon's flat catches the light as a band, not as a dot
+    const facet = c.cairo_pattern_create_linear(cx - r * 0.7, cy - r * 0.9, cx + r * 0.2, cy + r * 0.1);
+    c.cairo_pattern_add_color_stop_rgba(facet, 0.0, 1.0, 1.0, 1.0, 0.34 * a);
+    c.cairo_pattern_add_color_stop_rgba(facet, 1.0, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r * 0.86, std.math.pi * 1.05, std.math.pi * 1.95);
+    c.cairo_set_source(cr, facet);
+    c.cairo_set_line_width(cr, r * 0.30);
+    c.cairo_stroke(cr);
+    c.cairo_pattern_destroy(facet);
+
+    // THE PRONGS — four tabs of gold over the edge of the stone
+    var k: usize = 0;
+    while (k < 4) : (k += 1) {
+        const ang = std.math.pi * 0.25 + @as(f64, @floatFromInt(k)) * (std.math.pi * 0.5);
+        const px = cx + @cos(ang) * r * 0.96;
+        const py = cy + @sin(ang) * r * 0.96;
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, px, py, r * 0.26, 0.0, std.math.pi * 2.0);
+        const pg = goldSource(cr, px - r * 0.3, py - r * 0.3, r * 0.6, r * 0.6, a);
+        c.cairo_set_source(cr, pg);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(pg);
+    }
+
+    // the point glint
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx - r * 0.36, cy - r * 0.38, r * 0.19, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.92 * a);
+    c.cairo_fill(cr);
+}
+
+/// A metal BALL on a crest point — a sphere with one glint and a crease under it. The balls are already
+/// part of the gold silhouette; this is what makes them beads instead of circles.
+fn metalBall(cr: *c.cairo_t, cx: f64, cy: f64, r: f64, a: f64) void {
+    const p = c.cairo_pattern_create_radial(cx - r * 0.36, cy - r * 0.40, r * 0.05, cx, cy, r * 1.12);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, 1.0, 0.99, 0.92, 0.55 * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.55, 1.0, 1.0, 1.0, 0.04 * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, 0.0, 0.0, 0.0, 0.34 * a);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(p);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.72 * a);
+    c.cairo_set_line_width(cr, r * 0.28);
+    c.cairo_stroke(cr);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx - r * 0.34, cy - r * 0.36, r * 0.26, 0.0, std.math.pi * 2.0);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.85 * a);
+    c.cairo_fill(cr);
+}
+
+pub const Ornament = enum { none, star, crown, tiara, armour };
+
+/// Which ornament a rank wears. The jungle's royalty is dressed; the ace and the ten are not — they are
+/// the deck's working cards, and an ornament on every rank is an ornament on none.
+pub fn ornamentFor(rank_name: []const u8) Ornament {
+    if (std.mem.eql(u8, rank_name, "K")) return .crown;
+    if (std.mem.eql(u8, rank_name, "Q")) return .tiara;
+    if (std.mem.eql(u8, rank_name, "J")) return .armour;
+    // THE ACE WEARS A STAR. Not a crest for its own sake: with a crown, a tiara and a helm on the three
+    // court cards, a bare A read as the one unfinished symbol in the set — "odd", and shorter than its
+    // neighbours because a crest gives a letter its height. The star is the ace's own mark and it is the
+    // same kind of object as the other three: one union, one rim.
+    if (std.mem.eql(u8, rank_name, "A")) return .star;
+    return .none;
+}
+
+/// THE CREST IS PART OF THE LETTER (Barticus, 2026-12-19: "any art on the cards like crown etc must be a
+/// part of the letter as the letters should use all the space for just the letter, so a crown needs to be
+/// part of the K etc & not a separate thing, BIG LETTERS that take up nearly all of the card"). So this
+/// function ADDS SUBPATHS to whatever path is already open — the caller appends the letter first, then the
+/// crest, and the whole union is then gilt and edged in ONE pass. A crown drawn beside a letter is two
+/// objects; a crown sharing the letter's rim is one. That is the difference, and it is not a small one.
+///
+/// `u` is the crest's width; (cx, cy) is its band centre, and the caller places that ON the letter's apex
+/// so the band overlaps the top stroke instead of floating over it.
+pub fn ornamentPath(cr: *c.cairo_t, kind: Ornament, cx: f64, cy: f64, u: f64) void {
+    switch (kind) {
+        .none => {},
+        .star => {
+            // A FIVE-POINT STAR on the letter's apex: outer points at 72 degrees, inner at 0.44 of the
+            // radius, so it reads as struck metal at card size rather than as a sparkle.
+            var k: usize = 0;
+            while (k < 10) : (k += 1) {
+                const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (std.math.pi / 5.0);
+                const rad = if (k % 2 == 0) u * 0.50 else u * 0.22;
+                const px = cx + @cos(ang) * rad;
+                const py = cy + @sin(ang) * rad;
+                if (k == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+            }
+            c.cairo_close_path(cr);
+        },
+        .crown => {
+            // THE CROWN: a jewelled band, three points and two side peaks, and a BALL on every point —
+            // heraldry's own convention, and the thing that separates a crown from a jagged zigzag at
+            // card size. Balls are part of the path, so the gold rim runs over them too.
+            // the band
+            c.cairo_move_to(cr, cx - u * 0.46, cy + u * 0.08);
+            c.cairo_line_to(cr, cx + u * 0.46, cy + u * 0.08);
+            c.cairo_line_to(cr, cx + u * 0.43, cy + u * 0.36);
+            c.cairo_line_to(cr, cx - u * 0.43, cy + u * 0.36);
+            c.cairo_close_path(cr);
+            // centre point
+            c.cairo_move_to(cr, cx - u * 0.15, cy + u * 0.08);
+            c.cairo_line_to(cr, cx - u * 0.10, cy - u * 0.22);
+            c.cairo_line_to(cr, cx + u * 0.10, cy - u * 0.22);
+            c.cairo_line_to(cr, cx + u * 0.15, cy + u * 0.08);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx, cy - u * 0.28, u * 0.10, 0.0, std.math.pi * 2.0);
+            // the two inner peaks
+            c.cairo_move_to(cr, cx - u * 0.30, cy + u * 0.08);
+            c.cairo_line_to(cr, cx - u * 0.27, cy - u * 0.10);
+            c.cairo_line_to(cr, cx - u * 0.17, cy - u * 0.10);
+            c.cairo_line_to(cr, cx - u * 0.14, cy + u * 0.08);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx - u * 0.22, cy - u * 0.16, u * 0.072, 0.0, std.math.pi * 2.0);
+            c.cairo_move_to(cr, cx + u * 0.14, cy + u * 0.08);
+            c.cairo_line_to(cr, cx + u * 0.17, cy - u * 0.10);
+            c.cairo_line_to(cr, cx + u * 0.27, cy - u * 0.10);
+            c.cairo_line_to(cr, cx + u * 0.30, cy + u * 0.08);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx + u * 0.22, cy - u * 0.16, u * 0.072, 0.0, std.math.pi * 2.0);
+            // the outer horns, swept out and up
+            c.cairo_move_to(cr, cx - u * 0.46, cy + u * 0.08);
+            c.cairo_line_to(cr, cx - u * 0.44, cy - u * 0.06);
+            c.cairo_line_to(cr, cx - u * 0.36, cy - u * 0.02);
+            c.cairo_line_to(cr, cx - u * 0.35, cy + u * 0.08);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx - u * 0.405, cy - u * 0.11, u * 0.062, 0.0, std.math.pi * 2.0);
+            c.cairo_move_to(cr, cx + u * 0.35, cy + u * 0.08);
+            c.cairo_line_to(cr, cx + u * 0.36, cy - u * 0.02);
+            c.cairo_line_to(cr, cx + u * 0.44, cy - u * 0.06);
+            c.cairo_line_to(cr, cx + u * 0.46, cy + u * 0.08);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx + u * 0.405, cy - u * 0.11, u * 0.062, 0.0, std.math.pi * 2.0);
+        },
+        .tiara => {
+            // THE TIARA: a low dome band, three spikes each finished with a ball, and a central stone.
+            // A queen's crown is finer than a king's — no horns, no heavy band, and the curves carry it.
+            c.cairo_move_to(cr, cx - u * 0.50, cy + u * 0.26);
+            c.cairo_curve_to(cr, cx - u * 0.44, cy - u * 0.02, cx - u * 0.22, cy - u * 0.10, cx, cy - u * 0.06);
+            c.cairo_curve_to(cr, cx + u * 0.22, cy - u * 0.10, cx + u * 0.44, cy - u * 0.02, cx + u * 0.50, cy + u * 0.26);
+            c.cairo_line_to(cr, cx + u * 0.40, cy + u * 0.38);
+            c.cairo_curve_to(cr, cx + u * 0.26, cy + u * 0.22, cx + u * 0.12, cy + u * 0.18, cx, cy + u * 0.20);
+            c.cairo_curve_to(cr, cx - u * 0.12, cy + u * 0.18, cx - u * 0.26, cy + u * 0.22, cx - u * 0.40, cy + u * 0.38);
+            c.cairo_close_path(cr);
+            // the centre spike and its ball
+            c.cairo_move_to(cr, cx - u * 0.09, cy - u * 0.04);
+            c.cairo_line_to(cr, cx - u * 0.05, cy - u * 0.32);
+            c.cairo_line_to(cr, cx + u * 0.05, cy - u * 0.32);
+            c.cairo_line_to(cr, cx + u * 0.09, cy - u * 0.04);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx, cy - u * 0.37, u * 0.078, 0.0, std.math.pi * 2.0);
+            // the side spikes and theirs
+            c.cairo_move_to(cr, cx - u * 0.33, cy + u * 0.02);
+            c.cairo_line_to(cr, cx - u * 0.28, cy - u * 0.16);
+            c.cairo_line_to(cr, cx - u * 0.20, cy - u * 0.16);
+            c.cairo_line_to(cr, cx - u * 0.17, cy + u * 0.02);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx - u * 0.24, cy - u * 0.21, u * 0.058, 0.0, std.math.pi * 2.0);
+            c.cairo_move_to(cr, cx + u * 0.17, cy + u * 0.02);
+            c.cairo_line_to(cr, cx + u * 0.20, cy - u * 0.16);
+            c.cairo_line_to(cr, cx + u * 0.28, cy - u * 0.16);
+            c.cairo_line_to(cr, cx + u * 0.33, cy + u * 0.02);
+            c.cairo_close_path(cr);
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx + u * 0.24, cy - u * 0.21, u * 0.058, 0.0, std.math.pi * 2.0);
+        },
+        .armour => {
+            // THE HELM: a wide dome, a brow ridge, TWO visor slits cut clean across, and a plume socket.
+            // Earlier passes had a nose notch and one slit, and a single slot in a dome reads as a letter
+            // box; two slits read as a knight's visor at any size.
+            c.cairo_move_to(cr, cx - u * 0.50, cy + u * 0.34);
+            c.cairo_line_to(cr, cx - u * 0.48, cy - u * 0.04);
+            c.cairo_curve_to(cr, cx - u * 0.44, cy - u * 0.30, cx - u * 0.24, cy - u * 0.40, cx, cy - u * 0.40);
+            c.cairo_curve_to(cr, cx + u * 0.24, cy - u * 0.40, cx + u * 0.44, cy - u * 0.30, cx + u * 0.48, cy - u * 0.04);
+            c.cairo_line_to(cr, cx + u * 0.50, cy + u * 0.34);
+            c.cairo_line_to(cr, cx + u * 0.22, cy + u * 0.34);
+            c.cairo_line_to(cr, cx + u * 0.22, cy + u * 0.02);
+            c.cairo_line_to(cr, cx - u * 0.22, cy + u * 0.02);
+            c.cairo_line_to(cr, cx - u * 0.22, cy + u * 0.34);
+            c.cairo_close_path(cr);
+            // the two visor slits, as subpaths that punch the metal (even-odd is not used: they are drawn
+            // as separate bars so the rim wraps each one)
+            var sl: usize = 0;
+            while (sl < 2) : (sl += 1) {
+                const sy = cy - u * 0.20 + @as(f64, @floatFromInt(sl)) * u * 0.13;
+                c.cairo_move_to(cr, cx - u * 0.30, sy - u * 0.045);
+                c.cairo_line_to(cr, cx + u * 0.30, sy - u * 0.045);
+                c.cairo_line_to(cr, cx + u * 0.30, sy + u * 0.045);
+                c.cairo_line_to(cr, cx - u * 0.30, sy + u * 0.045);
+                c.cairo_close_path(cr);
+            }
+            // the plume socket on the crown of the helm
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx, cy - u * 0.44, u * 0.075, 0.0, std.math.pi * 2.0);
+        },
+    }
+}
+
+/// The stones, laid ON the gilt crest. Separate from the rim because a jewel is inlay, not moulding —
+/// it sits in the metal, so it is painted after the union has been gilt and edged.
+pub fn ornamentJewels(cr: *c.cairo_t, kind: Ornament, cx: f64, cy: f64, u: f64, a: f64) void {
+    const rub = [3]f64{ 0.80, 0.07, 0.11 };
+    const em = [3]f64{ 0.05, 0.58, 0.32 };
+    const sap = [3]f64{ 0.10, 0.30, 0.80 };
+    const riv = [3]f64{ gold_lit[0], gold_lit[1], gold_lit[2] };
+    switch (kind) {
+        .none => {},
+        .star => {
+            // FACETS: five ridges from the centre to the tips, and a dark valley between two of them. Cut
+            // metal has edges; a flat star is a shape.
+            var f: usize = 0;
+            while (f < 5) : (f += 1) {
+                const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(f)) * (std.math.pi * 2.0 / 5.0);
+                c.cairo_new_path(cr);
+                c.cairo_move_to(cr, cx, cy);
+                c.cairo_line_to(cr, cx + @cos(ang) * u * 0.50, cy + @sin(ang) * u * 0.50);
+                c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.20 * a);
+                c.cairo_set_line_width(cr, u * 0.035);
+                c.cairo_stroke(cr);
+            }
+            jewel(cr, cx, cy - u * 0.02, u * 0.080, rub, a);
+        },
+        .crown => {
+            metalBall(cr, cx, cy - u * 0.28, u * 0.10, a);
+            metalBall(cr, cx - u * 0.22, cy - u * 0.16, u * 0.072, a);
+            metalBall(cr, cx + u * 0.22, cy - u * 0.16, u * 0.072, a);
+            metalBall(cr, cx - u * 0.405, cy - u * 0.11, u * 0.062, a);
+            metalBall(cr, cx + u * 0.405, cy - u * 0.11, u * 0.062, a);
+            jewel(cr, cx, cy + u * 0.22, u * 0.062, rub, a); // the band's heart
+            jewel(cr, cx - u * 0.24, cy + u * 0.22, u * 0.040, sap, a);
+            jewel(cr, cx + u * 0.24, cy + u * 0.22, u * 0.040, sap, a);
+        },
+        .tiara => {
+            metalBall(cr, cx, cy - u * 0.37, u * 0.078, a);
+            metalBall(cr, cx - u * 0.24, cy - u * 0.21, u * 0.058, a);
+            metalBall(cr, cx + u * 0.24, cy - u * 0.21, u * 0.058, a);
+            jewel(cr, cx, cy + u * 0.26, u * 0.052, em, a); // the band's heart
+            jewel(cr, cx - u * 0.30, cy + u * 0.26, u * 0.034, rub, a);
+            jewel(cr, cx + u * 0.30, cy + u * 0.26, u * 0.034, rub, a);
+        },
+        .armour => {
+            metalBall(cr, cx, cy - u * 0.44, u * 0.075, a); // the plume socket
+            // the brow stone, and the rivet that holds the visor
+            jewel(cr, cx, cy - u * 0.34, u * 0.056, em, a);
+            jewel(cr, cx - u * 0.40, cy + u * 0.20, u * 0.028, riv, a);
+            jewel(cr, cx + u * 0.40, cy + u * 0.20, u * 0.028, riv, a);
+        },
+    }
+}
+
+/// THE RANK ITSELF: a gradient face inside a moulded gold rim.
+/// `x` is the glyph's origin with its bearing already subtracted, `baseline` its baseline, `size` the type
+/// size the rim scales from. Five passes, widest first — the order is the look.
+pub fn bevelGlyph(
+    cr: *c.cairo_t,
+    glyph: [:0]const u8,
+    x: f64,
+    baseline: f64,
+    size: f64,
+    hi: [3]f64,
+    lo: [3]f64,
+    s: f64,
+    a: f64,
+) void {
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, x, baseline);
+    c.cairo_text_path(cr, glyph);
+    bevelPath(cr, x, baseline - size * 1.15, size * 1.25, size * 1.5, hi, lo, s, a);
+}
+
+
+/// BOB'S SHADING — the depth pass, clipped to whatever shape is current. A vertical gradient is a COLOUR;
+/// three passes inside the shape make it a BODY: the house light (top-left), the ambient falling away at
+/// the foot, and a sheen down the near face. This is the difference between enamel and a coloured sticker,
+/// and it is why every hue in the deck had to be re-judged after it landed.
+pub fn shadeDepth(cr: *c.cairo_t, gx: f64, gy: f64, gw: f64, gh: f64, a: f64) void {
+    // 1 THE TOP LIGHT — the shoulders catch the house light
+    var p = c.cairo_pattern_create_linear(gx, gy, gx, gy + gh * 0.52);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, 1.0, 1.0, 1.0, 0.30 * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.55, 1.0, 1.0, 1.0, 0.075 * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_set_source(cr, p);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(p);
+
+    // 2 THE FOOT — ambient occlusion where the letter meets the glass
+    p = c.cairo_pattern_create_linear(gx, gy + gh * 0.36, gx, gy + gh);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, 0.0, 0.0, 0.0, 0.0);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, 0.0, 0.0, 0.0, 0.42 * a);
+    c.cairo_set_source(cr, p);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(p);
+
+    // 3 THE NEAR FACE — a sheen down the side the light comes from, so a stroke has a front and a back
+    p = c.cairo_pattern_create_linear(gx, gy, gx + gw * 0.62, gy + gh * 0.70);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, 1.0, 1.0, 1.0, 0.17 * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.72, 1.0, 1.0, 1.0, 0.03 * a);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_set_source(cr, p);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(p);
+}
+
+/// Gild and edge WHATEVER PATH IS OPEN, with the card's hue as the face. This is what lets a crown and its
+/// letter be one object: the caller builds both subpaths, then calls this once.
+/// THE PLAIN EDGE — a rank's letter, printed on the card instead of struck into it.
+///
+/// The tier has been "simple character done right" since 2026-12-19, but the letters still wore the same
+/// gold moulding as a gem, and a reviewer priced it: with gold on eight of thirteen symbols, gold no longer
+/// means anything. The ruling stands (no crests, one cap, one weight) and the moulding goes: the face is the
+/// deck's own colour, lit to deep top to bottom, and the edge is a hairline of its own shadow — no gold, no
+/// bevel ladder, no specular. The features keep the gold. The tier becomes type.
+pub fn flatPath(
+    cr: *c.cairo_t,
+    gx: f64,
+    gy: f64,
+    gw: f64,
+    gh: f64,
+    hi: [3]f64,
+    lo: [3]f64,
+    s: f64,
+    a: f64,
+) void {
+    _ = s;
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+
+    // 1 THE FACE — one gradient, the house's top-left light, no stops between: this is ink on a card.
+    const g = c.cairo_pattern_create_linear(gx, gy, gx, gy + gh);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.00, hi[0], hi[1], hi[2], a);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.55, (hi[0] + lo[0]) * 0.5, (hi[1] + lo[1]) * 0.5, (hi[2] + lo[2]) * 0.5, a);
+    c.cairo_pattern_add_color_stop_rgba(g, 1.00, lo[0], lo[1], lo[2], a);
+    c.cairo_set_source(cr, g);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(g);
+
+    // 2 THE EDGE — its own deep colour, a hairline, so the letter separates from the card without a rim.
+    const e = [3]f64{ lo[0] * 0.45, lo[1] * 0.45, lo[2] * 0.45 };
+    c.cairo_set_source_rgba(cr, e[0], e[1], e[2], 0.80 * a);
+    c.cairo_set_line_width(cr, @max(@min(gw, gh) * 0.020, 1.0));
+    c.cairo_stroke(cr);
+}
+
+pub fn bevelPath(
+    cr: *c.cairo_t,
+    gx: f64,
+    gy: f64,
+    gw: f64,
+    gh: f64,
+    hi: [3]f64,
+    lo: [3]f64,
+    s: f64,
+    a: f64,
+) void {
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+
+    // THE RIM IS MEASURED OFF THE LETTER, NOT OFF A SCREEN SCALE. Strokes are centred on the outline and
+    // the face fill then eats their inner half, so what the eye sees outside the letterform is HALF the
+    // widest width — a fixed 7 px ladder on a 190 px letter is a hairline, which is exactly what the first
+    // build shipped. The moulding's total weight is a fraction of the glyph's own width.
+    const rim = @min(gw, gh) * 0.145;
+    _ = s; // the rim is measured off the glyph; a screen scale would make it a hairline on a big letter
+
+    // 1 THE SHADOW — the letter stands off the glass instead of being printed on it
+    c.cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.90 * a);
+    c.cairo_set_line_width(cr, rim * 1.30);
+    c.cairo_stroke_preserve(cr);
+
+    // 2 THE FOOT — the moulding's dark side. Without it the gold has no depth, it just has a colour.
+    c.cairo_set_source_rgba(cr, gold_deep[0], gold_deep[1], gold_deep[2], 0.98 * a);
+    c.cairo_set_line_width(cr, rim * 1.00);
+    c.cairo_stroke_preserve(cr);
+
+    // 3 THE BEVEL — the metal, lit from the top-left, the house's one light
+    const g = goldSource(cr, gx, gy, gw, gh, a);
+    c.cairo_set_source(cr, g);
+    c.cairo_set_line_width(cr, rim * 0.72);
+    c.cairo_stroke_preserve(cr);
+    c.cairo_pattern_destroy(g);
+
+    // 4 THE LIT EDGE — the bright band that makes it read as struck rather than drawn
+    c.cairo_set_source_rgba(cr, gold_hi[0], gold_hi[1], gold_hi[2], 0.95 * a);
+    c.cairo_set_line_width(cr, rim * 0.34);
+    c.cairo_stroke_preserve(cr);
+
+    // 5 THE CREASE — where the moulding bites the enamel: a dark seam in the face's own deepest tone. This
+    //   is the pass that makes the rim a THICKNESS and not a line, and it is why the face fills LAST.
+    c.cairo_set_source_rgba(cr, lo[0] * 0.45, lo[1] * 0.45, lo[2] * 0.45, 0.85 * a);
+    c.cairo_set_line_width(cr, rim * 0.20);
+    c.cairo_stroke_preserve(cr);
+
+    // 6 THE FACE — the card's own hue. Filling a preserved multi-subpath path covers every internal seam,
+    //   so a crown welded onto a K ends up as ONE object: the rim only survives where it is outside both
+    //   shapes, which is exactly the union's edge.
+    const f = faceSource(cr, gx, gy, gw, gh, hi, lo, a);
+    c.cairo_set_source(cr, f);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(f);
+
+    // 7 BOB'S SHADING — inside the shape, over the hue. The path is a VALUE here because cairo_clip
+    //   consumes the current path and save/restore does not put it back: copy, clip, paint, append.
+    const outline = c.cairo_copy_path(cr);
+    c.cairo_save(cr);
+    c.cairo_clip(cr);
+    shadeDepth(cr, gx, gy, gw, gh, a);
+    c.cairo_restore(cr);
+    c.cairo_append_path(cr, outline);
+    c.cairo_path_destroy(outline);
+
+    // 6 THE INNER LIP — a thin lit line ON the face side of the rim, where a struck disc catches the light
+    //   just inside its own edge. Without it the metal is a colour; with it the metal is a surface.
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.25 * a);
+    c.cairo_set_line_width(cr, rim * 0.13);
+    c.cairo_stroke(cr);
+}

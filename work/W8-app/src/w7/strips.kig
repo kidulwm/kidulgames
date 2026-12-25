@@ -1,0 +1,220 @@
+//! THE REEF — reel strips, exactly as MATHS.md §M2.
+//!
+//! Pure data + pure helpers. No clock, no allocator, no I/O.
+//! The strip is the authority for symbol frequency AND adjacency: the window
+//! is three consecutive stops, so which symbol follows which is part of the
+//! maths, not decoration.
+
+const std = @import("std");
+
+pub const REELS = 5;
+pub const ROWS = 3;
+pub const STOPS = 20;
+
+/// Symbol ids are the ids used everywhere in the engine and by any pack.
+/// The numeric order matches W3's reference implementation so cross-checks
+/// read the same way; nothing in the maths depends on the order.
+pub const Symbol = enum(u8) {
+    wild = 0, // kraken
+    whale,
+    shark,
+    octopus,
+    seahorse,
+    starfish,
+    shell,
+    ace,
+    king,
+    queen,
+    jack,
+    ten,
+    scatter,
+
+    pub const count: u8 = 13;
+    /// Symbols that can carry a line run. Wild is included in this range but
+    /// is never paid as itself (M2: it sits on reels 2 and 4 only, so a wild
+    /// run can never start on reel 1). See evaluator.zig.
+    pub const line_count: u8 = 12;
+
+    pub fn letter(self: Symbol) u8 {
+        return switch (self) {
+            .wild => 'W',
+            .whale => 'M',
+            .shark => 'S',
+            .octopus => 'O',
+            .seahorse => 'H',
+            .starfish => 'F',
+            .shell => 'C',
+            .ace => 'A',
+            .king => 'K',
+            .queen => 'Q',
+            .jack => 'J',
+            .ten => 'T',
+            .scatter => '*',
+        };
+    }
+
+    pub fn name(self: Symbol) []const u8 {
+        return switch (self) {
+            .wild => "WILD",
+            .whale => "WHALE",
+            .shark => "SHARK",
+            .octopus => "OCTOPUS",
+            .seahorse => "SEAHORSE",
+            .starfish => "STARFISH",
+            .shell => "SHELL",
+            .ace => "A",
+            .king => "K",
+            .queen => "Q",
+            .jack => "J",
+            .ten => "10",
+            .scatter => "SCATTER",
+        };
+    }
+
+    pub fn fromLetter(ch: u8) Symbol {
+        return switch (ch) {
+            'W' => .wild,
+            'M' => .whale,
+            'S' => .shark,
+            'O' => .octopus,
+            'H' => .seahorse,
+            'F' => .starfish,
+            'C' => .shell,
+            'A' => .ace,
+            'K' => .king,
+            'Q' => .queen,
+            'J' => .jack,
+            'T' => .ten,
+            '*' => .scatter,
+            else => unreachable,
+        };
+    }
+};
+
+const w = Symbol.wild;
+const m = Symbol.whale;
+const s = Symbol.shark;
+const o = Symbol.octopus;
+const h = Symbol.seahorse;
+const f = Symbol.starfish;
+const c = Symbol.shell;
+const a = Symbol.ace;
+const k = Symbol.king;
+const q = Symbol.queen;
+const j = Symbol.jack;
+const t = Symbol.ten;
+const x = Symbol.scatter;
+
+/// MATHS.md §M2, transcribed stop by stop, left to right.
+///   reel 1/3 : T J Q K A C F H O M | T J Q K A C F H S *
+///   reel 2   : T J Q K A C F H O W | T J Q K A C F W O *
+///   reel 4   : T J Q K A C F H O W | T J Q K A C F H W *
+///   reel 5   : T J Q K A C F H O M | T J Q K A C F H S M
+pub const strips: [REELS][STOPS]Symbol = .{
+    .{ t, j, q, k, a, c, f, h, o, m, t, j, q, k, a, c, f, h, s, x },
+    .{ t, j, q, k, a, c, f, h, o, w, t, j, q, k, a, c, f, w, o, x },
+    .{ t, j, q, k, a, c, f, h, o, m, t, j, q, k, a, c, f, h, s, x },
+    .{ t, j, q, k, a, c, f, h, o, w, t, j, q, k, a, c, f, h, w, x },
+    .{ t, j, q, k, a, c, f, h, o, m, t, j, q, k, a, c, f, h, s, m },
+};
+
+/// One visible 5x3 screen. Row order is top-to-bottom as displayed.
+pub const Grid = [REELS][ROWS]Symbol;
+
+/// The window for a reel: stop, stop+1, stop+2 modulo 20 (M2/M8).
+pub fn window(reel: usize, stop: u8) [ROWS]Symbol {
+    std.debug.assert(reel < REELS);
+    std.debug.assert(stop < STOPS);
+    return .{
+        strips[reel][(@as(usize, stop) + 0) % STOPS],
+        strips[reel][(@as(usize, stop) + 1) % STOPS],
+        strips[reel][(@as(usize, stop) + 2) % STOPS],
+    };
+}
+
+/// The grid produced by five reel stop indices (M8's worked example uses this).
+pub fn gridFromStops(stops: [REELS]u8) Grid {
+    var g: Grid = undefined;
+    for (0..REELS) |r| g[r] = window(r, stops[r]);
+    return g;
+}
+
+/// Stop-count table per reel, provided so the test can check it against M2's
+/// published counts rather than against the strip itself.
+pub fn countInReel(reel: usize, sym: Symbol) u8 {
+    var n: u8 = 0;
+    for (strips[reel]) |cell| {
+        if (cell == sym) n += 1;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+
+test "every strip is exactly 20 stops" {
+    for (strips, 0..) |strip, r| {
+        try std.testing.expectEqual(@as(usize, STOPS), strip.len);
+        _ = r;
+    }
+}
+
+test "every symbol id on every strip is in the paytable (0..12)" {
+    for (strips) |strip| {
+        for (strip) |cell| {
+            try std.testing.expect(@intFromEnum(cell) < Symbol.count);
+        }
+    }
+}
+
+test "strip counts match MATHS.md M2 table exactly" {
+    // M2 table, rows = symbol, cols = reel 1..5. A transposed or shifted strip
+    // still sums to 20, so this is the test that actually pins the table.
+    const expected = [Symbol.count][REELS]u8{
+        //   r1 r2 r3 r4 r5
+        .{ 0, 2, 0, 2, 0 }, // wild
+        .{ 1, 0, 1, 0, 2 }, // whale
+        .{ 1, 0, 1, 0, 1 }, // shark
+        .{ 1, 2, 1, 1, 1 }, // octopus
+        .{ 2, 1, 2, 2, 2 }, // seahorse
+        .{ 2, 2, 2, 2, 2 }, // starfish
+        .{ 2, 2, 2, 2, 2 }, // shell
+        .{ 2, 2, 2, 2, 2 }, // ace
+        .{ 2, 2, 2, 2, 2 }, // king
+        .{ 2, 2, 2, 2, 2 }, // queen
+        .{ 2, 2, 2, 2, 2 }, // jack
+        .{ 2, 2, 2, 2, 2 }, // ten
+        .{ 1, 1, 1, 1, 0 }, // scatter
+    };
+    for (0..REELS) |r| {
+        var total: u8 = 0;
+        for (0..Symbol.count) |si| {
+            const sym: Symbol = @enumFromInt(si);
+            const got = countInReel(r, sym);
+            try std.testing.expectEqual(expected[si][r], got);
+            total += got;
+        }
+        try std.testing.expectEqual(@as(u8, STOPS), total);
+    }
+}
+
+test "wild is only on reels 2 and 4; scatter only on reels 1-4" {
+    for (0..REELS) |r| {
+        const wc = countInReel(r, .wild);
+        const sc = countInReel(r, .scatter);
+        if (r == 1 or r == 3) {
+            try std.testing.expectEqual(@as(u8, 2), wc);
+        } else {
+            try std.testing.expectEqual(@as(u8, 0), wc);
+        }
+        try std.testing.expectEqual(if (r == 4) @as(u8, 0) else 1, sc);
+    }
+}
+
+test "M8 worked example produces the published grid" {
+    const g = gridFromStops(.{ 0, 7, 9, 8, 1 });
+    try std.testing.expectEqualSlices(Symbol, &.{ .ten, .jack, .queen }, &g[0]);
+    try std.testing.expectEqualSlices(Symbol, &.{ .seahorse, .octopus, .wild }, &g[1]);
+    try std.testing.expectEqualSlices(Symbol, &.{ .whale, .ten, .jack }, &g[2]);
+    try std.testing.expectEqualSlices(Symbol, &.{ .octopus, .wild, .ten }, &g[3]);
+    try std.testing.expectEqualSlices(Symbol, &.{ .jack, .queen, .king }, &g[4]);
+}

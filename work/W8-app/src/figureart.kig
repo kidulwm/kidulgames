@@ -1,0 +1,684 @@
+// figureart.kig — the FEATURE and CREATURE symbols as real art.
+//
+// WHY THIS FILE EXISTS (Barticus, 2026-12-19): "now for the features !!!! they need to be special".
+// Until now every figure was its initial letter, gilt — the render carried the note "the figures keep the
+// letter until their own art pass". A whale is not a W. This is that pass: each creature is a SILHOUETTE
+// built from the same union-path language as the crests, so it takes the same gold moulding, the same
+// depth shading, and the same hue in its enamel. One look for the whole deck.
+//
+// RULE: a figure is drawn in a box CENTRED on (cx, cy) with half-extents s — 2s wide, 1.2s tall — and
+// every coordinate is written in units of s. The caller has already computed the box from the cell, so a
+// creature can never outgrow its card.
+//
+// RULE: one creature = one closed outline, plus internal details as their own subpaths. The caller fills
+// the whole path LAST (cardart.bevelPath), which is what welds the details to the body with a single rim.
+
+const c = @import("c");
+const std = @import("std");
+const cardart = @import("cardart.kig");
+
+/// The symbol's name -> its art. A figure with no entry keeps its gilt letter, so art can land one
+/// creature at a time without breaking the deck.
+pub fn fromName(n: []const u8) ?Creature {
+    const pairs = [_]struct { n: []const u8, v: Creature }{
+        .{ .n = "whale", .v = .whale },     .{ .n = "shark", .v = .shark },
+        .{ .n = "octopus", .v = .octopus }, .{ .n = "seahorse", .v = .seahorse },
+        .{ .n = "starfish", .v = .starfish }, .{ .n = "shell", .v = .shell },
+        .{ .n = "scatter", .v = .scattered }, .{ .n = "wild", .v = .wild },
+    };
+    for (pairs) |p| {
+        // the deck names its symbols in CAPS; match without caring about case, because a case-blind miss
+        // silently drops a creature back to its letter (that is exactly what shipped: the whale drew as M)
+        if (std.ascii.eqlIgnoreCase(p.n, n)) return p.v;
+    }
+    return null;
+}
+
+/// The far eye of a two-eyed creature, in the same coordinates the drawing call was given, or null. This
+/// is a second question rather than a second return value so the drawing call stays one call.
+pub fn secondEye(which: Creature, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    return switch (which) {
+        .octopus => .{ cx + 0.30 * s, cy - 0.16 * s, s * 0.075 },
+        else => null,
+    };
+}
+
+pub const Creature = enum { whale, shark, octopus, seahorse, starfish, shell, scattered, wild };
+
+/// Draw a figure's outline into the current path. The caller sets the colours and the moulding.
+/// Returns the eye's position so the caller can SET a stone in it (x, y, r), or null for no eye.
+/// A creature with TWO eyes has its far stone asked for by name. One eye is a monster, two is a face, and
+/// the octopus needed a face to stop reading as a jellyfish.
+pub fn figurePath(cr: *c.cairo_t, which: Creature, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    switch (which) {
+        .whale => return whale(cr, cx, cy, s),
+        .shark => return shark(cr, cx, cy, s),
+        .seahorse => return seahorse(cr, cx, cy, s),
+        .starfish => return starfish(cr, cx, cy, s),
+        .octopus => return octopus(cr, cx, cy, s),
+        .shell => return shell(cr, cx, cy, s),
+        .scattered => {
+            scatterSigil(cr, cx, cy, s);
+            return null;
+        },
+        .wild => {
+            wildSigil(cr, cx, cy, s);
+            return null;
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WHALE — nose left, fluke right, pectoral fin below. The fluke is the whole read: a whale without a
+// notched tail is a fish-shaped blob.
+// ---------------------------------------------------------------------------------------------
+fn whale(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    // WHALE, FOURTH PASS — and the pass that stops guessing. Three reads came back "fish", and every
+    // report named the same tells: a VERTICAL tail fin and a pointed face. So the fluke is now a
+    // HORIZONTAL FAN (wide in x, shallow in y — the shape of a real fluke seen from a-3/4), the front is
+    // blunt and square, and the mouth is a short downturn rather than a whisker. No spout, no whisker,
+    // no vertical tail: nothing left that says fish.
+    const u = s;
+    c.cairo_move_to(cr, cx - 1.00 * u, cy - 0.20 * u);                       // top of the blunt front
+    c.cairo_curve_to(cr, cx - 0.94 * u, cy - 0.40 * u, cx - 0.70 * u, cy - 0.48 * u, cx - 0.40 * u, cy - 0.48 * u);
+    c.cairo_curve_to(cr, cx - 0.08 * u, cy - 0.49 * u, cx + 0.20 * u, cy - 0.40 * u, cx + 0.40 * u, cy - 0.26 * u);
+    // THE FLUKE — a wide, shallow fan, notched at the far edge
+    c.cairo_curve_to(cr, cx + 0.56 * u, cy - 0.32 * u, cx + 0.74 * u, cy - 0.36 * u, cx + 0.96 * u, cy - 0.30 * u);
+    c.cairo_curve_to(cr, cx + 0.86 * u, cy - 0.14 * u, cx + 0.78 * u, cy - 0.04 * u, cx + 0.72 * u, cy + 0.02 * u);
+    c.cairo_curve_to(cr, cx + 0.80 * u, cy + 0.06 * u, cx + 0.88 * u, cy + 0.16 * u, cx + 0.96 * u, cy + 0.30 * u);
+    c.cairo_curve_to(cr, cx + 0.74 * u, cy + 0.30 * u, cx + 0.56 * u, cy + 0.24 * u, cx + 0.40 * u, cy + 0.16 * u);
+    // the long heavy belly
+    c.cairo_curve_to(cr, cx + 0.20 * u, cy + 0.36 * u, cx - 0.16 * u, cy + 0.44 * u, cx - 0.50 * u, cy + 0.42 * u);
+    c.cairo_curve_to(cr, cx - 0.78 * u, cy + 0.40 * u, cx - 0.96 * u, cy + 0.10 * u, cx - 1.00 * u, cy - 0.20 * u);
+    c.cairo_close_path(cr);
+    // the flipper, a broad blade low on the flank
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, cx - 0.46 * u, cy + 0.38 * u);
+    c.cairo_curve_to(cr, cx - 0.44 * u, cy + 0.58 * u, cx - 0.28 * u, cy + 0.72 * u, cx - 0.08 * u, cy + 0.72 * u);
+    c.cairo_curve_to(cr, cx - 0.14 * u, cy + 0.58 * u, cx - 0.18 * u, cy + 0.46 * u, cx - 0.18 * u, cy + 0.38 * u);
+    c.cairo_close_path(cr);
+    // the mouth: short, and it turns DOWN at the front — the baleen line
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, cx - 0.98 * u, cy + 0.16 * u);
+    c.cairo_curve_to(cr, cx - 0.88 * u, cy + 0.24 * u, cx - 0.74 * u, cy + 0.26 * u, cx - 0.58 * u, cy + 0.24 * u);
+    c.cairo_line_to(cr, cx - 0.60 * u, cy + 0.33 * u);
+    c.cairo_curve_to(cr, cx - 0.76 * u, cy + 0.35 * u, cx - 0.90 * u, cy + 0.30 * u, cx - 0.98 * u, cy + 0.25 * u);
+    c.cairo_close_path(cr);
+    // two throat pleats, short and low
+    var k: usize = 0;
+    while (k < 2) : (k += 1) {
+        const dy = 0.03 * u + @as(f64, @floatFromInt(k)) * 0.070 * u;
+        c.cairo_new_sub_path(cr);
+        c.cairo_move_to(cr, cx - 0.80 * u, cy + 0.38 * u + dy);
+        c.cairo_line_to(cr, cx - 0.50 * u, cy + 0.42 * u + dy);
+        c.cairo_line_to(cr, cx - 0.50 * u, cy + 0.455 * u + dy);
+        c.cairo_line_to(cr, cx - 0.80 * u, cy + 0.415 * u + dy);
+        c.cairo_close_path(cr);
+    }
+    return .{ cx - 0.78 * u, cy - 0.06 * u, u * 0.062 };
+}
+
+// ---------------------------------------------------------------------------------------------
+// SHARK — snout left, dorsal fin up, crescent tail. The dorsal fin is the read; keep it tall and ahead
+// of centre or it is a fish.
+// ---------------------------------------------------------------------------------------------
+fn shark(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    // A SHARK IS A SNOUT AND A CRESCENT TAIL. The first pass was a cartoon river fish: a rounded snout and
+    // a symmetric tail. Now the snout is a POINT, the dorsal is tall and forward, the tail is a crescent
+    // with a big upper lobe, and there are GILL SLITS — three short strokes that no other fish on this
+    // strip has.
+    const u = s;
+    c.cairo_move_to(cr, cx - 1.02 * u, cy - 0.04 * u);                        // the snout, a point
+    c.cairo_curve_to(cr, cx - 0.84 * u, cy - 0.18 * u, cx - 0.60 * u, cy - 0.26 * u, cx - 0.34 * u, cy - 0.30 * u);
+    c.cairo_curve_to(cr, cx - 0.12 * u, cy - 0.33 * u, cx + 0.04 * u, cy - 0.32 * u, cx + 0.14 * u, cy - 0.30 * u);
+    // the dorsal: tall, forward of centre, swept back
+    c.cairo_curve_to(cr, cx + 0.10 * u, cy - 0.48 * u, cx + 0.10 * u, cy - 0.62 * u, cx + 0.18 * u, cy - 0.76 * u);
+    c.cairo_curve_to(cr, cx + 0.30 * u, cy - 0.64 * u, cx + 0.38 * u, cy - 0.48 * u, cx + 0.40 * u, cy - 0.28 * u);
+    c.cairo_curve_to(cr, cx + 0.52 * u, cy - 0.24 * u, cx + 0.60 * u, cy - 0.18 * u, cx + 0.64 * u, cy - 0.10 * u);
+    // the crescent tail, upper lobe much longer
+    c.cairo_curve_to(cr, cx + 0.76 * u, cy - 0.42 * u, cx + 0.88 * u, cy - 0.70 * u, cx + 1.04 * u, cy - 0.80 * u);
+    c.cairo_curve_to(cr, cx + 0.94 * u, cy - 0.50 * u, cx + 0.88 * u, cy - 0.20 * u, cx + 0.88 * u, cy + 0.04 * u);
+    c.cairo_curve_to(cr, cx + 0.92 * u, cy + 0.24 * u, cx + 0.96 * u, cy + 0.40 * u, cx + 1.00 * u, cy + 0.52 * u);
+    c.cairo_curve_to(cr, cx + 0.84 * u, cy + 0.42 * u, cx + 0.72 * u, cy + 0.28 * u, cx + 0.62 * u, cy + 0.14 * u);
+    // the belly
+    c.cairo_curve_to(cr, cx + 0.44 * u, cy + 0.26 * u, cx + 0.16 * u, cy + 0.32 * u, cx - 0.12 * u, cy + 0.30 * u);
+    c.cairo_curve_to(cr, cx - 0.44 * u, cy + 0.28 * u, cx - 0.74 * u, cy + 0.20 * u, cx - 1.02 * u, cy - 0.04 * u);
+    c.cairo_close_path(cr);
+    // the pectoral, a swept blade
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, cx - 0.40 * u, cy + 0.24 * u);
+    c.cairo_curve_to(cr, cx - 0.34 * u, cy + 0.44 * u, cx - 0.20 * u, cy + 0.58 * u, cx - 0.02 * u, cy + 0.60 * u);
+    c.cairo_curve_to(cr, cx - 0.08 * u, cy + 0.46 * u, cx - 0.12 * u, cy + 0.34 * u, cx - 0.14 * u, cy + 0.24 * u);
+    c.cairo_close_path(cr);
+    // GILLS — three slits behind the head
+    var k: usize = 0;
+    while (k < 3) : (k += 1) {
+        const o = 0.14 * u + @as(f64, @floatFromInt(k)) * 0.09 * u;
+        c.cairo_new_sub_path(cr);
+        c.cairo_move_to(cr, cx - 0.44 * u + o, cy - 0.20 * u);
+        c.cairo_line_to(cr, cx - 0.46 * u + o, cy + 0.10 * u);
+        c.cairo_line_to(cr, cx - 0.40 * u + o, cy + 0.10 * u);
+        c.cairo_line_to(cr, cx - 0.38 * u + o, cy - 0.20 * u);
+        c.cairo_close_path(cr);
+    }
+    // the mouth, under the snout
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, cx - 0.98 * u, cy + 0.02 * u);
+    c.cairo_curve_to(cr, cx - 0.90 * u, cy + 0.14 * u, cx - 0.76 * u, cy + 0.18 * u, cx - 0.62 * u, cy + 0.16 * u);
+    c.cairo_line_to(cr, cx - 0.64 * u, cy + 0.24 * u);
+    c.cairo_curve_to(cr, cx - 0.80 * u, cy + 0.26 * u, cx - 0.94 * u, cy + 0.16 * u, cx - 1.00 * u, cy + 0.08 * u);
+    c.cairo_close_path(cr);
+    return .{ cx - 0.78 * u, cy - 0.12 * u, u * 0.070 };
+}
+
+// ---------------------------------------------------------------------------------------------
+// SEAHORSE — snout right, belly left, tail curling forward under the body. The curl is the read.
+// ---------------------------------------------------------------------------------------------
+fn seahorse(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    const X = struct {
+        fn x(cx_: f64, s_: f64, u: f64) f64 {
+            return cx_ + u * s_;
+        }
+        fn y(cy_: f64, s_: f64, v: f64) f64 {
+            return cy_ + v * s_;
+        }
+    };
+    // head and snout first, then the neck, the belly, and a tail that curls back on itself
+    c.cairo_move_to(cr, X.x(cx, s, 0.10), X.y(cy, s, -0.62));
+    c.cairo_curve_to(cr, X.x(cx, s, 0.34), X.y(cy, s, -0.68), X.x(cx, s, 0.52), X.y(cy, s, -0.56), X.x(cx, s, 0.50), X.y(cy, s, -0.40));
+    // the snout
+    c.cairo_line_to(cr, X.x(cx, s, 0.86), X.y(cy, s, -0.34));
+    c.cairo_line_to(cr, X.x(cx, s, 0.84), X.y(cy, s, -0.22));
+    c.cairo_line_to(cr, X.x(cx, s, 0.46), X.y(cy, s, -0.24));
+    // the throat and chest
+    c.cairo_curve_to(cr, X.x(cx, s, 0.34), X.y(cy, s, -0.06), X.x(cx, s, 0.28), X.y(cy, s, 0.10), X.x(cx, s, 0.22), X.y(cy, s, 0.24));
+    // the belly, out to the left
+    c.cairo_curve_to(cr, X.x(cx, s, 0.06), X.y(cy, s, 0.34), X.x(cx, s, -0.16), X.y(cy, s, 0.36), X.x(cx, s, -0.28), X.y(cy, s, 0.30));
+    // the tail, curling forward and in
+    c.cairo_curve_to(cr, X.x(cx, s, -0.44), X.y(cy, s, 0.24), X.x(cx, s, -0.50), X.y(cy, s, 0.44), X.x(cx, s, -0.36), X.y(cy, s, 0.56));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.22), X.y(cy, s, 0.66), X.x(cx, s, -0.04), X.y(cy, s, 0.62), X.x(cx, s, -0.02), X.y(cy, s, 0.48));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.02), X.y(cy, s, 0.38), X.x(cx, s, -0.14), X.y(cy, s, 0.34), X.x(cx, s, -0.20), X.y(cy, s, 0.40));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.24), X.y(cy, s, 0.44), X.x(cx, s, -0.20), X.y(cy, s, 0.50), X.x(cx, s, -0.14), X.y(cy, s, 0.48));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.10), X.y(cy, s, 0.44), X.x(cx, s, -0.16), X.y(cy, s, 0.40), X.x(cx, s, -0.22), X.y(cy, s, 0.44));
+    // back up the spine
+    c.cairo_curve_to(cr, X.x(cx, s, -0.34), X.y(cy, s, 0.30), X.x(cx, s, -0.26), X.y(cy, s, 0.02), X.x(cx, s, -0.12), X.y(cy, s, -0.24));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.04), X.y(cy, s, -0.44), X.x(cx, s, 0.00), X.y(cy, s, -0.56), X.x(cx, s, 0.10), X.y(cy, s, -0.62));
+    c.cairo_close_path(cr);
+    // the crest along the spine
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, X.x(cx, s, 0.06), X.y(cy, s, -0.60));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.02), X.y(cy, s, -0.80), X.x(cx, s, -0.14), X.y(cy, s, -0.78), X.x(cx, s, -0.18), X.y(cy, s, -0.58));
+    c.cairo_curve_to(cr, X.x(cx, s, -0.12), X.y(cy, s, -0.44), X.x(cx, s, -0.06), X.y(cy, s, -0.36), X.x(cx, s, -0.02), X.y(cy, s, -0.30));
+    c.cairo_close_path(cr);
+    return .{ X.x(cx, s, 0.30), X.y(cy, s, -0.50), s * 0.062 };
+}
+
+// ---------------------------------------------------------------------------------------------
+// STARFISH — five fat arms with rounded ends. A thin star is the scatter's mark; this one is a BODY, so
+// the arms are wide at the shoulder and the joins are filled.
+// ---------------------------------------------------------------------------------------------
+fn starfish(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    var k: usize = 0;
+    while (k < 10) : (k += 1) {
+        const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (std.math.pi / 5.0);
+        const rad = if (k % 2 == 0) s * 0.92 else s * 0.34;
+        const px = cx + @cos(ang) * rad;
+        const py = cy + @sin(ang) * rad;
+        if (k == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+    }
+    c.cairo_close_path(cr);
+    // the five pips down each arm, as small discs — a starfish's texture at reel size
+    k = 0;
+    while (k < 5) : (k += 1) {
+        const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (std.math.pi * 2.0 / 5.0);
+        var d: usize = 0;
+        while (d < 2) : (d += 1) {
+            const rad = s * (0.46 + 0.22 * @as(f64, @floatFromInt(d)));
+            c.cairo_new_sub_path(cr);
+            c.cairo_arc(cr, cx + @cos(ang) * rad, cy + @sin(ang) * rad, s * 0.055, 0.0, std.math.pi * 2.0);
+        }
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// OCTOPUS — a hooded head over four curling tentacles. Four, not eight: at 269 px, eight is a fringe.
+// ---------------------------------------------------------------------------------------------
+
+fn octopus(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    // OCTOPUS, SIXTH PASS — Barticus's ruling: keep the sweep, take the structural fix. Five reads said
+    // jellyfish and every one of them was about the BELL: a dome as tall as it is wide, with one eye under
+    // it, is a jellyfish at any arm count. So the mantle is now WIDER THAN TALL (1.44u by 0.70u), the eyes
+    // are TWO and set on the face, and the arms leave the FLANKS and sweep rather than hang.
+    const u = s;
+    // the mantle: a low wide bulb, wider than tall, bottom rounded so there is no bell rim
+    c.cairo_move_to(cr, cx - 0.72 * u, cy - 0.02 * u);
+    c.cairo_curve_to(cr, cx - 0.74 * u, cy - 0.34 * u, cx - 0.44 * u, cy - 0.54 * u, cx + 0.00 * u, cy - 0.54 * u);
+    c.cairo_curve_to(cr, cx + 0.44 * u, cy - 0.54 * u, cx + 0.74 * u, cy - 0.34 * u, cx + 0.72 * u, cy - 0.02 * u);
+    c.cairo_curve_to(cr, cx + 0.56 * u, cy + 0.20 * u, cx - 0.56 * u, cy + 0.20 * u, cx - 0.72 * u, cy - 0.02 * u);
+    c.cairo_close_path(cr);
+
+    // eight arms sweeping from the crown, 195..345 degrees, each hooked at the tip
+    const crown_y = cy + 0.12 * u;
+    var k: usize = 0;
+    while (k < 8) : (k += 1) {
+        // y grows DOWN in cairo, so sin>0 is below the crown: the fan spans 0.10..0.90 PI, not 1.10..1.90
+        const ang = std.math.pi * 0.10 + @as(f64, @floatFromInt(k)) * (std.math.pi * 0.80 / 7.0);
+        const dx = @cos(ang);
+        const dy = @sin(ang);
+        const bx = cx + dx * 0.16 * u;
+        const by = crown_y + dy * 0.10 * u;
+        const mx = cx + dx * 0.54 * u;
+        const my = crown_y + dy * 0.54 * u;
+        // the hook: the tip swings SIDEWAYS off the arm's own line, which is what a curled arm does.
+        // reach 0.64u puts the lowest arm at cy+0.89u, inside the card's face and not on its rim
+        const tx = cx + dx * 0.64 * u - dy * 0.17 * u;
+        const ty = crown_y + dy * 0.64 * u + dx * 0.17 * u;
+        arm(cr, bx, by, mx, my, tx, ty, 0.088 * u);
+    }
+    // TWO EYES: the near one is the returned stone; secondEye() hands the far one to the same caller
+    return .{ cx - 0.30 * u, cy - 0.16 * u, u * 0.075 };
+}
+
+/// ONE ARM — a tapering curve with a round tip. Two arms that share a silhouette are one arm; the tip is
+/// what makes the eye count them.
+fn arm(cr: *c.cairo_t, bx: f64, by: f64, mx: f64, my: f64, tx: f64, ty: f64, w: f64) void {
+    c.cairo_new_sub_path(cr);
+    c.cairo_move_to(cr, bx - w * 0.55, by);
+    c.cairo_curve_to(cr, mx - w, my, tx - w * 0.85, ty - w * 0.35, tx, ty);
+    c.cairo_curve_to(cr, tx + w * 0.85, ty - w * 0.35, mx + w, my, bx + w * 0.55, by);
+    c.cairo_close_path(cr);
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, tx, ty, w * 0.80, 0.0, std.math.pi * 2.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// SHELL — a scallop: a fan of ribs on a rounded base. The ribs are what say "shell"; a plain dome is a
+// rock.
+// ---------------------------------------------------------------------------------------------
+fn shell(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) ?[3]f64 {
+    // the fan
+    c.cairo_move_to(cr, cx, cy + s * 0.82);
+    c.cairo_curve_to(cr, cx - s * 0.86, cy + s * 0.58, cx - s * 0.94, cy - s * 0.24, cx - s * 0.50, cy - s * 0.56);
+    c.cairo_curve_to(cr, cx - s * 0.24, cy - s * 0.74, cx + s * 0.24, cy - s * 0.74, cx + s * 0.50, cy - s * 0.56);
+    c.cairo_curve_to(cr, cx + s * 0.94, cy - s * 0.24, cx + s * 0.86, cy + s * 0.58, cx, cy + s * 0.82);
+    c.cairo_close_path(cr);
+    // the ribs: five through-paths, fanned from the hinge
+    var k: usize = 0;
+    while (k < 5) : (k += 1) {
+        const t = (@as(f64, @floatFromInt(k)) - 2.0) / 2.0; // -1 .. 1
+        const ang = t * 0.78;
+        const tipx = cx + @sin(ang) * s * 0.92;
+        const tipy = cy + s * 0.70 - @cos(ang) * s * 1.42;
+        c.cairo_new_sub_path(cr);
+        c.cairo_move_to(cr, cx + @sin(ang) * s * 0.10, cy + s * 0.74);
+        c.cairo_line_to(cr, tipx, tipy);
+        c.cairo_line_to(cr, tipx + @cos(ang) * s * 0.055, tipy + @sin(ang) * s * 0.055);
+        c.cairo_line_to(cr, cx + @sin(ang) * s * 0.16, cy + s * 0.74);
+        c.cairo_close_path(cr);
+    }
+    // the hinge knob
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, cx, cy + s * 0.80, s * 0.14, 0.0, std.math.pi * 2.0);
+    return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE FEATURE MARKS — a scatter and a wild are not creatures, they are SIGILS. Both get a ring, because a
+// ring is the one thing a base card never has: at a glance, "this one does something".
+// ---------------------------------------------------------------------------------------------
+fn scatterSigil(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // eight rays, long and short
+    var k: usize = 0;
+    while (k < 16) : (k += 1) {
+        const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (std.math.pi / 8.0);
+        const rad = if (k % 2 == 0) s * 1.02 else s * 0.60;
+        const px = cx + @cos(ang) * rad;
+        const py = cy + @sin(ang) * rad;
+        if (k == 0) c.cairo_move_to(cr, px, py) else c.cairo_line_to(cr, px, py);
+    }
+    c.cairo_close_path(cr);
+    // the ring, and the well inside it
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, cx, cy, s * 0.36, 0.0, std.math.pi * 2.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE COMPASS — a real instrument, painted in its own materials
+// ---------------------------------------------------------------------------------------------
+//
+// Barticus, 2026-12-19: "the compass looks like a star >>> SO the compass needs to look like a real
+// compass ... the text for all the features should NOT be needed as the pictures can be a like-like
+// representation of the object". So the scatter is not a sigil any more: it is a brass bezel, a knurled
+// rim, an ivory dial with its ring of degrees, and a red-and-slate needle resting a little off north, with
+// a pivot you could put your thumb on. No letters — a compass with an N on it is a diagram; a compass with
+// a needle is an object.
+//
+// Everything is one light, top-left, the same one the stones are lit by, so the brass and the dial agree.
+pub fn scatterPaint(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, a: f64) void {
+    const u = s;
+    const tau = std.math.pi * 2.0;
+
+    // THE SHADOW — it sits on the card rather than floating over it
+    const sh = c.cairo_pattern_create_radial(cx + u * 0.06, cy + u * 0.10, u * 0.30, cx + u * 0.06, cy + u * 0.10, u * 1.04);
+    c.cairo_pattern_add_color_stop_rgba(sh, 0.0, 0.0, 0.0, 0.0, 0.34 * a);
+    c.cairo_pattern_add_color_stop_rgba(sh, 0.78, 0.0, 0.0, 0.0, 0.22 * a);
+    c.cairo_pattern_add_color_stop_rgba(sh, 1.0, 0.0, 0.0, 0.0, 0.0);
+    c.cairo_set_source(cr, sh);
+    c.cairo_arc(cr, cx + u * 0.04, cy + u * 0.07, u * 1.02, 0.0, tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(sh);
+
+    // THE BEZEL — brass, lit from the top-left: a hot arc where the light lands and a deep chestnut opposite
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, u * 1.00, 0.0, tau);
+    const br = c.cairo_pattern_create_linear(cx - u * 0.9, cy - u * 0.9, cx + u * 0.9, cy + u * 0.9);
+    c.cairo_pattern_add_color_stop_rgba(br, 0.00, 1.00, 0.92, 0.62, a);
+    c.cairo_pattern_add_color_stop_rgba(br, 0.22, 0.92, 0.72, 0.34, a);
+    c.cairo_pattern_add_color_stop_rgba(br, 0.55, 0.72, 0.50, 0.18, a);
+    c.cairo_pattern_add_color_stop_rgba(br, 0.80, 0.55, 0.36, 0.11, a);
+    c.cairo_pattern_add_color_stop_rgba(br, 1.00, 0.86, 0.66, 0.30, a);
+    c.cairo_set_source(cr, br);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(br);
+
+    // THE KNURL — the milled edge a real bezel has, one tick every five degrees, and it is what stops the
+    // rim reading as a flat ring of gold
+    c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+    c.cairo_set_line_width(cr, @max(u * 0.020, 0.6));
+    var k: usize = 0;
+    while (k < 72) : (k += 1) {
+        const ang = @as(f64, @floatFromInt(k)) * (tau / 72.0);
+        const r0 = u * 0.945;
+        const r1 = u * 1.000;
+        c.cairo_set_source_rgba(cr, 0.26, 0.16, 0.05, if (k % 2 == 0) 0.34 * a else 0.20 * a);
+        c.cairo_move_to(cr, cx + @cos(ang) * r0, cy + @sin(ang) * r0);
+        c.cairo_line_to(cr, cx + @cos(ang) * r1, cy + @sin(ang) * r1);
+        c.cairo_stroke(cr);
+    }
+
+    // THE ANTIQUE EDGE (Barticus, 2026-12-19: "the compass is close — something extra around the
+    // circumference, old school detailed edging"). A milled band alone is a watch bezel. What makes an old
+    // instrument's rim is the HIERARCHY of rings: a chamfer at the very lip, an engraved groove, a row of
+    // BEADS between two hairlines, and then the dial. Every groove is cut twice — a dark line with a bright
+    // one riding just inside it — because that is how an engraved line catches the light on one side.
+    {
+        c.cairo_set_line_cap(cr, c.LINE_CAP_BUTT);
+        // the chamfer: the lip turns up toward the light along the sunward arc only
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, cx, cy, u * 0.984, 0.0, tau);
+        c.cairo_set_source_rgba(cr, 1.00, 0.95, 0.76, 0.34 * a);
+        c.cairo_set_line_width(cr, @max(u * 0.016, 0.5));
+        c.cairo_stroke(cr);
+        // the engraved groove: dark cut, bright inner wall
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, cx, cy, u * 0.948, 0.0, tau);
+        c.cairo_set_source_rgba(cr, 0.24, 0.14, 0.04, 0.42 * a);
+        c.cairo_set_line_width(cr, @max(u * 0.013, 0.5));
+        c.cairo_stroke(cr);
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, cx, cy, u * 0.938, 0.0, tau);
+        c.cairo_set_source_rgba(cr, 1.00, 0.90, 0.60, 0.30 * a);
+        c.cairo_set_line_width(cr, @max(u * 0.007, 0.4));
+        c.cairo_stroke(cr);
+        // THE BEADS — forty-eight of them, each a lit sphere with its own shadow on the far side, the row
+        // that says "milled by hand" rather than "printed"
+        k = 0;
+        while (k < 48) : (k += 1) {
+            const ang = @as(f64, @floatFromInt(k)) * (tau / 48.0);
+            const bx = cx + @cos(ang) * u * 0.897;
+            const by = cy + @sin(ang) * u * 0.897;
+            const brad = u * 0.0155;
+            const bg = c.cairo_pattern_create_radial(bx - u * 0.006, by - u * 0.006, brad * 0.10, bx, by, brad);
+            c.cairo_pattern_add_color_stop_rgba(bg, 0.00, 1.00, 0.95, 0.72, 0.95 * a);
+            c.cairo_pattern_add_color_stop_rgba(bg, 0.60, 0.82, 0.60, 0.24, 0.92 * a);
+            c.cairo_pattern_add_color_stop_rgba(bg, 1.00, 0.38, 0.24, 0.08, 0.92 * a);
+            c.cairo_set_source(cr, bg);
+            c.cairo_arc(cr, bx, by, brad, 0.0, tau);
+            c.cairo_fill(cr);
+            c.cairo_pattern_destroy(bg);
+        }
+        // the inner hairline that closes the beaded band off the dial
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, cx, cy, u * 0.876, 0.0, tau);
+        c.cairo_set_source_rgba(cr, 0.20, 0.12, 0.03, 0.46 * a);
+        c.cairo_set_line_width(cr, @max(u * 0.010, 0.5));
+        c.cairo_stroke(cr);
+        c.cairo_new_path(cr);
+        c.cairo_arc(cr, cx, cy, u * 0.868, 0.0, tau);
+        c.cairo_set_source_rgba(cr, 1.00, 0.93, 0.68, 0.24 * a);
+        c.cairo_set_line_width(cr, @max(u * 0.006, 0.4));
+        c.cairo_stroke(cr);
+        c.cairo_set_line_cap(cr, c.LINE_CAP_ROUND);
+    }
+
+    // THE DIAL — ivory, a hair darker at the foot so the face is a surface and not a disc of paper
+    const dl = c.cairo_pattern_create_radial(cx - u * 0.34, cy - u * 0.40, u * 0.05, cx, cy, u * 0.92);
+    c.cairo_pattern_add_color_stop_rgba(dl, 0.00, 0.98, 0.95, 0.86, a);
+    c.cairo_pattern_add_color_stop_rgba(dl, 0.62, 0.90, 0.86, 0.75, a);
+    c.cairo_pattern_add_color_stop_rgba(dl, 1.00, 0.74, 0.70, 0.60, a);
+    c.cairo_set_source(cr, dl);
+    c.cairo_arc(cr, cx, cy, u * 0.85, 0.0, tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(dl);
+
+    // THE DEGREE RING — sixty short ticks, a dozen long ones, four that are longer and darker still. That
+    // hierarchy is the thing that reads "instrument" at 96 px even before the needle is seen.
+    k = 0;
+    while (k < 60) : (k += 1) {
+        const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (tau / 60.0);
+        const major = k % 5 == 0;
+        const cardinal = k % 15 == 0;
+        const r0 = u * (if (cardinal) @as(f64, 0.60) else if (major) @as(f64, 0.68) else @as(f64, 0.745));
+        const r1 = u * 0.805;
+        c.cairo_set_source_rgba(cr, 0.10, 0.11, 0.12, (if (cardinal) @as(f64, 0.86) else if (major) @as(f64, 0.62) else @as(f64, 0.34)) * a);
+        c.cairo_set_line_width(cr, @max(u * (if (cardinal) @as(f64, 0.026) else if (major) @as(f64, 0.017) else @as(f64, 0.010)), 0.5));
+        c.cairo_move_to(cr, cx + @cos(ang) * r0, cy + @sin(ang) * r0);
+        c.cairo_line_to(cr, cx + @cos(ang) * r1, cy + @sin(ang) * r1);
+        c.cairo_stroke(cr);
+    }
+
+    // THE ROSE — the eight-point star on the dial itself, long on the cardinals and half as long between
+    // them. This one shape is what makes a disc a COMPASS: the first cut had ticks, a bezel and a needle and
+    // a reviewer read a clock, because a clock is exactly a dial with ticks and one hand. A compass card has
+    // a rose on it, and it has a red north.
+    k = 0;
+    while (k < 8) : (k += 1) {
+        const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (tau / 8.0);
+        const long = k % 2 == 0;
+        const tip = u * (if (long) @as(f64, 0.62) else @as(f64, 0.42));
+        const half = tau / 16.0 * 0.34;
+        c.cairo_new_path(cr);
+        c.cairo_move_to(cr, cx + @cos(ang) * tip, cy + @sin(ang) * tip);
+        c.cairo_line_to(cr, cx + @cos(ang - half) * u * 0.10, cy + @sin(ang - half) * u * 0.10);
+        c.cairo_line_to(cr, cx + @cos(ang + half) * u * 0.10, cy + @sin(ang + half) * u * 0.10);
+        c.cairo_close_path(cr);
+        c.cairo_set_source_rgba(cr, 0.09, 0.10, 0.11, (if (long) @as(f64, 0.42) else @as(f64, 0.26)) * a);
+        c.cairo_fill(cr);
+    }
+    // THE ROSE IS DARK; THE NEEDLE IS THE ONLY RED THING ON THE DIAL. A red north point on the rose was read
+    // as a SECOND NEEDLE ("two pointers, one at 12 and one at 11:20") — the eye needs exactly one red
+    // direction marker, and it has to be the needle that moves.
+
+    // THE CARD'S LETTERS. A compass is the one object in the world whose likeness IS its letters: a dial
+    // with ticks and a needle is a clock (a reviewer called it a pocket watch twice over). N at the top and
+    // E, S, W round the ring, in the ticks' own dark ink, small enough never to read as a caption and
+    // unmistakable as an instrument. This is not a label under the art — it is part of the object.
+    c.cairo_select_font_face(cr, "DejaVu Sans", c.FONT_SLANT_NORMAL, c.FONT_WEIGHT_BOLD);
+    c.cairo_set_font_size(cr, u * 0.235);
+    inline for (.{ .{ @as(f64, -0.5), "N" }, .{ @as(f64, 0.0), "E" }, .{ @as(f64, 0.5), "S" }, .{ @as(f64, 1.0), "W" } }) |cl| {
+        // N at TWELVE O'CLOCK. The first table added a fraction of pi on top of -90 degrees, so N was printed
+        // at nine o'clock and the red needle pointed at E: a reviewer scored it 3/10 and named exactly that.
+        const ang = cl[0] * std.math.pi;
+        const lx = cx + @cos(ang) * u * 0.635;
+        const ly = cy + @sin(ang) * u * 0.635;
+        var buf: [1:0]u8 = .{cl[1][0]};
+        var ext: c.TextExtents = undefined;
+        c.cairo_text_extents(cr, &buf, &ext);
+        c.cairo_move_to(cr, lx - ext.width * 0.5 - ext.x_bearing, ly - ext.height * 0.5 - ext.y_bearing);
+        // N is the red the needle's north half is, so the card and the needle agree
+        if (cl[0] == -0.5) {
+            c.cairo_set_source_rgba(cr, 0.66, 0.09, 0.10, 0.94 * a);
+        } else {
+            c.cairo_set_source_rgba(cr, 0.10, 0.11, 0.12, 0.80 * a);
+        }
+        c.cairo_show_text(cr, &buf);
+    }
+
+    // THE NEEDLE — resting a little west of north (a compass at rest points at the field, not at the frame).
+    // Two blades from one pivot: the north half blood red, the south half blue-slate, and both are slim
+    // lozenges, which is what a real needle is — a flat blade, never a triangle with a fat root.
+    const bear = -std.math.pi * 0.5 - 0.34; // ~19 degrees west of north
+    const nx = @cos(bear);
+    const ny = @sin(bear);
+    const px = -ny;
+    const py = nx;
+    const wide = u * 0.085;
+    // ONE NEEDLE, ONE LINE. A shadow copy offset a few degrees read as a SECOND HAND — a reviewer called the
+    // whole instrument "a clock at 11:57" because of it. So the needle is a single blade pair on one axis; the
+    // separation from the dial comes from a dark outline instead of an offset duplicate.
+    // THE BLADES FIRST: one straight needle, red to the north, ivory to the south, both slim lozenges.
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, cx + nx * u * 0.66, cy + ny * u * 0.66);
+    c.cairo_line_to(cr, cx + px * wide, cy + py * wide);
+    c.cairo_line_to(cr, cx - px * wide, cy - py * wide);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, 0.75, 0.09, 0.10, a);
+    c.cairo_fill(cr);
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, cx - nx * u * 0.56, cy - ny * u * 0.56);
+    c.cairo_line_to(cr, cx + px * wide, cy + py * wide);
+    c.cairo_line_to(cr, cx - px * wide, cy - py * wide);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, 0.97, 0.95, 0.88, a);
+    c.cairo_fill(cr);
+    // and the dark hairline round the WHOLE blade pair: a stroke, never a fill, or the dark swallows the white
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, cx + nx * u * 0.66, cy + ny * u * 0.66);
+    c.cairo_line_to(cr, cx + px * wide, cy + py * wide);
+    c.cairo_line_to(cr, cx - nx * u * 0.56, cy - ny * u * 0.56);
+    c.cairo_line_to(cr, cx - px * wide, cy - py * wide);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, 0.10, 0.10, 0.11, 0.42 * a);
+    c.cairo_set_line_width(cr, @max(u * 0.020, 0.6));
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_stroke(cr);
+    // THE PIVOT — brass cap, dark seam, one white point of light. The needle turns on it, so it has to read
+    // as a thing in the middle rather than a dot painted over two triangles.
+    c.cairo_arc(cr, cx, cy, u * 0.095, 0.0, tau);
+    c.cairo_set_source_rgba(cr, 0.20, 0.13, 0.05, a);
+    c.cairo_fill(cr);
+    const pv = c.cairo_pattern_create_radial(cx - u * 0.03, cy - u * 0.04, u * 0.004, cx, cy, u * 0.088);
+    c.cairo_pattern_add_color_stop_rgba(pv, 0.00, 1.00, 0.94, 0.70, a);
+    c.cairo_pattern_add_color_stop_rgba(pv, 0.55, 0.86, 0.66, 0.30, a);
+    c.cairo_pattern_add_color_stop_rgba(pv, 1.00, 0.52, 0.34, 0.10, a);
+    c.cairo_set_source(cr, pv);
+    c.cairo_arc(cr, cx, cy, u * 0.082, 0.0, tau);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(pv);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.75 * a);
+    c.cairo_arc(cr, cx - u * 0.026, cy - u * 0.030, u * 0.018, 0.0, tau);
+    c.cairo_fill(cr);
+
+    // THE GLASS — the little extra. Every old compass was read through a lens, and the lens is what makes a
+    // drawing of an instrument look like the OBJECT rather than a diagram of one: a broad sweep of reflected
+    // sky down the sunward side, and one thin bright arc where the glass catches the room. Clipped to the
+    // dial, so it never spills onto the brass, which is where a lens reflection would be.
+    {
+        c.cairo_save(cr);
+        c.cairo_arc(cr, cx, cy, u * 0.852, 0.0, tau);
+        c.cairo_clip(cr);
+        const gl = c.cairo_pattern_create_linear(cx - u * 0.9, cy - u * 0.9, cx + u * 0.45, cy + u * 0.55);
+        c.cairo_pattern_add_color_stop_rgba(gl, 0.00, 1, 1, 1, 0.16 * a);
+        c.cairo_pattern_add_color_stop_rgba(gl, 0.34, 1, 1, 1, 0.07 * a);
+        c.cairo_pattern_add_color_stop_rgba(gl, 0.62, 1, 1, 1, 0.0);
+        c.cairo_pattern_add_color_stop_rgba(gl, 1.00, 1, 1, 1, 0.0);
+        c.cairo_set_source(cr, gl);
+        c.cairo_paint(cr);
+        c.cairo_pattern_destroy(gl);
+        // the hard catch: a thin bright arc riding the lens curve, upper left
+        c.cairo_set_line_width(cr, @max(u * 0.013, 0.5));
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.30 * a);
+        c.cairo_arc(cr, cx - u * 0.14, cy - u * 0.10, u * 0.62, std.math.pi * 1.06, std.math.pi * 1.42);
+        c.cairo_stroke(cr);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.14 * a);
+        c.cairo_set_line_width(cr, @max(u * 0.026, 0.7));
+        c.cairo_arc(cr, cx - u * 0.14, cy - u * 0.10, u * 0.60, std.math.pi * 1.08, std.math.pi * 1.40);
+        c.cairo_stroke(cr);
+        c.cairo_restore(cr);
+    }
+
+    // THE RIM'S OUTLINE — the deck's own hairline, so the instrument has an edge like every other symbol
+    c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+    c.cairo_set_source_rgba(cr, 0.035, 0.045, 0.040, 0.60 * a);
+    c.cairo_set_line_width(cr, @max(u * 0.020, 0.7));
+    c.cairo_arc(cr, cx, cy, u * 0.995, 0.0, tau);
+    c.cairo_stroke(cr);
+}
+
+/// THE IDOL'S RAYS — "molten gold with rays and a bloom" (GAME-WORLDS §9), which was never actually drawn:
+/// the wild shipped as a bare shield, and a reviewer called it "an empty gold badge, a blank plate". Twelve
+/// tapered rays behind the shield, long and short alternating, hot white-gold, so the one symbol that must be
+/// found in a glance has a radial silhouette no other symbol has.
+pub fn wildRays(cr: *c.cairo_t, cx: f64, cy: f64, s: f64, a: f64) void {
+    // TWO BEAMS PER RAY: a wide dim halo under a narrower bright core. Hairline needles read as scratches or
+    // placeholder guides (a reviewer said exactly that) and vanish at 96 px; light off metal has a body.
+    var k: usize = 0;
+    while (k < 12) : (k += 1) {
+        const ang = -std.math.pi * 0.5 + @as(f64, @floatFromInt(k)) * (std.math.tau / 12.0);
+        const inner = s * 0.26;
+        const is_long = k % 2 == 0;
+        const outer = if (is_long) s * 1.20 else s * 0.92;
+        const px = @cos(ang);
+        const py = @sin(ang);
+        inline for (.{ .{ @as(f64, 0.085), @as(f64, 0.18) }, .{ @as(f64, 0.032), @as(f64, 0.62) } }) |beam| {
+            const half_w = s * beam[0];
+            c.cairo_new_path(cr);
+            c.cairo_move_to(cr, cx + px * inner - py * half_w, cy + py * inner + px * half_w);
+            c.cairo_line_to(cr, cx + px * inner + py * half_w, cy + py * inner - px * half_w);
+            c.cairo_line_to(cr, cx + px * outer, cy + py * outer);
+            c.cairo_close_path(cr);
+            c.cairo_set_source_rgba(cr, 1.00, 0.93, 0.58, beam[1] * if (is_long) a else a * 0.72);
+            c.cairo_fill(cr);
+        }
+    }
+    // the bloom the rays come out of
+    const bloom = c.cairo_pattern_create_radial(cx, cy, 0.0, cx, cy, s * 1.16);
+    c.cairo_pattern_add_color_stop_rgba(bloom, 0.00, 1.00, 0.98, 0.80, 0.52 * a);
+    c.cairo_pattern_add_color_stop_rgba(bloom, 0.32, 1.00, 0.90, 0.56, 0.18 * a);
+    c.cairo_pattern_add_color_stop_rgba(bloom, 1.00, 1.00, 0.86, 0.46, 0.0);
+    c.cairo_set_source(cr, bloom);
+    c.cairo_paint(cr);
+    c.cairo_pattern_destroy(bloom);
+}
+
+/// THE WILD'S INNER FIELD, on its own: the shield is a rim and a plate, and the plate has to be paintable
+/// separately. A reviewer put it exactly: with rim and plate both gold the idol is "a gold lozenge with a
+/// faint line inside" — it cannot be found by colour, which is how this game is read.
+pub fn wildInner(cx: f64, cy: f64, s: f64) [5][2]f64 {
+    return .{
+        .{ cx - s * 0.52, cy - s * 0.46 },
+        .{ cx + s * 0.52, cy - s * 0.46 },
+        .{ cx + s * 0.42, cy + s * 0.12 },
+        .{ cx, cy + s * 0.58 },
+        .{ cx - s * 0.42, cy + s * 0.12 },
+    };
+}
+
+fn wildSigil(cr: *c.cairo_t, cx: f64, cy: f64, s: f64) void {
+    // a shield with a bevelled point: the wild is the one mark that can stand anywhere, so it stands on a
+    // heraldic field rather than a letter
+    c.cairo_move_to(cr, cx - s * 0.80, cy - s * 0.72);
+    c.cairo_line_to(cr, cx + s * 0.80, cy - s * 0.72);
+    c.cairo_line_to(cr, cx + s * 0.66, cy + s * 0.22);
+    c.cairo_line_to(cr, cx, cy + s * 0.86);
+    c.cairo_line_to(cr, cx - s * 0.66, cy + s * 0.22);
+    c.cairo_close_path(cr);
+    // the inner field, so the shield has a rim of its own — one definition, shared with the painter
+    const inner = wildInner(cx, cy, s);
+    c.cairo_new_sub_path(cr);
+    for (inner, 0..) |pt, i| {
+        if (i == 0) c.cairo_move_to(cr, pt[0], pt[1]) else c.cairo_line_to(cr, pt[0], pt[1]);
+    }
+    c.cairo_close_path(cr);
+}

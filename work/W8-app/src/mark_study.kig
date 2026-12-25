@@ -1,0 +1,36 @@
+//! THE KEY GEM AT FIVE SIZES — the logo candidate, rasterised.
+//!
+//! Barticus, 2026-12-19: the kite-cut emerald's flat section is the "USB of Key", the emblem goes on the key,
+//! and "if you can make the keyhole look good on it, then its the new logo". A logo is judged at every size it
+//! will ever be stamped at, so this probe draws the stone at five sizes on the house's dark — the top one to
+//! look at, the smallest to prove the keyhole survives.
+
+const std = @import("std");
+const c = @import("c");
+const gemart = @import("gemart.kig");
+
+pub fn main() !void {
+    const W: c_int = 1500;
+    const H: c_int = 900;
+    const srf = c.cairo_image_surface_create(c.FORMAT_ARGB32, W, H);
+    const cr = c.cairo_create(srf);
+    c.cairo_set_source_rgba(cr, 0.047, 0.055, 0.062, 1.0);
+    c.cairo_paint(cr);
+
+    // ROW 1: the reel's emerald (inverted, clean, NO keyhole).  ROW 2: the mark (same stone, keyhole cut).
+    const sizes = [_]f64{ 210.0, 130.0, 72.0, 40.0, 21.0 };
+    const rows = [_]struct { cut: gemart.Cut, y: f64 }{
+        .{ .cut = .emerald, .y = 250.0 },
+        .{ .cut = .keygem, .y = 650.0 },
+    };
+    for (rows) |row| {
+        var x: f64 = 150.0;
+        for (sizes) |s| {
+            gemart.paint(cr, row.cut, x, row.y, s, .{ 0.02, 0.34, 0.10 }, .{ 0.34, 0.99, 0.44 }, 1.0);
+            x += s * 2.0 + 70.0;
+        }
+    }
+
+    _ = c.cairo_surface_write_to_png(srf, "/tmp/mark-study.png");
+    std.debug.print("mark -> /tmp/mark-study.png\n", .{});
+}

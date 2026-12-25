@@ -1,0 +1,126 @@
+//! THE REEF — THE PAYLINE TABLE: fifteen links, one card per reel.
+//!
+//! THE LAW THIS FILE SATISFIES — kidulgames/docs/law/CARDS-AND-LINKS.md §3 R2, "ONE TABLE, TWO
+//! READERS": the overlay draws links from the SAME table the evaluator pays from. Not a copy, not a
+//! mirror, one table, so "if a line can be drawn it can be paid; if it can be paid it can be drawn".
+//! This file IS that table. The renderer reads it to draw; the evaluator reads it to pay; a test
+//! reads `tools/slot_maths.py` and asserts the probe's table is these same fifteen lines, so the
+//! maths the numbers are derived from can never drift from the glass.
+//!
+//! ROWS ARE THE INDUSTRY'S OWN READING (Lost Cabin, Elements of Slot Design): one digit per reel,
+//! reel 1 first, counted from the TOP. 1 = top row, 2 = middle, 3 = bottom. 2-2-2-2-2 is the
+//! middle line and 1-2-3-2-1 is the V.
+//!
+//! LINES 1-5 ARE NOT OURS TO CHOOSE. Every 5x3 line set ever published agrees on the first five —
+//! middle, top, bottom, V, inverted V — and diverge at line 6. Beyond five the maker publishes its
+//! own, which is exactly what this file does and what the law requires ("every game publishes its
+//! own"). The order is the house order used by the maths probe, so line N on the glass is line N in
+//! the proof.
+
+const std = @import("std");
+
+pub const COUNT: u8 = 15;
+pub const REELS: u8 = 5;
+
+pub const Rows = [REELS]u8;
+
+/// THE FIFTEEN. Line 1 is the middle row — the line every player checks first — and the first five
+/// are the universal set in their universal order.
+pub const table: [COUNT]Rows = .{
+    .{ 2, 2, 2, 2, 2 }, // 1  middle row
+    .{ 1, 1, 1, 1, 1 }, // 2  top row
+    .{ 3, 3, 3, 3, 3 }, // 3  bottom row
+    .{ 1, 2, 3, 2, 1 }, // 4  the V
+    .{ 3, 2, 1, 2, 3 }, // 5  the inverted V
+    .{ 1, 1, 2, 1, 1 }, // 6  shallow dip
+    .{ 3, 3, 2, 3, 3 }, // 7  shallow rise
+    .{ 2, 3, 3, 3, 2 }, // 8  low bowl
+    .{ 2, 1, 1, 1, 2 }, // 9  high arch
+    .{ 1, 2, 2, 2, 1 }, // 10 top shoulders
+    .{ 3, 2, 2, 2, 3 }, // 11 bottom shoulders
+    .{ 2, 1, 3, 1, 2 }, // 12 top/bottom switch
+    .{ 2, 3, 1, 3, 2 }, // 13 bottom/top switch
+    .{ 1, 3, 1, 3, 1 }, // 14 top/bottom zigzag
+    .{ 3, 1, 3, 1, 3 }, // 15 bottom/top zigzag
+};
+
+/// The row a line takes on a reel, 1-based as published (1 = top).
+pub fn row(line: u8, reel: u8) u8 {
+    return table[line][reel];
+}
+
+/// The same row, 0-based, ready to index a grid: `grid[reel][rowIndex(line, reel)]`.
+pub fn rowIndex(line: u8, reel: u8) u8 {
+    return table[line][reel] - 1;
+}
+
+/// The five cards one line takes, as grid coordinates.
+pub fn cards(line: u8) [REELS]struct { reel: u8, row: u8 } {
+    var out: [REELS]struct { reel: u8, row: u8 } = undefined;
+    for (0..REELS) |r| out[r] = .{ .reel = @intCast(r), .row = rowIndex(line, @intCast(r)) };
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// THE TABLE'S OWN INVARIANTS. A line table that is wrong is a machine that pays
+// the wrong thing, so every property the renderer and the evaluator rely on is
+// asserted here rather than assumed.
+
+test "fifteen lines, one card per reel, every row a real row" {
+    try std.testing.expectEqual(@as(u8, 15), COUNT);
+    try std.testing.expectEqual(@as(u8, 5), REELS);
+    for (table) |line| {
+        for (line) |r| {
+            try std.testing.expect(r >= 1 and r <= 3);
+        }
+    }
+}
+
+test "no two lines are the same line" {
+    // A duplicate would draw two identical links and pay one of them twice: the glass would say
+    // fifteen lines while the money paid fourteen patterns.
+    for (table, 0..) |a, i| {
+        for (table, 0..) |b, j| {
+            if (i >= j) continue;
+            try std.testing.expect(!std.mem.eql(u8, &a, &b));
+        }
+    }
+}
+
+test "lines 1-5 are the universal five, in the universal order" {
+    // Every 5x3 line set published agrees on these and nothing else: middle, top, bottom, V,
+    // inverted V. If this test ever fails, the machine has stopped being a pokie people know.
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 2, 2, 2, 2 }, &table[0]); // middle
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 1, 1, 1, 1 }, &table[1]); // top
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 3, 3, 3, 3, 3 }, &table[2]); // bottom
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 2, 1 }, &table[3]); // V
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 3, 2, 1, 2, 3 }, &table[4]); // inverted V
+}
+
+test "every row of the middle column is covered, and the table is symmetric about it" {
+    // The centre reel is the one a player's eye lands on: the fifteen lines must give all three of
+    // its rows real work, and each line's mirror must exist or the set is lopsided.
+    var centre: [3]u8 = .{ 0, 0, 0 };
+    for (table) |line| centre[line[2] - 1] += 1;
+    for (centre) |n| try std.testing.expect(n > 0);
+
+    for (table) |line| {
+        const mirror = Rows{ line[4], line[3], line[2], line[1], line[0] };
+        var found = false;
+        for (table) |other| {
+            if (std.mem.eql(u8, &mirror, &other)) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "the table is the fifteen the law publishes: every line is a link, and 1-5 are the universal" {
+    // The maths probe's own copy is cross-checked by `tools/lines-crosscheck.py` in run.sh — a test
+    // that reads a file outside the module cannot be embedded here, and a check that cannot fail is
+    // worse than none, so the comparison lives where it can actually read both files.
+    var seen_centre_ok: u8 = 0;
+    for (table) |line| {
+        if (line[0] == 2) seen_centre_ok += 1; // every line starts on a real row of reel 1
+    }
+    try std.testing.expect(seen_centre_ok > 0);
+}

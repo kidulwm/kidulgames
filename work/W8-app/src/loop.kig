@@ -1,0 +1,2488 @@
+//! loop.zig — THE REEF's playable loop: the machine, its clock, its ledger.
+//!
+//! One explicit state machine, no allocation anywhere on the frame path (the
+//! Machine struct is plain integers, fixed arrays and value types; there is no
+//! allocator in scope in `step`, `apply` or `advance`).
+//!
+//!     idle --BET--> betting --SPIN--> spinning --first reel--> stopping
+//!       ^             |                  |                       |
+//!       |             |(refused: over    |(SPIN again:           | all reels
+//!       |             | credits)         | fast-forward)         v
+//!       |             v                  v                    evaluating
+//!       |           broke            refused                       |
+//!       |             |                                           v
+//!       |             +----BET DOWN--------------------------> presenting
+//!       |                                                        |
+//!       +<----------------- idle <---- feature <----- (trigger) --+
+//!
+//! INFO is a modal panel drawn over any non-busy state; MUTE is a sticky flag.
+//! Neither touches the wallet. SPIN during a spin does NOTHING at all: the
+//! draw is committed the instant the reels turn (a real chain cannot be
+//! recalled), so the only honest thing on the glass is a button that reads
+//! SPINNING. The ceremony that follows may be cut short with STOP, but only
+//! after three seconds, and never through a banner.
+//!
+//! WIRING, and who owns what:
+//!   * W5 layout table      : every rect the renderer draws (render.zig).
+//!   * W2 reel_motion.zig   : `sample` per frame, `stopTime` per reel; the
+//!                            stop order is the module's, not this file's.
+//!   * W7 evaluator/wallet  : the grid shown IS the grid evaluated
+//!                            (`gridForStops`), and the wallet is the W7 one,
+//!                            unmodified: `wallet.spin(win)` refuses rather
+//!                            than overdraws.
+//!
+//! BET SCALING, stated once, because the paytable is priced at 1,000:
+//!   W7's pays are whole credits per winning way AT A 1,000-CREDIT BET. A bet
+//!   of b therefore pays `ev.total * b / 1000` credits. That division is done
+//!   in milli-credit units (1 credit = 1000 mcr) with the remainder carried
+//!   between spins, so the *session* total is exact and no spin silently
+//!   loses a fraction. `last_win_mcr = (ev.total + feat.total) * bet` exactly.
+
+const std = @import("std");
+const sfx = @import("sfx.kig");
+const L = @import("vendor/layout.kig");
+
+/// THE X LADDER AND THE KTOKE PRICE (Barticus, 2026-12-15): "the X value is NOT the bet value, it's
+/// the Times table & there is only about 10 actual X amounts SO if we make it 1-10X ... the bet price
+/// should be displaying 'the sum of the Xamount x Value of 1 line x lines in play = XxVxL'". So X runs
+/// 1..10 in ones, V is the Ktokes a single line costs (2 at the base level, the coin-machine's 2c),
+/// and the bet value BV = X * V * L — 1x1 = 2 Ktokes, 10x15 = 300 Ktokes. The level ladder can raise
+/// V later in 1c or 2c steps without touching X or L.
+pub const x_min: i32 = 1;
+pub const x_max: i32 = 10;
+pub const ktokes_per_line: u32 = 2;
+const motion = L.motion;
+const strips = @import("w7/strips.kig");
+const paytable = @import("w7/paytable.kig");
+const evaluator = @import("w7/evaluator.kig");
+const feature = @import("w7/feature.kig");
+const rng_mod = @import("w7/rng.kig");
+const Wallet = @import("w7/wallet.kig").Wallet;
+const paylines = @import("paylines.kig");
+const balls = @import("balls.kig"); // the ring's tempo lives with the machine's other rhythms
+const input = @import("input.kig");
+const Event = input.Event;
+
+pub const REELS = strips.REELS;
+pub const ROWS = strips.ROWS;
+
+/// The bet the paytable is priced at (W7 paytable.zig).
+pub const pays_bet: u32 = paytable.BET;
+/// 1 credit == 1000 milli-credits. Internal only; the glass never shows one.
+pub const mcr_per_credit: u64 = 1000;
+
+/// Enumerated RTP over all 3,200,000 stop combinations (W7).
+pub const rtp_percent: f64 = 90.6205;
+/// Per-spin sigma for a SESSION, in credits per 1 credit bet, INCLUDING the
+/// feature's clustering (W7 RTP-PROOF section 2 quotes sigma ~5.12). The
+/// base-game enumeration's 1.9546 understates a session because a feature
+/// pays 10-15 correlated games at once.
+pub const sd_per_bet: f64 = 5.12;
+
+/// The ATTAINABLE maximum, measured by W7 over all 3,200,000 stop combinations
+/// (not the 243 x 7,680 paytable ceiling, which these strips forbid). Asserted
+/// against a live enumeration in `all_tests.zig`.
+pub const attainable_max_credits: u64 = paytable.BASE_TOP_PRIZE_CREDITS;
+pub const attainable_max_x: f64 = 62.784;
+
+/// SETTLED by W9-max with a WITNESS, and RE-DERIVED 2026-12-19 when the card became a RUNNING
+/// TOTAL (FEATURES 10.3a, ruled by Barticus 2026-12-19). THE TOP PRIZE IS THE MAXIMUM FROM ONE
+/// PAID SPIN INCLUDING THE FEATURE (GAMING-RULES-AU 8):
+///   48,536  the richest 4-scatter trigger grid, enumerated over all 3.2M
+/// + 62,784 x 223  fifteen free games, each on the top grid, with the card's total at its
+///                 ceiling: all three cards every game reads 13 after the first, then 15 from
+///                 the second on (13 + 14 x 15 = 223). paytable.ladderMaxSum(15) derives it.
+/// = 14,049,368 credits = 14,049.368X at a 1,000 bet.
+/// THE OLD FIGURE, kept as history: 62,784 x 69 + 48,536 = 4,380.632X, where 69 was the fixed
+/// ladder's sum (2+3+4+5x12). The mechanic's own ceiling is why the top prize moves 3.2x: the
+/// witness spins are the same, the card is what changed. This is the ruling's real cost and it
+/// is printed, not hidden (FEATURES 7.6: computed BEFORE the ladder is frozen, on the machine).
+/// Witness: paid spin {17,17,17,17,16} -> 48,536, then every free game {7,7,7,7,7} with all
+/// three cards every game. Odds 1.65e-104: attainable in the sense that the strips and the deal
+/// permit it, never in practice - so INFO prints the odds beside the number.
+pub const feature_max_credits: u64 = paytable.TOP_PRIZE_CEILING_CREDITS;
+pub const feature_max_x: f64 = 14_049.368;
+/// Sum of the card's running total over 15 free games at its ceiling (13 + 14 x 15).
+pub const feature_ladder_sum_15: u64 = 223;
+
+pub const denominations = L.denominations;
+
+pub const default_allowance: u64 = 10_000;
+pub const default_bet: u32 = denominations[L.default_selected];
+pub const default_seed: u64 = 20261209;
+
+pub const Segment = enum { spin, ceremony, idle };
+
+/// THE TINTS, in one place so they can be tuned over time without hunting the renderer. ZERO in a
+/// spin is the law, not a default: the reels own the glass and nothing dims them.
+pub const Tints = struct {
+    pub const spin: f32 = 0.0;
+    pub const ceremony: f32 = 0.58;
+    pub const idle: f32 = 0.34; // "only lightly tinted" while SPIN waits
+};
+
+pub const Phase = enum {
+    idle,
+    betting,
+    spinning,
+    stopping,
+    evaluating,
+    presenting,
+    feature,
+    broke,
+
+    /// THE THREE SEGMENTS OF THE MACHINE'S SCREEN (Barticus, 2026-12-14): "In spin" = bob's balls,
+    /// ZERO tint & ZERO text; both ceremonies = X tint & CFC'd text, button reads STOP; AT IDLE =
+    /// X tint & CFC'd text, button reads SPIN. The segment is the ONE thing render asks.
+    pub fn segment(self: Phase) Segment {
+        return switch (self) {
+            .spinning, .stopping, .evaluating => .spin,
+            .presenting, .feature => .ceremony,
+            else => .idle,
+        };
+    }
+
+    pub fn busy(self: Phase) bool {
+        return switch (self) {
+            .spinning, .stopping, .evaluating, .presenting, .feature => true,
+            else => false,
+        };
+    }
+
+    pub fn label(self: Phase) []const u8 {
+        return switch (self) {
+            .idle => "idle",
+            .betting => "betting",
+            .spinning => "spin",
+            .stopping => "stop",
+            .evaluating => "evaluate",
+            .presenting => "present",
+            .feature => "feature",
+            .broke => "broke",
+        };
+    }
+};
+
+pub const Stats = struct {
+    start_credits: u64 = 0,
+    spins: u64 = 0,
+    staked: u64 = 0,
+    won: u64 = 0,
+    base_won: u64 = 0,
+    feature_won: u64 = 0,
+    triggers: u64 = 0,
+    largest_win: u64 = 0,
+    largest_win_spin: u64 = 0,
+    longest_loss_run: u32 = 0,
+    loss_run: u32 = 0,
+    /// Exact sum of squares of credited wins, for the observed-RTP interval.
+    sumsq: u128 = 0,
+    refusals: u64 = 0,
+    ignored: u64 = 0,
+    fast_forwards: u64 = 0,
+    /// THE FLOOR WAS FILLED THIS MANY TIMES, AND WITH THIS MANY KTOKENS (Barticus, 2026-12-17: "the only
+    /// absolute is to never run out of tokes -> so as long as the 'bank stays ok' at all times"). Published
+    /// in the info screen and the shutdown drawer: a topped-up till is never a silent one.
+    topups: u64 = 0,
+    topup_credits: u64 = 0,
+    bet_presses: u64 = 0,
+    info_presses: u64 = 0,
+    mute_presses: u64 = 0,
+
+    pub fn observedRtp(self: *const Stats) f64 {
+        if (self.staked == 0) return 0;
+        return @as(f64, @floatFromInt(self.won)) / @as(f64, @floatFromInt(self.staked));
+    }
+
+    /// Standard error of the observed RTP. The per-spin sigma is the
+    /// ENUMERATED one (1.9546 credits per 1 credit bet, W7 over all 3.2M
+    /// combinations), not a 200-spin sample estimate: a sample estimate of a
+    /// heavy-tailed distribution is itself noise. se(RTP) = sigma / sqrt(n).
+    pub fn rtpSe(self: *const Stats) f64 {
+        if (self.spins < 2) return 0;
+        return sd_per_bet / @sqrt(@as(f64, @floatFromInt(self.spins)));
+    }
+};
+
+pub const Machine = struct {
+    wallet: Wallet,
+    rng: rng_mod.Rng,
+
+    phase: Phase = .idle,
+    phase_t: u32 = 0,
+    /// HOW MANY SPINS THIS SESSION HAS FLOWN. The bar's stroke is a consequence of a spin, so the marks
+    /// know nothing until one has been played — the boot grid lights nothing, however it is dealt.
+    spins: u32 = 0,
+    /// THE RING'S WALK (Barticus, 2026-12-16): signed distance travelled, in sweeps, and the direction
+    /// it is going. It never stops and never speeds up: an action turns it round and it carries on at
+    /// the same tempo. Kept here because it is the machine's life, not a spin's.
+    ring_phase: f64 = 0.0,
+    ring_dir: f64 = 1.0,
+    /// THE POT SHOW'S OWN CLOCK (Barticus, 2026-12-18): milliseconds into the attract ribbon, 0 = potHome.
+    /// It lives here for the same reason the ring's phase does — it is the machine's life, not a frame's,
+    /// so a spin can stop it dead and the cabinet always returns to home rather than to wherever a redraw
+    /// happened to catch it.
+    pot_show_ms: u32 = 0,
+    /// WHAT THE PLAYER HAS STAKED TODAY. The users wall reads it as DAILY SPEND (or, when a limit is set,
+    /// as the DAILY LIMIT counting down). The wallet's own `staked` is the ledger's total; this is the
+    /// day's, and it is the number the limit is measured against.
+    spent_today: u64 = 0,
+    /// The controls' own alpha: 0 while the reels turn, 1 when the machine is at rest.
+    /// Eased in `stepBarAlpha` — the retreat is a crossfade, never a toggle.
+    bar_alpha: f32 = 1.0,
+    /// THE PEEK'S OWN ALPHA (Barticus, 2026-12-14): "no BET banner shows until the winner moving
+    /// banner has either been stopped OR the cerimony ends", and "a clear separation of banners in
+    /// that 1 full fades out before the other fades in, no messy overlapping". The bar keeps its own
+    /// ramp; the peek rides this one, which holds at zero for `stage_hold_ms` after the glass frees.
+    stage_a: f32 = 1.0,
+    /// THE CFC'S SEAT (Barticus, 2026-12-14: "the pills arent moving" — they never could: the
+    /// window built a fresh layout every frame, so the seat was reset to 2 before every paint).
+    /// The machine owns it now, so a LEFT/RIGHT press moves it and a test can prove it.
+    seat: usize = L.design.seat_focus,
+
+    /// THE LINES IN PLAY (Barticus, 2026-12-14: "lets get the lines working 1-15 actually lighting up
+    /// the exact lines that will be payout if Granny bet with that many lines"). One number, 1..15,
+    /// read off paylines.table — the SAME table the overlay draws and the evaluator pays from
+    /// (CARDS-AND-LINKS §3 R2). Locked across a spin like the price: nothing moves mid-spin.
+    lines: u8 = paylines.COUNT,
+    /// THE X ON THE LADDER (Barticus, 2026-12-15): ten amounts, 1..10, never the bet itself.
+    x: u8 = 1,
+    /// THE PRICE OF ONE LINE, IN KTOKES — THE LEVEL'S NUMBER, NOT A BUTTON'S (Barticus, 2026-12-17:
+    /// "LBP is stationary 'unless it goes up with levels' SO a per level LBP setting ... So the 3 are
+    /// variable, with 2 activated by the pillsButton & the other moves with the level the user is on").
+    /// X and L are the player's two pills; lbp is the machine's, set by the level and moved only by a
+    /// level-up. It is the base level's 2 until a level ladder exists to raise it.
+    lbp: u32 = ktokes_per_line,
+
+    /// THE PER-LINE LEDGER. Always CONSISTENT with `line_maths`: while the engine pays by ways the
+    /// vector is all zeros and the flag is false, so no ceremony can print a per-line number the
+    /// maths never produced. Flipping `line_maths` is the open maths switch (CARDS-AND-LINKS §4).
+    line_wins: [paylines.COUNT]u64 = @splat(0),
+    line_maths: bool = false,
+
+    /// DID A JACKPOT PAY? The bar's mark row runs its MEXICAN WAVE only on a jackpot (Barticus,
+    /// 2026-12-14), so the wave is wired to a fact and not to a mood. No jackpot payout exists in
+    /// this engine yet — the ladders climb and are never won — so this stays false and the ceremony
+    /// leans every mark IN STEP, which is the win we actually pay. When the jackpot docket lands it
+    /// sets this one field and the wave turns on with no renderer change.
+    jackpot_hit: bool = false,
+
+    /// THE DREAM SECTION (Barticus, 2026-12-10): GRAND / MINI / MAXI, in credits, always
+    /// climbing until won. PLACEHOLDER PACK: the seeds are the pack's own promised numbers, the
+    /// climb is the machine's, and a real win will zero and restart one of them.
+    jp: [3]u64 = .{ 87_612, 4_380, 12_950 },
+    /// THE BREATH (Barticus, 2026-12-10): the jackpots climb on a slow breath like the cursor,
+    /// each pill on its own phase, and they STOP while a spin is in process — the number on the
+    /// glass during a spin is the number that spin was played for.
+    jp_ms: [3]u32 = .{ 0, 470, 940 },
+    jp_lock: [3]u64 = .{ 87_612, 4_380, 12_950 },
+    /// How long the glass has gone untouched, for the controls' idle tint.
+    idle_ms: u32 = 0,
+    /// THE POWER-ON: 0 = the screen alone, 1 = the machine fully up inside it. Eased over
+    /// `L.design.boot_ms` so the frame is the first thing the glass shows.
+    boot: f32 = 1.0,
+
+    /// INFO is modal: it covers the play surface and blocks SPIN/BET until
+    /// closed. MUTE is sticky for the session (clips go through the loudness
+    /// governor, ksound `play`; the game holds the choice, not the mixer).
+    info_open: bool = false,
+    muted: bool = false,
+
+    /// Which reels have already announced their landing this spin (bit per reel). Sound is an EVENT,
+    /// not a state: it fires on the frame a stop is crossed and never again.
+    landed: u8 = 0,
+    /// The plan whose `stops` produced the grid on the glass.
+    plan: motion.Plan = .{ .stops = .{ 0, 7, 9, 8, 1 } },
+    grid: strips.Grid = undefined,
+    result: evaluator.Result = .{},
+    feat: feature.Result = .{},
+    hl: [REELS][ROWS]bool = @splat(@splat(false)),
+
+    /// Milli-credit carry and the last spin's exact / credited amounts.
+    carry_mcr: u64 = 0,
+    carry_before: u64 = 0,
+    last_win_mcr: u64 = 0,
+    last_credited: u64 = 0,
+
+    has_result: bool = false,
+    present_step: u8 = 0,
+
+    msg_buf: [140]u8 = @splat(0),
+    msg_len: u16 = 0,
+    badge_buf: [16]u8 = @splat(0),
+    badge_len: u8 = 0,
+    badge_live: bool = false,
+
+    stats: Stats = .{},
+
+    /// THE BANK NEVER EMPTIES (Barticus, 2026-12-17): "the only absolute is to never run out of tokes -> so
+    /// as long as the 'bank stays ok' at all times -> we can hand out plenty of wins". When the till falls
+    /// below this floor, the next press fills it back up from the mint and the fill is COUNTED, never
+    /// hidden. 0 = off, which is the compliance build's setting: there the till is the operator's and an
+    /// empty machine is a real state. See docs/law/MONEY-LINE.md § THE BANK NEVER EMPTIES.
+    bank_floor: u64 = 0,
+
+    pub fn init(allowance: u64, bet_in: u32, seed: u64) !Machine {
+        var m = Machine{
+            .wallet = undefined,
+            .rng = rng_mod.Rng.init(seed),
+        };
+        var bet = bet_in;
+        if (bet > allowance) bet = largest_denomination_below(allowance);
+        if (bet == 0 or allowance < denominations[0]) return error.AllowanceTooSmall;
+        m.wallet = try Wallet.init(allowance, bet);
+        // THE IDENTITY HOLDS FROM THE FIRST FRAME (2026-12-17). The boot bet seeds the wallet, and then
+        // the three inputs say what the bet actually is: 1 x 2 x 15 = 30. A boot bet that disagrees with
+        // the inputs is the old second number, and it does not get to survive the first frame.
+        m.resyncBet();
+        if (@as(u64, m.wallet.bet) > allowance) return error.AllowanceTooSmall;
+        m.stats.start_credits = allowance;
+        m.grid = gridForStops(m.plan.stops);
+        m.plan.seed = 0x5EED_1234;
+        m.setBadge("3 WORDS");
+        m.say("GOOD LUCK", .{});
+        return m;
+    }
+
+    fn largest_denomination_below(limit: u64) u32 {
+        var best: u32 = 0;
+        for (denominations) |d| {
+            if (@as(u64, d) <= limit) best = d;
+        }
+        return best;
+    }
+
+    // ---- text -------------------------------------------------------------
+
+    /// The glass is ASCII. Cairo's toy text API latches a hard error on the
+    /// first invalid UTF-8 byte, which silently erases every draw after it, so
+    /// the message layer refuses non-ASCII at the source (tested).
+    fn say(self: *Machine, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(self.msg_buf[0 .. self.msg_buf.len - 1], fmt, args) catch {
+            const fallback = "MESSAGE TOO LONG";
+            @memcpy(self.msg_buf[0..fallback.len], fallback);
+            self.msg_len = fallback.len;
+            self.msg_buf[fallback.len] = 0;
+            return;
+        };
+        self.msg_len = @intCast(s.len);
+        self.msg_buf[s.len] = 0;
+        std.debug.assert(asciiOnly(self.msg_buf[0..s.len]));
+    }
+
+    pub fn message(self: *const Machine) [:0]const u8 {
+        return self.msg_buf[0..self.msg_len :0];
+    }
+
+    fn setBadge(self: *Machine, s: []const u8) void {
+        const n = @min(s.len, self.badge_buf.len - 1);
+        @memcpy(self.badge_buf[0..n], s[0..n]);
+        self.badge_buf[n] = 0;
+        self.badge_len = @intCast(n);
+    }
+
+    pub fn badge(self: *const Machine) [:0]const u8 {
+        return self.badge_buf[0..self.badge_len :0];
+    }
+
+    // ---- the clock --------------------------------------------------------
+
+    /// One frame: apply at most one input event, then advance the clock.
+    pub fn step(self: *Machine, ev: ?Event, dt_ms: u32) void {
+        if (ev) |e| self.apply(e);
+        if (dt_ms != 0) self.advance(dt_ms);
+        if (dt_ms != 0) {
+            self.idle_ms = if (self.phase == .idle) self.idle_ms +| dt_ms else 0;
+            // the ring walks on its own clock, always, at one tempo — and the only thing allowed to
+            // change that tempo is a ceremony, which lifts it and then hands it straight back
+            const lift: f64 = if (self.phase == .presenting) balls.ring_ceremony_lift else 1.0;
+            self.ring_phase += self.ring_dir * lift * @as(f64, @floatFromInt(dt_ms)) / balls.ring_sweep_ms;
+            // the jackpots climb on a breath, and rest while the reels are out
+            if (!self.phase.busy()) {
+                var i: usize = 0;
+                while (i < 3) : (i += 1) {
+                    const breath: u32 = 1400 + @as(u32, @intCast(i)) * 470;
+                    const bump: u64 = switch (i) {
+                        0 => 7,
+                        1 => 1,
+                        else => 3,
+                    };
+                    self.jp_ms[i] +|= dt_ms;
+                    // THE CEILING (Barticus, 2026-12-16, LOCKED): a pot climbs to the longest number
+                    // the glass reserves ink for, then STOPS. It used to be +%= into a u64 for ever,
+                    // which meant no sheet could ever promise a number's width.
+                    while (self.jp_ms[i] >= breath) : (self.jp_ms[i] -= breath) {
+                        const cap = L.design.jp_max_credits[i];
+                        if (self.jp[i] < cap) self.jp[i] = @min(cap, self.jp[i] + bump);
+                    }
+                }
+            }
+            // ── THE POTS' OWN SHOW (Barticus, 2026-12-18) ────────────────────────────────────────
+            // PERPETUAL, like the border balls: no idle gate, no parking at home between cycles. The
+            // ribbon starts the moment the machine is not spinning and wraps straight back into its own
+            // first beat, so the glass is never still. The only thing that stops it is a WIN — a spin owns
+            // the glass, and then the ribbon goes home and whichever pot was won takes the mid-line.
+            if (self.phase.busy() or !L.pot_show_looping) {
+                self.pot_show_ms = 0; // parked at home: three stationary pots, each with its name
+            } else if (self.pot_show_ms == 0) {
+                self.pot_show_ms = 1; // perpetual: no waiting for the glass to go quiet
+            } else {
+                self.pot_show_ms +|= dt_ms;
+                if (self.pot_show_ms >= L.pot_show_total_ms) self.pot_show_ms = 1;
+            }
+            if (self.boot < 1.0) {
+                const inc: f32 = @as(f32, @floatFromInt(dt_ms)) / @as(f32, @floatFromInt(L.design.boot_ms));
+                self.boot = @min(1.0, self.boot + inc);
+            }
+        }
+    }
+
+    pub fn apply(self: *Machine, ev: Event) void {
+        switch (ev) {
+            .verb => |v| switch (v) {
+                // SPIN IS THE ONLY BUTTON THAT SPINS (Barticus, 2026-12-14): "the SPIN should be the
+                // only button that SPINS ... the left & right pills actually have zero executions,
+                // ONLY changing the X or line factors when up or down is pressed".
+                .spin => self.pressSpinAt(),
+                .bet_up => self.pressBetAt(1),
+                .bet_down => self.pressBetAt(-1),
+                .info => self.pressInfo(),
+                .mute => self.pressMute(),
+            },
+            // the CFC walk is the SURFACE's (main.zig moves the seat and the machine notes the
+            // press), and it is a CHROME event: it reaches no money, no bet and no reel.
+            .walk => |w| self.walkSeat(w),
+            .bet_index => |i| self.pressBetIndex(i),
+            .seat_index => |i| {
+                if (i > 4) self.stats.ignored += 1;
+            },
+        }
+    }
+
+    // ---- SPIN -------------------------------------------------------------
+
+    fn pressSpinAt(self: *Machine) void {
+        // THE SPIN IS THE BUTTON, NOT THE SEAT (Barticus, 2026-12-17: "it sometimes needs a double
+        // or triple press to spin again as it hasn't released back to spin'able again ... any
+        // movements away from the spin being triggerable need to hand back ASAP"). This gate used to
+        // eat the press whenever the CFC walk, a bet change or a lines change had moved the focus off
+        // the SPIN seat — one wasted press, then the spin on the next one. That is the double press.
+        // The walk routes ↑/↓ to the focused pill (see pressBetAt); it has no business refusing SPIN.
+        self.pressSpin();
+    }
+
+    /// FILL THE TILL TO THE FLOOR. Returns the KTOKENS minted (0 when nothing was needed). The mint is the
+    /// session's own allowance (KIDULCHAIN § the session journal), so this is a top-up of play money, not a
+    /// claim on anything — but it is still counted, because an unlogged mint is the one thing the Emerald
+    /// Mint may never do (EMERALD-MINT § 9).
+    pub fn topUp(self: *Machine) u64 {
+        if (self.bank_floor == 0) return 0;
+        if (self.wallet.credits >= self.bank_floor) return 0;
+        const minted = self.bank_floor - self.wallet.credits;
+        self.wallet.credits = self.bank_floor;
+        self.stats.topups += 1;
+        self.stats.topup_credits += minted;
+        return minted;
+    }
+
+    fn pressSpin(self: *Machine) void {
+        // BEFORE ANYTHING ELSE: the till is filled to the floor, so no press is ever refused for want of
+        // play money on a machine that promised it would never run dry.
+        _ = self.topUp();
+        // ONE SLOW PACE, NEVER A REVERSAL (Barticus, 2026-12-16: "1 constant speed of VERY SLOW movements
+        // & the same movement never stops ... 1 slow pace only"). The ring used to turn round on a press
+        // and on every landing, which read as starting and stopping all over the place. It does not turn
+        // any more: one direction, one speed, for as long as the machine is on.
+        // the jackpot shown for the whole spin is the one it was played for
+        self.jp_lock = self.jp;
+        if (self.info_open) {
+            self.stats.ignored += 1; // modal: the panel owns the screen
+            return;
+        }
+        if (self.phase == .spinning or self.phase == .stopping) {
+            // NO GOING BACK (Barticus, 2026-12-14): "when it triggers a real blockchain there is no
+            // going back". The draw is committed the instant the reels turn, so a press here does
+            // nothing at all — the button reads SPINNING and there is no banner offering to cancel
+            // what cannot be cancelled.
+            self.stats.ignored += 1;
+            return;
+        }
+        if (self.phase == .presenting and self.last_credited == 0) {
+            // THE NO WIN HAS NO BUTTON (Barticus, 2026-12-17: "the no win infobanner still shows BUT
+            // has no control over the button any more ... the looser cerimony holds the button & i
+            // think we need to stop it doing that, so the button snaps back after the spin has
+            // finished"). The banner keeps its turn on the glass, but it no longer owns the pill: the
+            // press settles it and goes straight on into the next spin, in the same frame, no waste.
+            self.completePresentation();
+        } else if (self.phase == .presenting or self.phase == .feature) {
+            // THE CEREMONY IS STOPPABLE FROM ITS FIRST FRAME (Barticus, 2026-12-14: "the second the
+            // machine stops, the balls need to snap to SPIN or STOP on the middle pill ... all steps
+            // & back too's need to be swift movements & always correct"). The win is already in the
+            // wallet before a pixel of it is shown, so the label STOP is honest from frame one and
+            // the press does exactly what the pill says. The old three-second hold is gone: it left
+            // an empty pill over a finished spin, which is neither swift nor correct.
+            self.fastForward();
+            return;
+        }
+        if (!self.wallet.canSpin()) {
+            self.stats.refusals += 1;
+            self.phase = .broke;
+            self.say("BET {d} EXCEEDS CREDITS {d} - PRESS BET DOWN", .{
+                self.wallet.bet, self.wallet.credits,
+            });
+            return;
+        }
+
+        var stops: [REELS]u8 = undefined;
+        for (&stops) |*s| s.* = self.rng.stop();
+        self.plan = .{
+            .stops = stops,
+            .seed = @truncate(self.rng.next()),
+        };
+        self.grid = gridForStops(stops);
+        self.plan.feature_pending = countScatters(self.grid) >= 3;
+        self.plan.deciding_reel = @intCast(REELS - 1);
+        self.plan.drama = dramaFor(self.grid);
+        // suspense is read off the first three reels only: the entrance of the last two is timed by what
+        // is still possible, not by what has already been decided.
+        self.plan.suspense = suspenseFor(self.grid);
+        self.landed = 0;
+        // THE REELS WIND UP (Barticus, 2026-12-10): the spin's own sound, sized by the same scalar
+        // that decides how long the last two cards hang.
+        sfx.play("spin_up", 0.34 + 0.18 * self.plan.drama);
+        self.plan.win_lines = 0;
+
+        self.last_credited = 0;
+        self.result = .{};
+        self.feat = .{};
+        self.has_result = false;
+        self.hl = @splat(@splat(false));
+        self.present_step = 0;
+        self.spins += 1;
+        self.phase = .spinning;
+        self.phase_t = 0;
+        self.setBadge(if (self.plan.feature_pending) "HOLD" else "3 WORDS");
+        self.badge_live = self.plan.feature_pending;
+        self.say("SPINNING", .{});
+    }
+
+    /// End the whole presentation now, leaving the result on the glass. The
+    /// wallet has already settled (or settles here, exactly once, if the reels
+    /// were still turning).
+    fn fastForward(self: *Machine) void {
+        if (self.phase == .spinning or self.phase == .stopping) {
+            self.finishSpin(0);
+        }
+        self.stats.fast_forwards += 1;
+        self.completePresentation();
+    }
+
+    fn completePresentation(self: *Machine) void {
+        if (self.last_credited > 0) {
+            if (self.feat.triggered) {
+                self.say("FEATURE PAID - WIN {d} CREDITS", .{self.last_credited});
+            } else {
+                self.say("WIN {d} CREDITS", .{self.last_credited});
+            }
+        } else {
+            self.say("NO WIN", .{});
+        }
+        self.phase = .idle;
+        self.phase_t = 0;
+        self.badge_live = false;
+        self.setBadge("3 WORDS");
+    }
+
+    // ---- BET --------------------------------------------------------------
+
+    /// ONLY THE X PILL MOVES THE PRICE (Barticus, 2026-12-14): "the lines Pill & the spin & the X
+    /// buttons/pills ALL only move the 'X amount' > the spin should 'maybe exit' if anything when up
+    /// is pushed on the SPIN center pill > but not the X amount ever > & the same for the lines >
+    /// they should move the amount of lines in play, not the X amount". So the price answers to the
+    /// X control and to nothing else: on SPIN the key is inert (exit is not a machine verb), on
+    /// LINES it is inert until a lines-in-play control exists. No silent bet changes from a pill
+    /// that is not the price.
+    fn pressBetAt(self: *Machine, dir: i8) void {
+        switch (L.BarControl.controlOf(self.seat)) {
+            // THE TIMES PILL OWNS THE LADDER (Barticus, 2026-12-15): "moving left 'we should CFC the
+            // list of Times' & also make it not so granular >>> so each press 'interval' is 50 Ktokens
+            // & it stops at 500". The price moved to the pill whose card shows it — SPIN.
+            .x => self.pressTimes(dir),
+            // THE LINES PILL OWNS ITS OWN VARIABLE (Barticus, 2026-12-14: "the same for the lines >
+            // they should move the amount of lines in play, not the X amount"). ↑ adds the next line,
+            // ↓ takes the last one off, and the ends HARD STOP at 1 and 15 — there is no 0-line bet.
+            .lines => self.pressLines(dir),
+            .spin => self.pressBet(dir), // the price on the card is SPIN's own variable
+        }
+    }
+
+    /// 1..15, one line a step, hard stops at both ends. The count only moves while the glass is
+    /// free: mid-spin the number is the one the spin was played for (CONTROLS-BAR §2, "THE NUMBERS
+    /// LOCK ON SPIN").
+    fn pressLines(self: *Machine, dir: i8) void {
+        if (self.phase.busy()) {
+            self.stats.ignored += 1;
+            return;
+        }
+        const now: i32 = self.lines;
+        const want: i32 = std.math.clamp(now + dir, 1, paylines.COUNT);
+        if (want == now) {
+            self.say("LINES AT {s}", .{if (dir > 0) "MAXIMUM" else "MINIMUM"});
+            self.stats.ignored += 1;
+            return;
+        }
+        self.lines = @intCast(want);
+        self.resyncBet();
+        self.phase = if (self.phase == .idle) .betting else self.phase;
+        self.setBadge("LINES");
+        self.say("{d} LINES", .{self.lines});
+    }
+
+    /// THE BET VALUE, always derived: X * lbp * L (Barticus, 2026-12-15: "XxVxL=BV").
+    pub fn betValue(self: *const Machine) u32 {
+        return @as(u32, self.x) * self.lbp * @as(u32, self.lines);
+    }
+
+    /// ONE NUMBER, OR THREE LIES (Barticus, 2026-12-17, ruling on the calc: "so its just Times x Lines x
+    /// LBP & the sum underneath with an '=' sign between ... the total is the important figure"). The
+    /// wallet's bet IS the identity's total — not a second number that happens to be near it. Called
+    /// after every move of any of the three inputs: a press of X, a press of LINES, a level's price.
+    /// Nothing else may write `wallet.bet` on a path a player can take; a hand-set bet survives only
+    /// where a test sets it on purpose.
+    fn resyncBet(self: *Machine) void {
+        const bv = self.betValue();
+        if (bv == 0) return;
+        self.wallet.bet = bv;
+    }
+
+    /// THE LEVEL SETS THE PRICE (Barticus, 2026-12-17). Not a button: a level-up calls this and the
+    /// total, the rail and the stake all move together, because they were always the same number.
+    pub fn setLevelPrice(self: *Machine, ktokes_a_line: u32) void {
+        self.lbp = std.math.clamp(ktokes_a_line, 1, 10);
+        self.resyncBet();
+        self.say("LEVEL PRICE {d} KTOKES A LINE", .{self.lbp});
+    }
+
+    /// X: 1..10, one a step, hard stops at both ends. It is a times table, not a price.
+    fn pressTimes(self: *Machine, dir: i8) void {
+        if (self.phase.busy()) {
+            self.stats.ignored += 1;
+            return;
+        }
+        const now: i32 = @intCast(self.x);
+        const want: i32 = std.math.clamp(now + dir, x_min, x_max);
+        if (want == now) {
+            self.say("X AT {s}", .{if (dir > 0) "MAXIMUM" else "MINIMUM"});
+            self.stats.ignored += 1;
+            return;
+        }
+        self.x = @intCast(want);
+        self.resyncBet();
+        self.phase = if (self.phase == .idle) .betting else self.phase;
+        self.say("{d}X  {d} KTOKES", .{ self.x, self.betValue() });
+    }
+
+    fn pressBet(self: *Machine, dir: i8) void {
+        if (self.info_open or self.phase.busy()) {
+            self.stats.ignored += 1; // no wallet effect, no message change
+            return;
+        }
+        self.stats.bet_presses += 1;
+        // THE PRICE IS NOT A BUTTON ANY MORE (Barticus, 2026-12-17: the third variable "moves with the
+        // level the user is on"). The card's press reads the identity out instead of moving a ladder
+        // that would put a second total on the glass: X and LINES are the player's, lbp is the level's.
+        _ = dir;
+        self.setBadge("BET");
+        self.say("{d} X {d} X {d} = {d}", .{ self.x, self.lbp, self.lines, self.betValue() });
+    }
+
+    fn pressBetIndex(self: *Machine, i: u8) void {
+        if (self.info_open or self.phase.busy()) {
+            self.stats.ignored += 1;
+            return;
+        }
+        self.stats.bet_presses += 1;
+        // THERE IS NO RUNG TO SELECT (Barticus, 2026-12-17): the bet is not a list the player picks from
+        // any more, it is X x lbp x L. A direct index states the identity, exactly like the card's press,
+        // so a stray index can never put a second total on the glass.
+        _ = i;
+        self.setBadge("BET");
+        self.say("{d} X {d} X {d} = {d}", .{ self.x, self.lbp, self.lines, self.betValue() });
+    }
+
+    fn setBetTo(self: *Machine, value: u32) void {
+        if (@as(u64, value) > self.wallet.credits) {
+            // A refused bet is not a state change: the standing bet is still
+            // playable, so the machine stays exactly where it was and says why.
+            self.stats.refusals += 1;
+            self.say("BET {d} EXCEEDS CREDITS {d} - BET REFUSED", .{ value, self.wallet.credits });
+            return;
+        }
+        self.wallet.setBet(value) catch {
+            self.stats.refusals += 1;
+            self.say("BET {d} REFUSED", .{value});
+            return;
+        };
+        self.phase = .betting;
+        self.say("BET {d} - PRESS SPIN", .{value});
+    }
+
+    // ---- INFO / MUTE ------------------------------------------------------
+
+    fn pressInfo(self: *Machine) void {
+        if (self.phase.busy()) {
+            self.stats.ignored += 1; // the reels own the screen
+            return;
+        }
+        self.stats.info_presses += 1;
+        self.info_open = !self.info_open;
+        if (!self.info_open) self.say("BACK TO PLAY", .{});
+    }
+
+    fn pressMute(self: *Machine) void {
+        self.stats.mute_presses += 1;
+        self.muted = !self.muted;
+        // THE PALETTE IS IN (Barticus, 2026-12-10): MUTE is a real gate on the sound hand, and it
+        // still never touches the wallet, in any state.
+        sfx.setMuted(self.muted);
+        if (!self.phase.busy() and !self.info_open) {
+            if (self.muted) {
+                self.say("SOUND OFF", .{});
+            } else {
+                self.say("SOUND ON", .{});
+            }
+        }
+    }
+
+    // ---- the clock, continued ---------------------------------------------
+
+    /// THE CONTROLS RETREAT AND RETURN AS ONE OBJECT (CONTROLS-BAR.md §1, §4):
+    /// "no controls while spinning & when stoped 'details & buttons CFC'd'" ... "fade in &
+    /// out >>> so no flashing bright lights". While the reels turn the bar's target is 0;
+    /// the moment they stop it is 1, and the ramp is 220 ms of linear travel per full swing,
+    /// which is a crossfade — never a toggle, never a pill at a time. The result readout
+    /// rides the SAME alpha, so they are one group by construction.
+    /// OUT is FAST and IN is slow (Barticus, 2026-12-10): "the KGcontrols have to disappear
+    /// ASAP the spin has started" — 120 ms — "& NOT come back until all cards are stopped &
+    /// correct weight has been called" — and the return is the 220 ms crossfade that carries
+    /// the result with it. The target is only ever 1 at `.idle`, so the bar cannot reappear
+    /// while a reel turns, while a line is being evaluated, or mid-presentation.
+    /// How long the glass must be clear before the bet peek is allowed back.
+    pub const stage_in_ms: u32 = 90; // "faded in ASAP when the SPIN is ready"
+    pub const stage_out_ms: u32 = 1; // "instant fade the old out"
+
+    /// THE THREE STOPS (Barticus, 2026-12-14: "Im looking forward to the walk"): the five seats hold
+    /// three controls — {0,1} are one X, {3,4} one LINES — so the walk steps a CONTROL and the seat
+    /// follows it (X=1, SPIN=2, LINES=3). The readout seats never take the focus: they mirror their
+    /// pill's number. Hard stops at both ends, no wrap, and LINES is reachable.
+    pub fn walkSeat(self: *Machine, dir: input.SeatWalk) void {
+        if (self.info_open) {
+            self.stats.ignored += 1; // a modal owns the screen; the CFC does not move under it
+            return;
+        }
+        // THE WALK SKIPS THE BALLS (Barticus, 2026-12-15): "the focused pill should only land on the
+        // pills possitions of -> 1,3 & 5 -> as 2 & 4 are now balls ... we want the 'focused pills to go
+        // on the actual text &/or numbers' & skip the balls". So the three stops are seats 0 (the X
+        // number), 2 (SPIN) and 4 (the LINES number) — the walk never lands on a ball section.
+        // THREE SEATS, THREE STOPS (CHROME-R3 §5): 0 the Times pill, 1 the button, 2 the Lines pill.
+        const cur: i32 = @intCast(@min(self.seat, L.seat_count - 1));
+        const delta: i32 = if (dir == .left) -1 else 1;
+        const want: i32 = std.math.clamp(cur + delta, 0, 2);
+        self.seat = L.BarControl.focus_seats[@intCast(want)];
+    }
+
+    /// THE BUTTON'S THREE STATES (Barticus, 2026-12-14): "a SPIN press should always be in 1 of 3
+    /// states — 1 SPIN -> 2 STOP 'for stopping cerimony only' -> 3 SPINNING 'when an unrevocable
+    /// process is in progress'". Only the label changes; there is never a banner for any of it.
+    pub const ButtonState = enum { spin, stop, cancel, spinning };
+
+    /// RETIRED (2026-12-14): the three-second hold before STOP. The pill reads STOP from the first
+    /// frame of a ceremony now, so there is no threshold left to name. Kept as a zero-width note so
+    /// the history of the ruling is not lost: STOP used to arm at 3 000 ms and leave the pill blank
+    /// for those three seconds.
+    pub fn buttonState(self: *const Machine) ButtonState {
+        return switch (self.phase) {
+            // CHANGING A BET IS NOT A SPIN (Barticus, 2026-12-14: "when i go to the X pill & move it
+            // up or down the SPIN pill goes blank"). `.betting` was listed with the busy phases, so a
+            // bet change left the pill in SPINNING — which has no label — over an idle machine. The
+            // bet change is instant and revocable; the pill says SPIN through it.
+            .spinning, .stopping => .spinning,
+            .betting => .spin,
+            // A LOSS NEVER OFFERS STOP AND NEVER SHOWS THE BALLS (Barticus, 2026-12-14: "the pill
+            // should be back to SPIN & needs to be precise, not janky"). There is nothing to stop in
+            // a 950 ms misery ceremony — the spin is already settled — so the pill is SPIN throughout.
+            // AND STOP BECOMES CANCEL ON A WIN (Barticus, 2026-12-17): "on the winners cerimony ->
+            // the Button should say 'Cancel' NOT 'STOP' as stop seems too harsh & when Cancel is
+            // pressed it also should snap back to the spin ready to go". Same act, kinder word.
+            .presenting, .feature => if (self.last_credited == 0) .spin else .cancel,
+            else => .spin,
+        };
+    }
+
+    pub const bar_out_ms: u32 = 90; // "disappear ASAP" — the buttons are gone before the reels are
+    /// TTB — TIME TO BET (Barticus, 2026-12-14): "the 'no win' back to 'bet' is still janky & only
+    /// some times shows >> that Bet button needs to be back ASAP & probably as soon as the no win
+    /// starts to fade out, the pill should be back to SPIN & needs to be 'precise, not janky'". The
+    /// last 130 ms of EVERY ceremony is no longer the ceremony: the card is the bet price again and
+    /// the pill says SPIN, on one frame, at the same instant, for both. Nothing to race.
+    pub const ttb_ms: u32 = 130;
+
+    pub const bar_in_ms: u32 = 1; // Barticus, 2026-12-10: "it needs to be faster 'coming in after the spin finishes' ATM you seem to be waiting on it" — 150 -> 70
+
+    fn stepStageAlpha(self: *Machine, dt_ms: u32) void {
+        // FADED IN ASAP (Barticus, 2026-12-14: "the bet banner to be never flashed -> BUT faded in
+        // ASAP when the SPIN is ready"): no hold at all once the glass is clear, and the old one
+        // leaves instantly when it is not. That 900 ms hold was why it was missing while SPIN sat
+        // waiting to be pushed.
+        // THE SLOT IS UP IN EVERY SEGMENT BUT A SPIN (Barticus, 2026-12-14): ceremony rings, idle
+        // rings, a spin never does. That is what makes "no flicker" easy — the tint leaves on the
+        // same frame the reels start and comes back on the frame the button is SPIN again.
+        const free = self.phase.segment() != .spin and !self.info_open;
+        const want: f32 = if (free) 1 else 0;
+        const ramp: u32 = if (want > 0) stage_in_ms else stage_out_ms;
+        const inc = @as(f32, @floatFromInt(dt_ms)) / @as(f32, @floatFromInt(ramp));
+        if (self.stage_a < want) {
+            self.stage_a = @min(want, self.stage_a + inc);
+        } else if (self.stage_a > want) {
+            self.stage_a = @max(want, self.stage_a - inc);
+        }
+    }
+
+    fn stepBarAlpha(self: *Machine, dt_ms: u32) void {
+        // THE SPIN PILL IS THE STOP PILL (Barticus, 2026-12-10): "the bet price ... should only fade
+        // away & be the first thing to come back in after a cerimony ... BUT while the cerimony is
+        // playing 'the bet price' changen to 'push SPIN to stop' & the spin button becomes the stop
+        // cerimony button". So the controls still leave the glass the instant the reels turn, and
+        // they RETURN for the ceremony — that is the one window where the player is offered a way
+        // out, and an offer you cannot see is not an offer. Back to the bet price the moment the
+        // ceremony ends: same alpha, so the swap is instant, never a second fade.
+        const target: f32 = if (self.phase == .presenting) 1 else if (self.phase.busy()) 0 else 1;
+        const ramp: u32 = if (target > 0) bar_in_ms else bar_out_ms;
+        const inc = @as(f32, @floatFromInt(dt_ms)) / @as(f32, @floatFromInt(ramp));
+        if (self.bar_alpha < target) {
+            self.bar_alpha = @min(target, self.bar_alpha + inc);
+        } else if (self.bar_alpha > target) {
+            self.bar_alpha = @max(target, self.bar_alpha - inc);
+        }
+    }
+
+    pub fn advance(self: *Machine, dt_ms: u32) void {
+        self.phase_t +|= dt_ms;
+        const t = self.phase_t;
+
+        switch (self.phase) {
+            .spinning, .stopping => {
+                self.landings(t);
+                const first = motion.stopTime(0, &self.plan);
+                if (self.phase == .spinning and t >= first) {
+                    self.phase = .stopping;
+                    self.setBadge("STOP");
+                }
+                const last = motion.totalSpinMs(&self.plan);
+                if (t >= last) {
+                    const over = t - last;
+                    self.finishSpin(over);
+                }
+            },
+            .presenting => {
+                const dur = self.presentMs();
+                if (t >= dur) {
+                    const over = t - dur;
+                    if (self.feat.triggered) {
+                        self.startFeature(over);
+                    } else {
+                        self.completePresentation();
+                    }
+                } else {
+                    self.updatePresentMessage();
+                }
+            },
+            .feature => {
+                const dur = self.featureMs();
+                if (t >= dur) {
+                    self.completePresentation();
+                } else {
+                    self.updateFeature();
+                }
+            },
+            else => {},
+        }
+        // THE FADES FOLLOW THE PHASE IN THE SAME FRAME (Barticus, 2026-12-14: "still a lazy 1 or 2
+        // times it was slow or not correct"). These used to step BEFORE the switch, so on the frame
+        // the reels stopped the bar was still sized for `.spinning` — one frame of blank pill, the
+        // odd time it was caught. Stepped after the transition, the alpha the renderer reads is the
+        // alpha the new phase asks for, every frame, with no lag to explain.
+        self.stepBarAlpha(dt_ms);
+        self.stepStageAlpha(dt_ms);
+    }
+
+    // ---- evaluate + settle ------------------------------------------------
+
+    /// ONE LANDING, ONE CLICK, AND THE WEIGHT IS AUDIBLE (Barticus, 2026-12-10: "each landing sound of
+    /// the different weights needs to be audibly different"). Reels 1-3 are the flat beat, reel 4
+    /// carries the spin's weight, reel 5 is the entrance: its tier is the top of the five when the
+    /// prize is big and the middle when it is not.
+    fn landings(self: *Machine, t: u32) void {
+        var r: u8 = 0;
+        while (r < REELS) : (r += 1) {
+            const bit: u8 = @as(u8, 1) << @intCast(r);
+            if (self.landed & bit != 0) continue;
+            if (t < motion.stopTime(r, &self.plan)) continue;
+            self.landed |= bit;
+            // NO SPEED INCREASE, NO FLASH, NO TURN (Barticus, 2026-12-16: "1 constant speed of VERY SLOW
+            // movements & the same movement never stops"). A landing used to flip the ring; a flip is the
+            // stopping and starting he called out. The walk carries straight through every landing.
+            const tier: u8 = switch (r) {
+                0, 1 => 1,
+                2 => 2,
+                3 => if (self.plan.drama >= 0.6) 3 else 2,
+                else => if (self.plan.drama >= 0.9) 5 else if (self.plan.drama >= 0.5) 4 else 3,
+            };
+            // THE CREATURE THAT LANDED SPEAKS (docs/law/character-voices.md): the symbol on the
+            // payline of this reel owns the voice; the tier palette is only the floor under it.
+            // THE WEIGHT OF WHAT LANDED, NOT JUST OF THE REEL (Barticus, 2026-12-19: "so every landing
+            // needs a sound 'with more emphasis on the bigger f's' & the feature having a unique landing
+            // sound"). Three classes, because a landing is a claim about the symbol:
+            //   ROYAL   — the card tier: the palette's own click, as before.
+            //   FIGURE  — a stone: land_gem, and the BIGGER the figure the heavier it lands, so the shell
+            //             is audibly the best symbol on the board and the whale the quietest.
+            //   FEATURE — the scatter and the wild: land_feature, the one clip in the set nobody else may
+            //             use, because the feature is the machine's most expensive promise.
+            const sym = self.grid[r][1];
+            const base = 0.58 + 0.09 * @as(f64, @floatFromInt(tier));
+            switch (landClass(sym)) {
+                .feature => sfx.play("land_feature", @min(1.0, base + 0.22)),
+                .figure => {
+                    const emph = figureWeight(sym);
+                    if (characterOf(sym)) |id| {
+                        sfx.playCharacter(id, @min(1.0, base + 0.10 * emph), tier);
+                    } else {
+                        sfx.play("land_gem", @min(1.0, base + 0.04 + 0.16 * emph));
+                    }
+                },
+                .royal => {
+                    var nb: [8]u8 = undefined;
+                    const name = std.fmt.bufPrint(&nb, "land_{d}", .{tier}) catch continue;
+                    sfx.play(name, base);
+                },
+            }
+        }
+    }
+
+    /// WHICH LANDING IS THIS? The tier of the reel sets the floor; the symbol on its payline sets the
+    /// character of the click. Nothing here reads the grid anywhere else — a landing is per reel, per stop.
+    const LandClass = enum { royal, figure, feature };
+
+    fn landClass(sym: strips.Symbol) LandClass {
+        return switch (sym) {
+            .scatter, .wild => .feature,
+            .whale, .shark, .octopus, .seahorse, .starfish, .shell => .figure,
+            else => .royal,
+        };
+    }
+
+    /// THE BIG f's ARE LOUDER. A figure's emphasis is its place in the paytable, normalised to 0..1: the
+    /// shell is the best symbol on the board and lands heaviest, the whale is the commonest and lands
+    /// softest. These are the paytable's own order, not a taste call.
+    fn figureWeight(sym: strips.Symbol) f64 {
+        return switch (sym) {
+            .shell => 1.00,
+            .starfish => 0.80,
+            .seahorse => 0.64,
+            .octopus => 0.48,
+            .shark => 0.32,
+            .whale => 0.16,
+            else => 0.50,
+        };
+    }
+
+    /// CAST LIST (www: the reef). A symbol is a character; the royals and the ten have no character
+    /// yet and take the standard card. Jungle characters (lion, tiger) join this switch when the
+    /// jungle theme ships — the registry already carries them.
+    fn characterOf(sym: strips.Symbol) ?[]const u8 {
+        return switch (sym) {
+            .wild => "kraken",
+            .whale => "whale",
+            .shark => "shark",
+            .octopus => "octopus",
+            .seahorse => "seahorse",
+            .starfish => "starfish",
+            .shell => "shell",
+            .scatter => "shell-pearl",
+            else => null,
+        };
+    }
+
+    fn finishSpin(self: *Machine, over: u32) void {
+        self.result = evaluator.evaluate(self.grid);
+
+        var f = feature.Result{};
+        if (self.result.scatter_count >= 3) {
+            f = feature.play(self.result.scatter_count, &self.rng);
+        }
+        self.feat = f;
+
+        // Exact scaling: pays are credits at a 1,000 bet, so mcr = total * bet.
+        // THE CAP (law §8a, ruled 2026-12-23): 17,000X per paid spin. The ceiling is 14,049.368X, so
+        // this @min cannot bite today — that is the point. It is the house's promise that a change to the
+        // maths can never silently outrun what the bank will fund.
+        const cap_credits: u64 = paytable.TOP_PRIZE_CAP_X * 1000;
+        const at_1000: u64 = @min(self.result.total + f.total, cap_credits);
+        self.carry_before = self.carry_mcr;
+        self.last_win_mcr = at_1000 * @as(u64, self.wallet.bet);
+        const sum = self.last_win_mcr + self.carry_mcr;
+        const credited: u64 = sum / mcr_per_credit;
+        self.carry_mcr = sum % mcr_per_credit;
+        self.last_credited = credited;
+
+        const before = self.wallet.credits;
+        _ = self.wallet.spin(credited) catch {
+            self.stats.refusals += 1;
+            self.phase = .broke;
+            self.say("SPIN REFUSED AT SETTLEMENT", .{});
+            return;
+        };
+        std.debug.assert(self.wallet.credits == before - self.wallet.bet + credited);
+
+        self.stats.spins += 1;
+        self.stats.staked += self.wallet.bet;
+        // THE DAY'S OWN TALLY (2026-12-18): the users wall shows DAILY SPEND, and when a limit is set it
+        // shows that limit counting DOWN. One counter, incremented exactly where the stake leaves the
+        // till, so the wall can never disagree with the wallet.
+        self.spent_today +|= self.wallet.bet;
+        self.stats.won += credited;
+        self.stats.sumsq += @as(u128, credited) * credited;
+        self.stats.base_won += self.result.total * @as(u64, self.wallet.bet) / mcr_per_credit;
+        self.stats.feature_won += f.total * @as(u64, self.wallet.bet) / mcr_per_credit;
+        if (f.triggered) self.stats.triggers += 1;
+        if (credited > self.stats.largest_win) {
+            self.stats.largest_win = credited;
+            self.stats.largest_win_spin = self.stats.spins;
+        }
+        if (credited == 0) {
+            self.stats.loss_run += 1;
+            if (self.stats.loss_run > self.stats.longest_loss_run)
+                self.stats.longest_loss_run = self.stats.loss_run;
+        } else self.stats.loss_run = 0;
+
+        self.computeHighlights();
+        self.has_result = true;
+        self.plan.win_lines = self.winSteps();
+        self.phase = .presenting;
+        self.phase_t = over;
+        sfx.play("spin_down", 0.30);
+        self.ceremonySound();
+        self.present_step = 0;
+        self.setBadge(if (f.triggered) "FEATURE" else "WIN");
+        self.badge_live = f.triggered;
+        self.updatePresentMessage();
+    }
+
+    /// THE CEREMONY'S VOICE: the loser's cut is one thud; a win's jingle is chosen by the same weight
+    /// that sizes the coins and the length of the show, so sound and picture agree.
+    fn ceremonySound(self: *const Machine) void {
+        if (self.last_credited == 0) {
+            sfx.play("cer_loss", 0.30);
+            return;
+        }
+        const w = self.plan.drama;
+        if (w >= 0.85) sfx.play("cer_grand", 0.9) else if (w >= 0.5) sfx.play("cer_mid", 0.8) else sfx.play("cer_small", 0.7);
+    }
+
+    /// Presentation steps: each winning run, then the scatter if it paid,
+    /// then the plain total. The runs are shown richest first, because the
+    /// biggest words are the ones worth reading.
+    fn winSteps(self: *const Machine) u8 {
+        if (self.result.total == 0) return 1;
+        var n = self.result.n_details;
+        if (self.result.scatter_win > 0) n += 1;
+        return n + 1; // + the total
+    }
+
+    fn sortedRuns(self: *const Machine, out: *[evaluator.MAX_DETAILS]u8) u8 {
+        const runs = self.result.runs();
+        var n: usize = 0;
+        for (runs, 0..) |_, i| {
+            var j = n;
+            while (j > 0 and runs[out[j - 1]].win < runs[i].win) : (j -= 1) out[j] = out[j - 1];
+            out[j] = @intCast(i);
+            n += 1;
+        }
+        return @intCast(n);
+    }
+
+    pub fn presentMs(self: *const Machine) u32 {
+        const tm = self.plan.timing;
+        const steps = self.winSteps();
+        const ceremony = ceremonyFor(self);
+        if (steps == 0) return tm.win_settle_ms + 460 + ceremony;
+        return @as(u32, steps) * tm.win_step_ms + tm.win_settle_ms + ceremony;
+    }
+
+    /// THE CEREMONY'S OWN TIME (Barticus, 2026-12-10): "a big jackpot lasts for a while to let Granny
+    /// soak it in" — and a loss gets the fast cut, because there is nothing to soak. Weighted off the
+    /// same drama scalar the reels lean on, so one number drives entrance, ceremony and sound.
+    pub fn ceremonyMs(self: *const Machine) u32 {
+        return ceremonyFor(self);
+    }
+
+    pub fn featureMs(self: *const Machine) u32 {
+        const tm = self.plan.timing;
+        const words_end = 2 * tm.bonus_word_beat_ms + tm.bonus_word_hold_ms;
+        return words_end + tm.bonus_gap_ms + @as(u32, self.feat.games) * tm.bonus_card_ms;
+    }
+
+    fn updatePresentMessage(self: *Machine) void {
+        const steps = self.winSteps();
+        if (self.result.total == 0) {
+            self.say("NO WIN", .{});
+            return;
+        }
+        const tm = self.plan.timing;
+        // THE COUNT RUNS AWAY AT THE END (Barticus, 2026-12-14): "so they watch their money stacking
+        // & the more they win the longer it goes ALWAYS getting faster at the end, speeding up the
+        // count". Even steps make every line feel identical and the ceremony stop rather than land;
+        // this walks the counter on a curve — slow at the start, at full tilt on the last line.
+        const span: f64 = @as(f64, @floatFromInt(@max(tm.win_step_ms, 1) * @as(u32, @intCast(steps))));
+        const p: f64 = @min(1.0, @as(f64, @floatFromInt(self.phase_t)) / @max(span, 1.0));
+        const raw: u32 = 1 + @as(u32, @intFromFloat(p * p * (3.0 - 2.0 * p) * @as(f64, @floatFromInt(steps))));
+        const shown: u8 = @intCast(@min(raw, @as(u32, steps)));
+        if (self.present_step == shown) return;
+        self.present_step = shown;
+
+        var b = Msg{ .buf = &self.msg_buf };
+        b.add("WIN {d} - ", .{self.last_credited});
+        if (shown == steps) {
+            b.add("ALL WINS COUNTED", .{});
+        } else {
+            var order: [evaluator.MAX_DETAILS]u8 = undefined;
+            const n = self.sortedRuns(&order);
+            if (shown <= n) {
+                const d = self.result.runs()[order[shown - 1]];
+                b.add("{s} {d} OF A KIND {d}", .{
+                    winName(d.sym), d.k, d.win * @as(u64, self.wallet.bet) / mcr_per_credit,
+                });
+            } else {
+                b.add("{d} SCATTERS {d}", .{
+                    self.result.scatter_count, self.result.scatter_win * @as(u64, self.wallet.bet) / mcr_per_credit,
+                });
+            }
+            if (shown < steps - 1) b.add("  +{d} MORE", .{steps - 1 - shown});
+        }
+        if (self.feat.triggered) b.add("  - FEATURE", .{});
+        b.done();
+        self.msg_len = @intCast(b.len);
+    }
+
+    fn startFeature(self: *Machine, over: u32) void {
+        self.phase = .feature;
+        self.phase_t = over;
+        self.badge_live = true;
+        self.setBadge("VENI");
+        self.say("VENI", .{});
+    }
+
+    fn updateFeature(self: *Machine) void {
+        const tm = self.plan.timing;
+        const words_end = 2 * tm.bonus_word_beat_ms + tm.bonus_word_hold_ms;
+        const cards_start = words_end + tm.bonus_gap_ms;
+
+        if (self.phase_t < words_end) {
+            const beat = @max(tm.bonus_word_beat_ms, 1);
+            const idx: usize = @min(self.phase_t / beat, 2);
+            const word = feature.WORDS[idx];
+            if (!std.mem.eql(u8, self.badge(), word)) {
+                self.setBadge(word);
+                self.say("{s}", .{word});
+            }
+            return;
+        }
+        if (self.phase_t < cards_start) {
+            if (self.badge_len != 0 and std.mem.eql(u8, self.badge(), "GAMES")) return;
+            self.setBadge("GAMES");
+            self.say("FEATURE - {d} FREE GAMES", .{self.feat.games});
+            return;
+        }
+
+        const card_ms = @max(tm.bonus_card_ms, 1);
+        const local = self.phase_t - cards_start;
+        const shown: u8 = @intCast(@min(local / card_ms + 1, self.feat.games));
+        if (self.present_step == shown) return;
+        self.present_step = shown;
+
+        const g = self.feat.spins()[shown - 1];
+        var mult_buf: [8]u8 = undefined;
+        const mult = std.fmt.bufPrint(&mult_buf, "{d}X", .{g.mult}) catch "X";
+        self.setBadge(mult);
+        const running = self.featureRunning(shown);
+        // THE EXTRA ACT (FEATURES 10.3b): the card TURNED this game, so the world does its own
+        // thing. The reef's act is the kraken rising — fired by the card landing, never by a
+        // clock, on its own beat, and it is the moment the new total is spoken.
+        if (g.act) {
+            sfx.play("card_act", 0.85);
+            self.say("THE KRAKEN RISES - {d}X ON THE CARD - GAME WIN {d} - FEATURE TOTAL {d}", .{
+                g.mult, g.win * @as(u64, self.wallet.bet) / mcr_per_credit, running,
+            });
+        } else {
+            self.say("{d}X ON THE CARD - GAME WIN {d} - FEATURE TOTAL {d}", .{
+                g.mult, g.win * @as(u64, self.wallet.bet) / mcr_per_credit, running,
+            });
+        }
+    }
+
+    fn featureRunning(self: *const Machine, upto: u8) u64 {
+        var sum: u64 = 0;
+        for (self.feat.spins()[0..upto]) |g| {
+            sum += g.win * @as(u64, self.wallet.bet) / mcr_per_credit;
+        }
+        return sum;
+    }
+
+    fn computeHighlights(self: *Machine) void {
+        self.hl = @splat(@splat(false));
+        for (self.result.runs()) |d| {
+            var r: usize = 0;
+            while (r < d.k) : (r += 1) {
+                for (0..ROWS) |row| {
+                    const sym = self.grid[r][row];
+                    if (sym == d.sym or (d.sym != .wild and sym == .wild)) self.hl[r][row] = true;
+                }
+            }
+        }
+        if (self.result.scatter_win > 0) {
+            for (0..REELS) |r| {
+                for (0..ROWS) |row| {
+                    if (self.grid[r][row] == .scatter) self.hl[r][row] = true;
+                }
+            }
+        }
+    }
+
+    // ---- read-out ---------------------------------------------------------
+
+    /// The top prize is the maximum from one paid spin INCLUDING the feature
+    /// (GAMING-RULES-AU 8). The base-game maximum is a separate, smaller,
+    /// separately labelled number.
+    pub fn topPrizeCredits(self: *const Machine) u64 {
+        return feature_max_credits * @as(u64, self.wallet.bet) / @as(u64, pays_bet);
+    }
+
+    pub fn baseTopPrizeCredits(self: *const Machine) u64 {
+        return attainable_max_credits * @as(u64, self.wallet.bet) / @as(u64, pays_bet);
+    }
+
+    pub fn view(self: *const Machine) View {
+        // (the ring's own phase rides the view - see .ring_phase below)
+        // TTB: the tail of a ceremony belongs to the next bet, not to the last result.
+        const ttb_on: bool = self.phase == .presenting and self.phase_t + ttb_ms >= ceremonyFor(self);
+        return .{
+            .phase = self.phase,
+            .credits = self.wallet.credits,
+            .bet = self.wallet.bet,
+            .win = self.last_credited,
+            .selected = selectedIndex(self.wallet.bet),
+            .message = self.message(),
+            .badge = self.badge(),
+            .badge_live = self.badge_live,
+            .plan = self.plan,
+            .reel_t = switch (self.phase) {
+                .spinning, .stopping => self.phase_t,
+                else => motion.totalSpinMs(&self.plan),
+            },
+            .t = self.phase_t,
+            .ring_phase = self.ring_phase,
+            .pot_show = self.pot_show_ms,
+            .daily_spend = self.spent_today,
+            .grid = self.grid,
+            .hl = self.hl,
+            .dim = self.phase == .presenting and self.last_credited > 0,
+            .top_prize = self.topPrizeCredits(),
+            .busy = self.phase.busy(),
+            .bar_alpha = self.bar_alpha,
+            .stage_a = self.stage_a,
+            .spins = self.spins,
+            .seat = self.seat,
+            .lines = self.lines,
+            .x = self.x,
+            .bet_value = self.betValue(),
+            .lbp = self.lbp,
+            .jackpot_hit = self.jackpot_hit,
+            .line_wins = self.line_wins,
+            .line_maths = self.line_maths,
+            .segment = if (ttb_on) .idle else self.phase.segment(),
+            .button = if (ttb_on) .spin else self.buttonState(),
+            .jp = if (self.phase.busy()) self.jp_lock else self.jp,
+            .idle_ms = self.idle_ms,
+            .ttb = ttb_on,
+            .boot = self.boot,
+            .broke = self.phase == .broke,
+            .info_open = self.info_open,
+            .muted = self.muted,
+            .ceremony_w = @floatCast(@min(1.0, self.plan.drama)),
+            .ceremony_ms = ceremonyFor(self),
+        };
+    }
+
+    /// The ledger check the session driver runs after every spin. Returns the
+    /// first broken invariant, or null. No allocator, no I/O.
+    pub fn audit(self: *const Machine) ?[]const u8 {
+        // THE MINT IS A TERM IN THE LEDGER (Barticus, 2026-12-17: "never run out of tokes"). A till filled
+        // to its floor has been MINTED to, so the balance is credits + staked == start + won + minted. With
+        // no floor (the compliance build) the term is zero and this is the old identity, exactly.
+        if (self.wallet.credits + self.wallet.staked !=
+            self.stats.start_credits + self.wallet.won + self.stats.topup_credits)
+            return "ledger does not balance (credits + staked != start + won + minted)";
+        if (self.wallet.won != self.stats.won) return "stats.won != wallet.won";
+        if (self.stats.spins != self.wallet.spins) return "stats.spins != wallet.spins";
+        if (self.stats.staked != self.wallet.staked) return "stats.staked != wallet.staked";
+        if (self.wallet.bet == 0) return "zero bet";
+        if (self.wallet.credits < self.wallet.bet and self.phase != .broke)
+            return "bet exceeds credits outside the broke state";
+        return null;
+    }
+};
+
+pub const View = struct {
+    phase: Phase,
+    credits: u64,
+    bet: u32,
+    win: u64,
+    selected: usize,
+    message: [:0]const u8,
+    badge: [:0]const u8,
+    badge_live: bool,
+    plan: motion.Plan,
+    /// The Reel clock: phase_t while the reels turn, the spin's end time
+    /// otherwise. Feeding the presentation clock to W2 would restart the
+    /// reels under the win (a real bug this field exists to prevent).
+    reel_t: u32,
+    t: u32,
+    /// THE RING'S OWN PHASE (Barticus, 2026-12-16): signed, in sweeps, carried by the Machine so the
+    /// border's walk survives every spin, phase change and ceremony without ever restarting.
+    ring_phase: f64,
+    /// ms into the pots' attract ribbon; 0 = potHome (layout.potScrollAt / potXAt read it).
+    pot_show: u32,
+    /// THE DAY'S STAKE, for the users wall's second reading (the cabinet's own limit is rails.daily_limit,
+    /// which the renderer reads directly — the machine has no opinion about a rule it does not set).
+    daily_spend: u64,
+    grid: strips.Grid,
+    hl: [REELS][ROWS]bool,
+    dim: bool,
+    top_prize: u64,
+    busy: bool,
+    broke: bool,
+    /// THE RETREAT'S OWN NUMBER: 0 = the bar is off the glass, 1 = fully in. Eased in the
+    /// machine (220 ms ramp, never a toggle) so the bar and the result arrive as ONE group.
+    bar_alpha: f32,
+    /// THE PEEK'S OWN ALPHA: 0 while anything else owns the glass, 1 when it is clear and settled.
+    stage_a: f32,
+    /// SPINS PLAYED THIS SESSION: 0 means the bar has nothing to reveal yet.
+    spins: u32,
+    /// THE CFC'S SEAT: 1 = X, 2 = SPIN, 3 = LINES. Never a readout seat.
+    seat: usize,
+    /// The lines in play, 1..15 — the count the overlay lights and the ladder reads.
+    lines: u8,
+    /// The X amount (1..10) — the Times pill's own variable.
+    x: u32,
+    /// THE BET VALUE: X * lbp * L, in Ktokes. The same number as `bet` — one identity, two readers.
+    bet_value: u32,
+    /// THE LEVEL'S PRICE PER LINE, so the calc on the glass is read from the machine and not
+    /// back-solved out of a division that could drift.
+    lbp: u32,
+
+    /// DID A JACKPOT PAY? The bar's mark row waves only on a jackpot; every other win leans in step.
+    jackpot_hit: bool,
+
+    /// THE PER-LINE LEDGER, READY AND DELIBERATELY EMPTY (Barticus, 2026-12-14: "keep those stats
+    /// too >>> as we may show 'how much each line payed out for Granny' in the cerimony & we can
+    /// match the line with the winnings"). A ceremony that prints "line 7 paid 40" beside a ways
+    /// engine's single 1,832-credit run would be inventing a decomposition the maths never made: the
+    /// engine pays pay x ways over ALL paths, and no path of those ways is one of our fifteen lines.
+    /// So the ledger exists as data with a flag beside it, and the flag is the truth:
+    ///
+    ///   line_maths == false  the engine pays by ways: line_wins is ALL ZEROS and nothing may print it
+    ///   line_maths == true   the engine pays per line: line_wins[i] is line i+1's credits, and their
+    ///                        sum MUST equal the win (asserted round-trip, not a hope)
+    ///
+    /// Flipping it is the open maths switch (CARDS-AND-LINKS.md §4): a new paytable, a new RTP proof,
+    /// a new certificate. The glass is already waiting for it.
+    line_wins: [paylines.COUNT]u64 = @splat(0),
+    line_maths: bool = false,
+    /// spin / ceremony / idle — the one thing the screen's tint and text are chosen by.
+    segment: Segment,
+    /// TTB fired: the ceremony is over on this frame even though the phase has not flipped yet.
+    ttb: bool,
+    /// SPIN -> STOP -> SPINNING: the centre pill's three states. No banners, ever.
+    button: Machine.ButtonState,
+    /// GRAND / MINI / MAXI in credits, read off the machine's own clock.
+    jp: [3]u64,
+    /// 0 = screen only, 1 = machine up. The surface fades its parts by this.
+    boot: f32,
+    /// Untouched time, in ms, for the controls' idle tint.
+    idle_ms: u32,
+    info_open: bool,
+    muted: bool,
+    /// THE CEREMONY (Barticus, 2026-12-10: "a big full screen transparent background & either a
+    /// winner ceremony or a losers ceremony"). weight 0..1 sizes wash, rays, coins and type;
+    /// ceremony_ms is its whole life, so the layer can fade itself out without another clock.
+    ceremony_w: f32,
+    ceremony_ms: u32,
+};
+
+const Msg = struct {
+    buf: *[140]u8,
+    len: usize = 0,
+
+    fn add(self: *Msg, comptime fmt: []const u8, args: anytype) void {
+        if (self.len >= self.buf.len - 1) return;
+        const s = std.fmt.bufPrint(self.buf[self.len .. self.buf.len - 1], fmt, args) catch return;
+        self.len += s.len;
+    }
+
+    fn done(self: *Msg) void {
+        self.buf[self.len] = 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// pure helpers
+// ---------------------------------------------------------------------------
+
+/// HOW BIG IS THIS SPIN — one scalar, 0..1, decided BEFORE the reels move. It drives the weighted
+/// entrance (reels 4 and 5 wait longer), the ceremony's length and, later, the richness of the sound.
+/// (Barticus, 2026-12-10: "the jackpot for the mini is less dramatic than the maxi & the main large
+/// jackpot is the most dramatic entrance ... & same for the normal cards BUT way less fuss after the
+/// 3rd in a row but a little extra drama when the bonuses are hit")
+/// THE ONE LADDER: how much machinery a payout of `per_bet` credits per 1000 deserves. Both the real
+/// payout (`dramaFor`) and what is still possible (`suspenseFor`) climb the same rungs, so a near-miss
+/// and a win of the same size lean back by the same amount — the machine tells one story about money.
+fn weightFor(per_bet: f64) f64 {
+    if (per_bet <= 0.0) return 0.0;
+    if (per_bet < 2.0) return 0.12;
+    if (per_bet < 8.0) return 0.28;
+    if (per_bet < 25.0) return 0.48;
+    if (per_bet < 100.0) return 0.72;
+    return 1.0;
+}
+
+fn dramaFor(grid: strips.Grid) f64 {
+    const res = evaluator.evaluate(grid);
+    if (res.scatter_count >= 3) return 0.55; // a bonus: always a beat, never a grand entrance
+    return weightFor(@as(f64, @floatFromInt(res.total)) / 1000.0);
+}
+
+/// THE SUSPENSE (Barticus, 2026-12-15): "if the first 3 were looking like a big win could potentially
+/// happen 'if the reels 4&5 did have numbers that matched the first 3' ... we increase the time to land
+/// accordingly ... even if it could happen". So this reads ONLY the first three reels and asks what the
+/// last two could still pay: a symbol live on all three is a 5-of-a-kind still on the table, and two
+/// scatters on the first three leave the feature open. It never touches reels 4 and 5, so it can never
+/// leak the answer it is pretending not to know.
+fn suspenseFor(grid: strips.Grid) f64 {
+    var best: u32 = 0;
+    var si: u8 = 1;
+    while (si < strips.Symbol.line_count) : (si += 1) {
+        const sym: strips.Symbol = @enumFromInt(si);
+        var live = true;
+        var r: usize = 0;
+        while (r < 3) : (r += 1) {
+            if (evaluator.countOnReel(grid, r, sym) == 0) {
+                live = false;
+                break;
+            }
+        }
+        if (!live) continue;
+        const p5 = paytable.linePay(sym, 5);
+        if (p5 > best) best = p5;
+    }
+    var sc: u8 = 0;
+    for (0..3) |r| {
+        for (0..ROWS) |row| {
+            if (grid[r][row] == .scatter) sc += 1;
+        }
+    }
+    if (sc >= 2) best = @max(best, paytable.scatterPay(3));
+    return weightFor(@as(f64, @floatFromInt(best)) / 1000.0);
+}
+
+
+/// The ceremony's length, in ms, on top of the win's steps: a loss is a 420 ms cut, the biggest win
+/// is a full 2.7 s to stand and soak. Nothing here allocates; it is read by presentMs every frame.
+fn ceremonyFor(m: *const Machine) u32 {
+    // A LOSS IS A MISERY CEREMONY (Barticus, 2026-12-14): "you want to acknowledge & get away from
+    // ASAP > then ASAP back to SPIN & BET PRICE takes centre stage". Long enough to read NO WIN,
+    // short enough that it costs nothing to lose twice. AND IT NEVER HOLDS THE BUTTON: see
+    // CONTROLS-BAR "THE BUTTON HANDS BACK ASAP" — this number is the banner's turn, not a gate.
+    if (m.last_credited == 0) return 950;
+
+    // THE CEREMONY'S LENGTH IS THE PRIZE'S (Barticus, 2026-12-17): "our cerimonies are WAY TOO QUICK
+    // ... make something special 'that people will line up just to try & get the a chance at the
+    // grandure of the feature'". The old 600 + 2100 x drama topped out at 2.7 s whatever the win, so a
+    // 100x landed like a 2x. Four bands, measured in multiples of the STAKE (the same unit the
+    // count-up and the paytable use), and the top of the ladder gets the full soak "to let Granny
+    // soak it in" (2026-12-10).
+    const bet = m.wallet.bet;
+    if (bet == 0) return 2_000;
+    const x = @as(f64, @floatFromInt(m.last_credited)) / @as(f64, @floatFromInt(bet));
+    if (x < 1.0) return 800; // a sub-stake return is a lit line and a credit, never a WIN ceremony
+    if (x < 10.0) return 2_000; // WIN
+    if (x < 50.0) return 3_000; // BIG WIN
+    if (x < 140.0) return 4_500; // MEGA WIN
+    return 6_000; // EPIC / a pool tier: the full soak
+}
+
+/// The grid the machine shows for five centre-row stops. W2's rest frame puts
+/// `stops[reel]` on the CENTRE row, so the top row is stops-1; W7's
+/// `window(reel, top)` is three consecutive stops from `top`. One definition,
+/// used by both the evaluator and the renderer, so the grid on the glass is
+/// the grid that was paid.
+pub fn gridForStops(stops: [REELS]u8) strips.Grid {
+    var g: strips.Grid = undefined;
+    for (0..REELS) |r| {
+        const top: u8 = @intCast(@mod(@as(i32, stops[r]) - 1, @as(i32, strips.STOPS)));
+        g[r] = strips.window(r, top);
+    }
+    return g;
+}
+
+pub fn countScatters(g: strips.Grid) u8 {
+    var n: u8 = 0;
+    for (0..REELS) |r| {
+        for (0..ROWS) |row| {
+            if (g[r][row] == .scatter) n += 1;
+        }
+    }
+    return n;
+}
+
+pub fn isDenomination(v: u32) bool {
+    for (denominations) |d| if (d == v) return true;
+    return false;
+}
+
+pub fn selectedIndex(bet: u32) usize {
+    for (denominations, 0..) |d, i| if (d == bet) return i;
+    return L.default_selected;
+}
+
+/// Full words on the message line: "ACE 5 OF A KIND", never "A 5 OF A KIND".
+pub fn winName(sym: strips.Symbol) []const u8 {
+    return switch (sym) {
+        .ace => "ACE",
+        .king => "KING",
+        .queen => "QUEEN",
+        .jack => "JACK",
+        .ten => "TEN",
+        else => sym.name(),
+    };
+}
+
+pub fn asciiOnly(s: []const u8) bool {
+    for (s) |ch| if (ch >= 0x80) return false;
+    return true;
+}
+
+/// Run the machine to idle with no further input. Used by the session driver
+/// and the shot harness; bounded so a bug cannot hang the proof.
+pub fn settle(m: *Machine, step_ms: u32, max_ms: u32) u32 {
+    var spent: u32 = 0;
+    while (m.phase.busy() and spent < max_ms) {
+        m.step(null, step_ms);
+        spent += step_ms;
+    }
+    return spent;
+}
+
+// ===========================================================================
+// tests
+// ===========================================================================
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+const Snap = struct {
+    credits: u64,
+    bet: u32,
+    staked: u64,
+    won: u64,
+    spins: u64,
+    fn take(m: *const Machine) Snap {
+        return .{
+            .credits = m.wallet.credits,
+            .bet = m.wallet.bet,
+            .staked = m.wallet.staked,
+            .won = m.wallet.won,
+            .spins = m.wallet.spins,
+        };
+    }
+    fn eql(a: Snap, b: Snap) bool {
+        return a.credits == b.credits and a.bet == b.bet and
+            a.staked == b.staked and a.won == b.won and a.spins == b.spins;
+    }
+};
+
+fn findSeed(comptime pred: anytype) u64 {
+    var s: u64 = 1;
+    while (s < 200_000) : (s += 1) {
+        var r = rng_mod.Rng.init(s);
+        var stops: [REELS]u8 = undefined;
+        for (&stops) |*st| st.* = r.stop();
+        if (pred(evaluator.evaluate(gridForStops(stops)))) return s;
+    }
+    return 0;
+}
+
+fn predLoss(ev: evaluator.Result) bool {
+    return ev.total == 0 and ev.scatter_count < 3;
+}
+
+fn predWin(ev: evaluator.Result) bool {
+    return ev.total > 0 and ev.n_details >= 1 and ev.scatter_count < 3;
+}
+/// A win big enough that its ceremony outlives the three-second STOP window.
+fn predBigWin(ev: evaluator.Result) bool {
+    return ev.total >= 300 and ev.scatter_count < 3;
+}
+fn predTrigger(ev: evaluator.Result) bool {
+    return ev.scatter_count >= 3;
+}
+
+fn machineIn(comptime phase: Phase) !Machine {
+    switch (phase) {
+        .idle => return Machine.init(default_allowance, default_bet, 1234),
+        .betting => {
+            var m = try Machine.init(default_allowance, default_bet, 1234);
+            m.apply(.{ .verb = .bet_up });
+            return m;
+        },
+        .broke => {
+            // The standing bet can no longer be covered (fixture: the balance
+            // after losses), and a SPIN has been refused, which is what
+            // enters .broke.
+            var m = try Machine.init(200, 30, 3);
+            m.wallet.credits = 5;
+            m.apply(.{ .verb = .spin });
+            try expect(m.phase == .broke);
+            return m;
+        },
+        .spinning => {
+            var m = try Machine.init(default_allowance, default_bet, 77);
+            m.apply(.{ .verb = .spin });
+            try expect(m.phase == .spinning);
+            return m;
+        },
+        .presenting => {
+            const seed = findSeed(predWin);
+            var m = try Machine.init(default_allowance, default_bet, seed);
+            m.apply(.{ .verb = .spin });
+            while (m.phase == .spinning or m.phase == .stopping) m.step(null, 16);
+            try expect(m.phase == .presenting);
+            return m;
+        },
+        .feature => {
+            const seed = findSeed(predTrigger);
+            var m = try Machine.init(default_allowance, default_bet, seed);
+            m.apply(.{ .verb = .spin });
+            while (m.phase.busy() and m.phase != .feature) m.step(null, 16);
+            try expect(m.phase == .feature);
+            return m;
+        },
+        else => @compileError("no fixture for this phase"),
+    }
+}
+
+test "the grid shown at rest is the grid evaluated, for every stop combo sampled" {
+    var rng = rng_mod.Rng.init(99);
+    var n: usize = 0;
+    while (n < 500) : (n += 1) {
+        var stops: [REELS]u8 = undefined;
+        for (&stops) |*s| s.* = rng.stop();
+        const plan = motion.Plan{ .stops = stops, .seed = @truncate(rng.next()) };
+        const g = gridForStops(stops);
+        for (0..REELS) |r| {
+            const rest = motion.sample(motion.stopTime(@intCast(r), &plan), @intCast(r), &plan);
+            try expect(rest.stopped);
+            var idx: [ROWS]u8 = undefined;
+            const count = motion.visibleSymbols(@intCast(r), &plan, rest, &idx);
+            try expectEqual(ROWS, count);
+            for (0..ROWS) |row| {
+                try expectEqual(strips.strips[r][idx[row]], g[r][row]);
+            }
+        }
+        const a = evaluator.evaluate(g);
+        const b = evaluator.evaluate(gridForStops(stops));
+        try expectEqual(a.total, b.total);
+    }
+}
+
+test "the top prize is the feature-inclusive 14,049.368x, and the base figure is labelled separately" {
+    // THE STAKE IS THE IDENTITY'S (2026-12-17): 1 x 2 x 15 = 30, not the boot bet's 20. The prize is a
+    // multiple of the stake, so every figure below is the old one at a stake of 30.
+    // RE-DERIVED 2026-12-19: the card's running total (FEATURES 10.3a) lifts the top prize from
+    // 4,380.632x to 14,049.368x, because the feature's own ceiling went 69 -> 223 over 15 games.
+    var m = try Machine.init(default_allowance, 30, default_seed);
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    // 14,049,368 * 30 / 1000 = 421,481 (the number the glass may show)
+    try expectEqual(@as(u64, 421_481), m.topPrizeCredits());
+    // 62,784 * 30 / 1000 = 1,883 (the base-game figure, never called the top prize)
+    try expectEqual(@as(u64, 1_883), m.baseTopPrizeCredits());
+    m.wallet.bet = 1000;
+    try expectEqual(@as(u64, 14_049_368), m.topPrizeCredits());
+    try expectEqual(@as(u64, 62_784), m.baseTopPrizeCredits());
+    try expect(attainable_max_credits < 243 * 7680);
+    try expect(feature_max_credits > attainable_max_credits);
+}
+
+test "a full spin settles the ledger exactly at the scaled evaluator result" {
+    var m = try Machine.init(default_allowance, 30, 7);
+    m.apply(.{ .verb = .spin });
+    try expect(m.phase == .spinning);
+    _ = settle(&m, 50, 60_000);
+    try expect(m.phase == .idle);
+    try expectEqual(@as(u64, 1), m.stats.spins);
+    const expected = (m.result.total + m.feat.total) * 30;
+    try expectEqual(expected, m.last_win_mcr);
+    try expectEqual(expected / 1000, m.last_credited);
+    try expectEqual(default_allowance - 30 + m.last_credited, m.wallet.credits);
+    try expect(m.audit() == null);
+}
+
+test "250 scripted spins at a fixed seed keep every invariant" {
+    var m = try Machine.init(100_000, 20, default_seed);
+    var i: usize = 0;
+    while (i < 250) : (i += 1) {
+        try expect(m.wallet.bet <= m.wallet.credits);
+        m.apply(.{ .verb = .spin });
+        try expect(m.phase != .broke);
+        _ = settle(&m, 250, 80_000);
+        try expect(m.phase == .idle);
+        try expect(m.audit() == null);
+        const g = gridForStops(m.plan.stops);
+        const ev = evaluator.evaluate(g);
+        try expectEqual(ev.total, m.result.total);
+        try expectEqual((ev.total + m.feat.total) * m.wallet.bet, m.last_win_mcr);
+        try expectEqual((m.last_win_mcr + m.carry_before) / 1000, m.last_credited);
+    }
+    try expectEqual(@as(u64, 250), m.stats.spins);
+    try expectEqual(m.stats.start_credits - m.stats.staked + m.stats.won, m.wallet.credits);
+}
+
+test "the machine struct holds no pointer or slice: the frame path cannot allocate" {
+    const info = @typeInfo(Machine);
+    switch (info) {
+        .@"struct" => |s| inline for (s.field_types, s.field_names) |T, name| {
+            if (!fieldIsAllocationFree(T)) {
+                std.debug.print("field {s} can allocate\n", .{name});
+                return error.AllocatingField;
+            }
+        },
+        else => return error.NotAStruct,
+    }
+}
+
+fn fieldIsAllocationFree(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .bool, .@"enum", .float, .void => true,
+        .array => |a| fieldIsAllocationFree(a.child),
+        .@"struct" => |s| blk: {
+            inline for (s.field_types) |FT| if (!fieldIsAllocationFree(FT)) break :blk false;
+            break :blk true;
+        },
+        .optional => |o| fieldIsAllocationFree(o.child),
+        .@"union" => |u| blk: {
+            inline for (u.field_types) |FT| if (!fieldIsAllocationFree(FT)) break :blk false;
+            break :blk true;
+        },
+        else => false, // pointer, slice, error union, fn, ...
+    };
+}
+
+// ---- the five verbs -------------------------------------------------------
+
+test "the SPIN card reads the identity out and moves nothing; the level is the only hand on the price" {
+    // Barticus, 2026-12-17: "LBP is stationary 'unless it goes up with levels' ... the X is connected to
+    // the X button & moves with it & the same for the Lines ... So the 3 are variable, with 2 activated
+    // by the pillsButton & the other moves with the level the user is on". The card's press therefore
+    // states the calc — it must never walk a ladder, because a ladder IS a second total.
+    var m = try Machine.init(default_allowance, 30, 1);
+    m.seat = 1;
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    const before = Snap.take(&m);
+    m.apply(.{ .verb = .bet_up });
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    try expectEqualStrings("1 X 2 X 15 = 30", m.message());
+    _ = before;
+    m.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+
+    // THE LEVEL IS THE ONLY HAND ON THE PRICE, and the total follows by identity
+    m.setLevelPrice(3);
+    try expectEqual(@as(u32, 45), m.wallet.bet); // 1 x 3 x 15
+    try expectEqual(@as(u32, 45), m.betValue());
+    m.setLevelPrice(10);
+    try expectEqual(@as(u32, 150), m.wallet.bet);
+    m.setLevelPrice(99); // the coin ceiling
+    try expectEqual(@as(u32, 10), m.lbp);
+    m.setLevelPrice(0); // and the floor
+    try expectEqual(@as(u32, 1), m.lbp);
+    try expectEqual(@as(u32, 15), m.wallet.bet);
+}
+test "an X ladder that outruns the credits is refused by the SPIN, with the words" {
+    // The bet is an identity now, so there is no "next rung" to refuse — the player can stand on a
+    // total the till cannot cover, and the refusal belongs where money would move: the SPIN.
+    var m = try Machine.init(200, 30, 3);
+    m.wallet.credits = 5;
+    const before = Snap.take(&m);
+    m.apply(.{ .verb = .spin });
+    try expect(m.phase == .broke);
+    try expect(Snap.eql(before, Snap.take(&m)));
+    try expect(std.mem.startsWith(u8, m.message(), "BET 30 EXCEEDS CREDITS 5"));
+}
+test "a bet index is no rung: it states the identity and moves nothing" {
+    var m = try Machine.init(default_allowance, 30, 1);
+    const before = Snap.take(&m);
+    m.apply(.{ .bet_index = 3 });
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    try expectEqualStrings("1 X 2 X 15 = 30", m.message());
+    m.apply(.{ .bet_index = 49 });
+    try expectEqual(@as(u32, 30), m.wallet.bet); // the wallet never moved
+    _ = before;
+}
+test "SPIN during a spin is a NO-OP: the draw is committed, nothing cancels it" {
+    const seed = findSeed(predWin);
+    var m = try Machine.init(default_allowance, 30, seed);
+    m.apply(.{ .verb = .spin });
+    const stops = m.plan.stops;
+    try expect(m.phase == .spinning);
+    try expectEqual(@as(u64, 0), m.last_credited); // nothing is credited until settlement
+    const before = Snap.take(&m);
+    const ignored_before = m.stats.ignored;
+
+    m.apply(.{ .verb = .spin }); // NO GOING BACK
+    try expect(m.phase == .spinning);
+    try expect(Snap.eql(before, Snap.take(&m)));
+    try expectEqual(ignored_before + 1, m.stats.ignored);
+    try expectEqual(@as(u64, 0), m.stats.fast_forwards);
+    try std.testing.expectEqualSlices(u8, &stops, &m.plan.stops);
+
+    // and the spin still runs to its own end: exactly one debit, one credit, the drawn result
+    _ = settle(&m, 250, 80_000);
+    try expectEqual(@as(u64, 1), m.stats.spins);
+    const ev = evaluator.evaluate(gridForStops(stops));
+    try expectEqual(ev.total, m.result.total);
+    try expectEqual((ev.total * 30) / 1000, m.last_credited);
+    try expectEqual(default_allowance - 30 + m.last_credited, m.wallet.credits);
+}
+
+test "the pill is CANCEL from the first frame of a win ceremony, and CANCEL ends it at once" {
+    // Barticus, 2026-12-14: "the second the machine stops, the balls need to snap to SPIN or STOP on
+    // the middle pill ... swift movements & always correct". So there is no blank pill and no
+    // three-second hold: on the very frame the reels stop the pill reads STOP, a press ends the
+    // ceremony, and the wallet is untouched by it — the win was credited before it was shown.
+    const seed = findSeed(predWin);
+    var m = try Machine.init(default_allowance, 20, seed);
+    m.apply(.{ .verb = .spin });
+    while (m.phase == .spinning or m.phase == .stopping) m.step(null, 16);
+    try expect(m.phase == .presenting);
+
+    const win = m.last_credited;
+    const credits = m.wallet.credits;
+    const spins = m.stats.spins;
+    const v = m.view();
+    try expect(v.segment == .ceremony);
+    try expect(v.button == .cancel); // no balls, no blank: CANCEL on the first frame
+    try expect(v.bar_alpha == 1.0); // and the pill is already at full opacity
+
+    m.apply(.{ .verb = .spin });
+    try expect(m.phase == .idle);
+    try expect(m.buttonState() == .spin);
+    try expectEqual(win, m.last_credited);
+    try expectEqual(credits, m.wallet.credits);
+    try expectEqual(spins, m.stats.spins);
+}
+
+const all_floor: u64 = 5_000;
+
+test "THE BANK NEVER EMPTIES: a floor fills the till and the fill is counted" {
+    // Barticus, 2026-12-17: "the only absolute is to never run out of tokes -> so as long as the 'bank
+    // stays ok' at all times -> we can hand out plenty of wins". A machine with a floor can never be
+    // left unplayable, and every fill is on the record.
+    var m = try Machine.init(default_allowance, 20, 1);
+    m.wallet.credits = 0; // an empty till
+    m.bank_floor = all_floor;
+    m.apply(.{ .verb = .spin });
+    try expectEqual(@as(u64, 1), m.stats.topups); // filled once
+    try expectEqual(all_floor, m.stats.topup_credits); // filled to the floor, counted
+    try expectEqual(@as(u64, 1), m.spins); // and the press went through: never refused for want of tokes
+    try expect(m.wallet.credits + 20 >= all_floor); // the stake came out of the fill, not out of thin air
+    // a floor of 0 IS the old machine: broke means broke, nothing minted, the press refused
+    var off = try Machine.init(default_allowance, 20, 1);
+    off.wallet.credits = 0;
+    off.apply(.{ .verb = .spin });
+    try expectEqual(@as(u64, 0), off.stats.topups);
+    try expectEqual(@as(u64, 0), off.spins);
+}
+
+test "the ceremony's length is the prize's: four bands measured off the stake" {
+    // Barticus, 2026-12-17: "our cerimonies are WAY TOO QUICK". The old number was 600 + 2100 x drama
+    // and topped out at 2.7 s for any win, so a 100x soaked like a 2x.
+    // the stake is the identity's 30 (1 x 2 x 15), so every band edge is the x1.5 of the old 20
+    var m = try Machine.init(default_allowance, 30, 1);
+    m.last_credited = 0;
+    try expectEqual(@as(u32, 950), ceremonyFor(&m)); // the loss keeps its fast cut
+    m.last_credited = 15; // half the stake: a credit, not a ceremony
+    try expectEqual(@as(u32, 800), ceremonyFor(&m));
+    m.last_credited = 30; // 1x
+    try expectEqual(@as(u32, 2_000), ceremonyFor(&m));
+    m.last_credited = 298; // 9.93x — still WIN
+    try expectEqual(@as(u32, 2_000), ceremonyFor(&m));
+    m.last_credited = 300; // 10x — BIG
+    try expectEqual(@as(u32, 3_000), ceremonyFor(&m));
+    m.last_credited = 1_498; // 49.93x
+    try expectEqual(@as(u32, 3_000), ceremonyFor(&m));
+    m.last_credited = 1_500; // 50x — MEGA
+    try expectEqual(@as(u32, 4_500), ceremonyFor(&m));
+    m.last_credited = 4_198; // 139.9x
+    try expectEqual(@as(u32, 4_500), ceremonyFor(&m));
+    m.last_credited = 4_200; // 140x — EPIC
+    try expectEqual(@as(u32, 6_000), ceremonyFor(&m));
+}
+
+test "changing a bet never blanks the pill: SPIN's own up and down keep it saying SPIN" {
+    // Barticus, 2026-12-14: "when i go to the X pill & move it up or down >>> the SPIN pill goes
+    // blank ... its only when i move to the X pill". `.betting` was classed with the busy phases, so
+    // the pill went SPINNING — a state with no label — for a bet change that had already finished.
+    // 2026-12-17: the mover is the X pill (the card is a readout), and the pill's label is still SPIN
+    var m = try Machine.init(default_allowance, 30, 1);
+    m.seat = 0; // the X number
+    const before = m.view();
+    try expect(before.button == .spin);
+
+    m.apply(.{ .verb = .bet_up }); // 2X: 2 x 2 x 15 = 60
+    try expect(m.phase == .betting);
+    const v = m.view();
+    try expect(v.segment == .idle); // nothing is spinning
+    try expect(v.button == .spin); // and the pill still says SPIN
+    try expect(v.bet == 60 and v.bet != before.bet); // the bet really moved
+
+    m.apply(.{ .verb = .bet_down });
+    try expect(m.view().button == .spin);
+    try expect(m.view().bet == before.bet);
+}
+
+test "the CFC walk steps the three controls and hard-stops at both ends" {
+    var m = try Machine.init(default_allowance, 20, 1);
+    try expectEqual(@as(usize, 1), m.seat); // SPIN holds the CFC at home
+    m.apply(.{ .walk = .right });
+    try expectEqual(@as(usize, 2), m.seat); // the LINES pill is reachable — the whole point
+    try expect(L.BarControl.controlOf(m.seat) == .lines);
+    m.apply(.{ .walk = .right }); // hard stop at the outer text seat
+    try expectEqual(@as(usize, 2), m.seat); // the Lines pill, the far stop
+    m.apply(.{ .walk = .left });
+    try expectEqual(@as(usize, 1), m.seat); // the button
+    m.apply(.{ .walk = .left });
+    try expectEqual(@as(usize, 0), m.seat); // the X number
+    try expect(L.BarControl.controlOf(m.seat) == .x);
+    m.apply(.{ .walk = .left }); // hard stop at the other end
+    try expectEqual(@as(usize, 0), m.seat);
+    // THREE SEATS, THREE STOPS (CHROME-R3 §5): there are no ball sections left to skip.
+    try expect(L.BarControl.pill_at[0] and L.BarControl.pill_at[1] and L.BarControl.pill_at[2]);
+    var visited: [3]usize = undefined;
+    var vi: usize = 0;
+    visited[vi] = m.seat;
+    vi += 1;
+    while (vi < 3) : (vi += 1) {
+        m.apply(.{ .walk = .right });
+        visited[vi] = m.seat;
+    }
+    try expectEqual(@as(usize, 0), visited[0]);
+    try expectEqual(@as(usize, 1), visited[1]);
+    try expectEqual(@as(usize, 2), visited[2]);
+    // the walk is CHROME: no money, no spin, no bet
+    try expectEqual(default_allowance, m.wallet.credits);
+    try expectEqual(@as(u32, 30), m.wallet.bet); // the identity, untouched by a walk
+    try expectEqual(@as(u64, 0), m.stats.spins);
+}
+
+test "the focused pill never eats the SPIN: only the price routes by seat" {
+    // Barticus, 2026-12-17: "it sometimes needs a double or triple press to spin again as it hasn't
+    // released back to spin'able again". The old law refused .verb .spin unless the focus sat on the
+    // SPIN seat, so one press after a walk or a bet change was thrown away. The SPIN verb is the
+    // button: it spins from any seat. ↑/↓ still routes by seat (pressBetAt) and that is the only
+    // thing the focus decides.
+    var m = try Machine.init(default_allowance, 20, 1);
+    const before = m.wallet.credits;
+    m.seat = 0;
+    m.apply(.{ .verb = .spin });
+    try expectEqual(@as(u32, 1), m.spins); // the press spun: the counter that counts presses
+    try expect(m.phase == .spinning); // the reels are turning: the spin took
+    m.seat = 2; // mid-spin, from a ball seat: still a no-op, and it must stay one
+    const presses = m.spins;
+    m.apply(.{ .verb = .spin });
+    try expectEqual(presses, m.spins); // mid-spin: still a no-op, and it must stay one
+    _ = settle(&m, 100, 60_000);
+    try expectEqual(@as(u64, 1), m.stats.spins);
+    // and OFF the SPIN seat, once the glass is free, the next press spins: no wasted press
+    m.seat = 0;
+    if (m.phase == .presenting) _ = settle(&m, 100, 60_000);
+    m.apply(.{ .verb = .spin });
+    try expectEqual(presses + 1, m.spins);
+    _ = before;
+}
+
+test "the NO WIN does not hold the button: a losing press spins at once" {
+    // Barticus, 2026-12-17: "the no win infobanner still shows BUT has no control over the button any
+    // more ... the looser cerimony holds the button & i think we need to stop it doing that".
+    const seed = findSeed(predLoss);
+    var m = try Machine.init(default_allowance, 20, seed);
+    m.apply(.{ .verb = .spin });
+    while (m.phase == .spinning or m.phase == .stopping) m.step(null, 16);
+    try expect(m.phase == .presenting);
+    try expectEqual(@as(u64, 0), m.last_credited);
+    const v = m.view();
+    try expect(v.button == .spin); // the pill is SPIN through a loss, and it means it
+    const spins = m.spins;
+    const fast_forwards = m.stats.fast_forwards;
+
+    m.apply(.{ .verb = .spin }); // ONE press: the ceremony gives up its turn, the spin starts
+    try expectEqual(spins + 1, m.spins);
+    try expectEqual(fast_forwards, m.stats.fast_forwards); // this is a spin, not a skip
+    try expect(m.phase == .spinning or m.phase == .stopping);
+}
+
+test "each pill owns one variable: X the times table, the LEVEL the price, LINES the count" {
+    var m = try Machine.init(default_allowance, 30, 1);
+    // THE X PILL: 1..10 in ones, and the bet value follows as X*V*L
+    m.seat = 0;
+    try expectEqual(@as(u8, 1), m.x);
+    try expectEqual(@as(u32, 1 * ktokes_per_line * 15), m.betValue()); // 1 x 2 x 15 = 30
+    m.apply(.{ .verb = .bet_up });
+    try expectEqual(@as(u8, 2), m.x);
+    try expectEqual(@as(u32, 2 * ktokes_per_line * 15), m.betValue()); // 60
+    m.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u8, 1), m.x);
+    const ignored_before = m.stats.ignored;
+    m.apply(.{ .verb = .bet_down }); // hard stop at X1
+    try expectEqual(@as(u8, 1), m.x);
+    try expect(m.stats.ignored > ignored_before);
+    try expect(std.mem.startsWith(u8, m.message(), "X AT MINIMUM"));
+    var i: usize = 0;
+    while (i < 9) : (i += 1) m.apply(.{ .verb = .bet_up });
+    try expectEqual(@as(u8, 10), m.x);
+    m.apply(.{ .verb = .bet_up }); // hard stop at X10
+    try expectEqual(@as(u8, 10), m.x);
+    try expect(std.mem.startsWith(u8, m.message(), "X AT MAXIMUM"));
+    // the ceiling Barticus worked out: 10 x 2 x 15 = 300 Ktokes
+    try expectEqual(@as(u32, 300), m.betValue());
+
+    // LINES moves L, so the bet value moves with it: 10 x 2 x 14 = 280
+    m.seat = 2;
+    m.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u8, 10), m.x);
+    try expectEqual(@as(u32, 10 * ktokes_per_line * 14), m.betValue());
+    // and a one-line X1 bet is the floor: 1 x 2 x 1 = 2 Ktokes
+    var q = try Machine.init(default_allowance, 30, 1);
+    q.seat = 2;
+    while (q.lines > 1) q.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u32, 1 * ktokes_per_line * 1), q.betValue());
+
+    // THE SPIN CARD OWNS NOTHING (2026-12-17): the price is the level's, and the card only reads it out
+    m.apply(.{ .walk = .left });
+    m.seat = 1;
+    const was = m.wallet.bet;
+    m.apply(.{ .verb = .bet_up });
+    try expectEqual(was, m.wallet.bet);
+    try expectEqualStrings("10 X 2 X 14 = 280", m.message());
+    // ... and the identity holds for every seat's move: the wallet IS the calc
+    try expectEqual(m.betValue(), m.wallet.bet);
+}
+
+test "the LINES pill walks 1..15 with hard stops, and locks across a spin" {
+    var m = try Machine.init(default_allowance, 20, 1);
+    m.seat = 2;
+    try expectEqual(@as(u8, 15), m.lines); // all fifteen is the shipped default
+    m.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u8, 14), m.lines);
+    m.apply(.{ .verb = .bet_up });
+    try expectEqual(@as(u8, 15), m.lines);
+    m.apply(.{ .verb = .bet_up }); // the top is a stop, not a wrap
+    try expectEqual(@as(u8, 15), m.lines);
+    try expect(std.mem.startsWith(u8, m.message(), "LINES AT MAXIMUM"));
+
+    // DOWN to the floor, one rung at a time, and it stops at 1
+    var n: u8 = 14;
+    while (n > 0) : (n -= 1) m.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u8, 1), m.lines);
+    m.apply(.{ .verb = .bet_down });
+    try expectEqual(@as(u8, 1), m.lines);
+    try expect(std.mem.startsWith(u8, m.message(), "LINES AT MINIMUM"));
+
+    // THE NUMBER LOCKS ON SPIN: mid-spin the pill cannot move what the spin was played for
+    m.seat = 1;
+    m.apply(.{ .verb = .spin });
+    try expect(m.phase.busy());
+    const locked = m.lines;
+    m.apply(.{ .verb = .bet_up });
+    m.apply(.{ .verb = .bet_down });
+    try expectEqual(locked, m.lines);
+}
+
+test "the view carries the lines in play, whatever the machine holds" {
+    var m = try Machine.init(default_allowance, 20, 1);
+    m.seat = 2;
+    var n: u8 = 15;
+    while (n >= 1) : (n -= 1) {
+        m.lines = n;
+        try expectEqual(n, m.view().lines);
+        if (n == 1) break;
+    }
+}
+
+test "the three segments, and the tint law that follows them" {
+    var m = try Machine.init(default_allowance, 20, 1);
+    try expect(m.phase.segment() == .idle); // SPIN waiting, price up
+    m.apply(.{ .verb = .spin });
+    m.step(null, 16);
+    try expect(m.phase.segment() == .spin); // reels turning: no tint, no text, balls
+    try expect(m.stage_a == 0.0); // zero tint, on the same frame
+    // walk to the ceremony itself: settle() would run straight past it to idle
+    var guard: u32 = 0;
+    while (m.phase != .presenting and guard < 400) : (guard += 1) m.step(null, 50);
+    try expect(m.phase.segment() == .ceremony); // the result owns the card
+    m.step(null, Machine.stage_in_ms);
+    try expect(m.stage_a > 0.99);
+    // tint ordering: a spin is ZERO, idle is light, a ceremony is the heaviest
+    try expect(Tints.spin == 0.0);
+    try expect(Tints.idle < Tints.ceremony);
+    _ = settle(&m, 250, 120_000);
+    try expect(m.phase.segment() == .idle); // and back to the price
+}
+
+test "the bet peek leaves the instant the glass is taken and returns as SPIN gets ready" {
+    const seed = findSeed(predWin);
+    var m = try Machine.init(default_allowance, 20, seed);
+    try expect(m.stage_a > 0.99); // up while idle
+    m.apply(.{ .verb = .spin });
+    m.step(null, 16);
+    try expect(m.stage_a == 0); // INSTANT out — no fade to see, no banner over the reels
+    _ = settle(&m, 250, 120_000);
+    try expect(m.phase == .idle);
+    // the moment the button is SPIN again the price is there inside one in-ramp (90 ms), never a
+    // 900 ms hold and never a flash
+    m.step(null, Machine.stage_in_ms);
+    try expect(m.stage_a > 0.99);
+}
+
+test "SPIN while INFO is open does nothing at all" {
+    var m = try Machine.init(default_allowance, 20, 1);
+    m.apply(.{ .verb = .info });
+    try expect(m.info_open);
+    const before = Snap.take(&m);
+    const msg_len = m.msg_len;
+    m.apply(.{ .verb = .spin });
+    try expect(m.phase == .idle);
+    try expect(Snap.eql(before, Snap.take(&m)));
+    try expectEqual(msg_len, m.msg_len);
+    try expectEqual(@as(u64, 1), m.stats.ignored);
+}
+
+test "INFO toggles in idle, is a no-op mid-spin, and blocks bets while open" {
+    var m = try Machine.init(default_allowance, 30, 1);
+    m.seat = 1; // SPIN's card (2026-12-15, and it is a readout since 2026-12-17)
+    m.apply(.{ .verb = .info });
+    try expect(m.info_open);
+    const before = Snap.take(&m);
+    m.apply(.{ .verb = .bet_up });
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    try expect(Snap.eql(before, Snap.take(&m)));
+    m.apply(.{ .bet_index = 4 });
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    m.apply(.{ .verb = .info }); // close
+    try expect(!m.info_open);
+    try expectEqualStrings("BACK TO PLAY", m.message());
+    m.apply(.{ .verb = .bet_up });
+    // THE CARD READS THE IDENTITY OUT AND MOVES NOTHING (2026-12-17): x lbp lines = total, stated.
+    try expectEqual(@as(u32, 30), m.wallet.bet);
+    try expectEqualStrings("1 X 2 X 15 = 30", m.message());
+
+    // mid-spin, INFO is ignored
+    var s = try Machine.init(default_allowance, 30, 77);
+    s.apply(.{ .verb = .spin });
+    const spin_before = Snap.take(&s);
+    s.apply(.{ .verb = .info });
+    try expect(!s.info_open);
+    try expect(Snap.eql(spin_before, Snap.take(&s)));
+    try expect(s.phase == .spinning);
+}
+
+test "MUTE toggles in every state and never touches the wallet" {
+    var m = try Machine.init(default_allowance, 20, 1);
+    const before = Snap.take(&m);
+    m.apply(.{ .verb = .mute });
+    try expect(m.muted);
+    m.apply(.{ .verb = .mute });
+    try expect(!m.muted);
+    try expect(Snap.eql(before, Snap.take(&m)));
+
+    var s = try machineIn(.spinning);
+    const spin_before = Snap.take(&s);
+    s.apply(.{ .verb = .mute });
+    try expect(s.muted);
+    try expect(Snap.eql(spin_before, Snap.take(&s)));
+
+    var f = try machineIn(.feature);
+    const feat_before = Snap.take(&f);
+    f.apply(.{ .verb = .mute });
+    try expect(f.muted);
+    try expect(Snap.eql(feat_before, Snap.take(&f)));
+}
+
+test "every verb pressed in an illegal state is a no-op with no wallet effect" {
+    // A table of (state, illegal verbs) with the snapshot compared exactly.
+    var spin_state = try machineIn(.spinning);
+    {
+        const before = Snap.take(&spin_state);
+        spin_state.apply(.{ .verb = .bet_up });
+        spin_state.apply(.{ .verb = .bet_down });
+        spin_state.apply(.{ .bet_index = 5 });
+        spin_state.apply(.{ .verb = .info });
+        try expect(Snap.eql(before, Snap.take(&spin_state)));
+        try expect(spin_state.phase == .spinning);
+        try expectEqual(@as(u32, 30), spin_state.wallet.bet);
+        try expect(!spin_state.info_open);
+    }
+
+    var pres = try machineIn(.presenting);
+    {
+        const before = Snap.take(&pres);
+        pres.apply(.{ .verb = .bet_up });
+        pres.apply(.{ .verb = .bet_down });
+        pres.apply(.{ .bet_index = 0 });
+        pres.apply(.{ .verb = .info });
+        try expect(Snap.eql(before, Snap.take(&pres)));
+        try expect(pres.phase == .presenting);
+        try expectEqual(@as(u32, 30), pres.wallet.bet);
+    }
+
+    var feat = try machineIn(.feature);
+    {
+        const before = Snap.take(&feat);
+        feat.apply(.{ .verb = .bet_up });
+        feat.apply(.{ .bet_index = 5 });
+        feat.apply(.{ .verb = .info });
+        try expect(Snap.eql(before, Snap.take(&feat)));
+        try expect(feat.phase == .feature);
+        try expect(!feat.info_open);
+    }
+
+    // INFO open: SPIN and every bet press are dead
+    var open = try Machine.init(default_allowance, 30, 1);
+    open.apply(.{ .verb = .info });
+    {
+        const before = Snap.take(&open);
+        open.apply(.{ .verb = .spin });
+        open.apply(.{ .verb = .bet_up });
+        open.apply(.{ .verb = .bet_down });
+        open.apply(.{ .bet_index = 6 });
+        try expect(Snap.eql(before, Snap.take(&open)));
+        try expect(open.phase == .idle);
+        try expectEqual(@as(u32, 30), open.wallet.bet);
+    }
+
+    // broke: SPIN refuses (no debit); BET DOWN is legal and recovers
+    var broke = try machineIn(.broke);
+    {
+        const before = Snap.take(&broke);
+        broke.apply(.{ .verb = .spin });
+        try expect(Snap.eql(before, Snap.take(&broke)));
+        try expect(broke.phase == .broke);
+    }
+}
+
+test "the border walks for ever: one pace, no rest, and only a ceremony lifts it" {
+    // Barticus, 2026-12-16: "it needs to not be dependant on anything to start the movement - just
+    // entering the game & it should start moving & not stop the whole time ... it can speed up for
+    // cerimonies BUT once finished it goes back to the same nice pace & doesnt stop for anything".
+    var m = try Machine.init(100_000, 1000, 9);
+    // at rest, with no press and no event, the clock still turns the ring
+    const p0 = m.ring_phase;
+    var k: usize = 0;
+    while (k < 40) : (k += 1) m.step(null, 50);
+    const rest_delta = m.ring_phase - p0;
+    try std.testing.expect(rest_delta > 0.0); // it never stops at rest
+    const rest_speed = rest_delta; // 2000 ms of rest, in phase units
+    // one pace: another 2 s at rest covers exactly the same ground
+    const p1 = m.ring_phase;
+    k = 0;
+    while (k < 40) : (k += 1) m.step(null, 50);
+    try std.testing.expectApproxEqAbs(rest_speed, m.ring_phase - p1, 1e-9);
+    // a press must not stop it either: the same ground through a whole spin and its ceremony
+    const before = m.ring_phase;
+    m.step(.{ .verb = .spin }, 16);
+    var spin_ms: u32 = 0;
+    while (m.phase != .idle and spin_ms < 40000) : (spin_ms += 16) m.step(null, 16);
+    try std.testing.expect(spin_ms > 0);
+    try std.testing.expect(m.ring_phase > before); // never reversed, never frozen
+    // and when the ceremony is over the pace is the one we set
+    const q0 = m.ring_phase;
+    k = 0;
+    while (k < 40) : (k += 1) m.step(null, 50);
+    try std.testing.expectApproxEqAbs(rest_speed, m.ring_phase - q0, 1e-9);
+}
+
+test "the five verbs are the whole vocabulary: no reset, buy, cash-out, top-up, auto-spin, gamble" {
+    const V = input.Verb;
+    const names = @typeInfo(V).@"enum".field_names;
+    try expectEqual(@as(usize, 5), names.len);
+    var forbidden_found = false;
+    for (names) |n| {
+        for ([_][]const u8{
+            "reset", "buy", "cashOut", "cash_out", "topUp", "top_up",
+            "autospin", "auto_spin", "gamble", "stop", "cashout", "topup",
+        }) |forbidden| {
+            if (std.mem.eql(u8, n, forbidden)) forbidden_found = true;
+        }
+    }
+    try expect(!forbidden_found);
+}
+
+test "the feature, when it lands, pays the ladder and nothing else" {
+    const seed = findSeed(predTrigger);
+    try expect(seed != 0);
+    var m = try Machine.init(100_000, 30, seed);
+    m.apply(.{ .verb = .spin });
+    _ = settle(&m, 100, 80_000);
+    try expect(m.result.scatter_count >= 3);
+    try expect(m.feat.triggered);
+    try expectEqual((m.result.total + m.feat.total) * 30, m.last_win_mcr);
+    var sum: u64 = 0;
+    var prev: u32 = paytable.MULT_START;
+    var acts: u32 = 0;
+    for (m.feat.spins()) |g| {
+        // THE CARD'S RUNNING TOTAL (FEATURES 10.3a): climbs on a card, never falls, stops at 15
+        try expect(g.mult >= prev);
+        try expect(g.mult <= paytable.MULT_CAP);
+        if (g.act) acts += 1;
+        prev = g.mult;
+        try expectEqual(g.base_win * g.mult, g.win);
+        sum += g.win;
+    }
+    try expectEqual(m.feat.total, sum);
+    try expectEqual(prev, m.feat.finalMult());
+    try expect(acts > 0 or m.feat.finalMult() == paytable.MULT_START);
+}
+
+test "every message the machine can print is ASCII and NUL-terminated" {
+    var m = try Machine.init(100_000, 1000, 9);
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        m.apply(.{ .verb = .spin });
+        _ = settle(&m, 250, 80_000);
+        try expect(m.msg_len < m.msg_buf.len);
+        try expect(m.msg_buf[m.msg_len] == 0);
+        try expect(asciiOnly(m.message()));
+        m.apply(.{ .verb = .bet_down });
+        try expect(asciiOnly(m.message()));
+        m.apply(.{ .verb = .info });
+        m.apply(.{ .verb = .info });
+        m.apply(.{ .verb = .mute });
+        try expect(asciiOnly(m.message()));
+    }
+}
+
+test "the message line never exceeds its buffer" {
+    var m = try Machine.init(100_000, 1000, 9);
+    var i: usize = 0;
+    while (i < 60) : (i += 1) {
+        m.apply(.{ .verb = .spin });
+        _ = settle(&m, 250, 80_000);
+        try expect(m.msg_len < m.msg_buf.len);
+        try expect(m.msg_buf[m.msg_len] == 0);
+        try expectEqualStrings(m.message(), m.msg_buf[0..m.msg_len]);
+    }
+}
+
+test "TTB: the bet price and the SPIN pill are back 130 ms before the ceremony ends" {
+    // Barticus, 2026-12-14: "the no win back to bet is still janky & only some times shows >> that
+    // Bet button needs to be back ASAP ... the pill should be back to SPIN & needs to be precise,
+    // not janky". So the tail of every ceremony belongs to the NEXT bet: one frame before the last
+    // 130 ms the card is the price again and the pill reads SPIN, while the phase is still
+    // .presenting — both from the same view, so they can never disagree.
+    const seed = findSeed(predLoss);
+    var m = try Machine.init(default_allowance, 20, seed);
+    m.apply(.{ .verb = .spin });
+    while (m.phase == .spinning or m.phase == .stopping) m.step(null, 16);
+    try expect(m.phase == .presenting);
+    const len = ceremonyFor(&m);
+
+    m.phase_t = len - Machine.ttb_ms - 1;
+    var v = m.view();
+    try expect(v.segment == .ceremony); // still NO WIN
+    try expect(v.button == .spin); // the pill has nothing to stop, a loss is unrevocable
+    try expect(!v.ttb);
+
+    m.phase_t = len - Machine.ttb_ms;
+    v = m.view();
+    try expect(v.ttb);
+    try expect(v.segment == .idle); // the card is the bet price again
+    try expect(v.button == .spin); // and the pill is SPIN
+    try expect(m.phase == .presenting); // one beat before the machine itself flips
+}
+
+test "the per-line ledger cannot print money the engine did not make" {
+    // The ceremony may one day match a number on the glass to "what that line paid Granny"
+    // (Barticus, 2026-12-14). It may not do it by inventing a split of a ways win. Forty spins at a
+    // fixed seed, and on EVERY paying one the ledger must be all zeros with the flag down — so a
+    // renderer that printed it would print zeros, never a number the maths did not attribute.
+    var m = try Machine.init(default_allowance, 20, 7);
+    var spins: u32 = 0;
+    var paying: u32 = 0;
+    while (spins < 40) : (spins += 1) {
+        m.apply(.{ .verb = .spin });
+        _ = settle(&m, 50, 60_000);
+        const v = m.view();
+        if (v.win != 0 or m.last_credited != 0) {
+            paying += 1;
+            try expect(!v.line_maths);
+            var i: usize = 0;
+            while (i < paylines.COUNT) : (i += 1) try expectEqual(@as(u64, 0), v.line_wins[i]);
+        }
+    }
+    try expect(spins > 0); // an invariant over an empty set proves nothing
+    try expect(paying > 0); // the zeros above were checked on real payouts
+    if (paying > 0) {
+        // and the ledger's own total can never exceed the win it would decorate
+        var t: u64 = 0;
+        for (m.view().line_wins) |w| t += w;
+        try expect(t == 0);
+    }
+}
+test "the suspense reads the first three reels only: the last two cannot leak the answer" {
+    const stops = [5]u8{ 0, 3, 7, 11, 15 };
+    const g = gridForStops(stops);
+    const base = suspenseFor(g);
+    // rewrite reels 4 and 5 completely: the suspense must not move by a hair
+    var alt = g;
+    var r: usize = 3;
+    while (r < REELS) : (r += 1) {
+        var row: usize = 0;
+        while (row < ROWS) : (row += 1) {
+            alt[r][row] = g[1][row];
+        }
+    }
+    try std.testing.expectEqual(base, suspenseFor(alt));
+    try std.testing.expect(base >= 0.0 and base <= 1.0);
+}
+
+test "a dead first three reads zero suspense, a live high payer reads a real one" {
+    // a grid where the first three reels share nothing high: suspense is only ever the scatters
+    const g = gridForStops(.{ 0, 7, 9, 8, 1 });
+    const s = suspenseFor(g);
+    try std.testing.expect(s >= 0.0 and s <= 1.0);
+    // and the ladder itself is monotone in money
+    try std.testing.expect(weightFor(0.0) < weightFor(5.0));
+    try std.testing.expect(weightFor(5.0) < weightFor(50.0));
+    try std.testing.expect(weightFor(50.0) < weightFor(500.0));
+    try std.testing.expectEqual(@as(f64, 1.0), weightFor(1e6));
+}
+

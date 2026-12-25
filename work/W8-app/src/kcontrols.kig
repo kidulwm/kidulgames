@@ -1,0 +1,2326 @@
+//! kcontrols.zig — THE USERSBAR'S OWN PAINTER, grafted whole.
+//!
+//! Until now the game's bar was W8's renderer *approximating* the usersBar: its own
+//! hairlines on every pill, its own fonts, its own idea of a halo. This file ends that.
+//! It is a line-for-line port of `KidulWM/src/ui/users_bar.zig`'s `paintPillTrack`, house
+//! branch, plus the one thing the usersBar does not have (the protractor disc), drawn by
+//! the SAME laws:
+//!
+//!   * the bar is ONE stadium: the pack's bed (`barBedSource`, 0.93 of the pack's black)
+//!     and ONE solid frame ink (`barInk(1.0)` at `BAR_FRAME_W`) — never a gradient border;
+//!   * the house does NOT rule separators between pills;
+//!   * an IDLE pill paints NOTHING: no fill, no stroke — "match the background colour for
+//!     the unfocused borders". Its word is `idleTypeInk()`;
+//!   * the FOCUSED pill gets the halo (`focusGlowInBar`, clipped to the bar), the wash
+//!     (`pillFillInto` — very transparent, the SAME ink as its own hairline) and ONE
+//!     `focusBorder` hairline at `HOUSE_FOCUS_W`. Its word is `focusTypeInk()`;
+//!   * type is Fantasque Sans Mono, centred per seat, no tracking tricks.
+//!
+//! The disc is the focused pill (CONTROLS-BAR law §21): it takes the same wash, the same
+//! hairline and the same halo — as a circle, at the protractor's one-pill-long diameter.
+
+const std = @import("std");
+const c = @import("c");
+const L = @import("vendor/layout.kig");
+const skin = @import("pill_skin");
+
+/// THE THEME OWNS THE SHAPE (Barticus, 2026-12-10): "each theme will have to set its own pill shape
+/// to match the border theme". The geometry never moves — a seat is a seat — only the path the
+/// outline takes changes: a stadium (the house), a chamfered rectangle (Egypt), a square, a triangle.
+/// Any future theme picks from this set and the bar and its pills follow, no layout change.
+/// THE HOUSE MONO, NAMED AS THE FAMILY THAT EXISTS (Barticus, 2026-12-16, LOCKED). "Fantasque Sans
+/// Mono" is upstream's name and is on neither box, so cairo substituted and every word on the bar was
+/// drawn in a fallback. Law: docs/law/GAMES-TEMPLATE.md §10.
+pub const mono_family: [:0]const u8 = "FantasqueSansM Nerd Font Mono";
+
+pub const Shape = enum { stadium, chamfer, square, triangle };
+
+/// Everything a game's theme is allowed to say about the bar's and the pills' OUTLINE.
+pub const Paint = struct {
+    shape: Shape = .stadium,
+    /// chamfer for .chamfer, in the caller's DEVICE px (already scaled)
+    chamfer: f64 = 0,
+    pill_shape: Shape = .stadium,
+    pill_chamfer: f64 = 0,
+    /// when set, the bar's frame and the focused pill's hairline take this ink instead of the pack's
+    stroke: ?[4]f64 = null,
+    /// the idle pills' hairline weight, device px; 0 = no idle outline (the house law)
+    pill_outline_w: f64 = 0,
+    /// THE ONE BORDER'S INK (Barticus, 2026-12-17). null = house emerald. A theme re-inks it and the
+    /// glass comes with it: the body is a geometry, the rim is a colour, and the two never touch.
+    border: ?[4]f64 = null,
+    /// the same contour where the object is at rest; null = border's own ink
+    border_idle: ?[4]f64 = null,
+};
+
+pub const Options = struct {
+    paint: Paint = .{},
+    busy: bool = false,
+    broke: bool = false,
+    /// 1.0 = the pack's solid bed (the usersHome's own weight). Below 1 the bed is laid through
+    /// an alpha group, so a full-screen design reads behind the bar while the frame, the pills and
+    /// the type stay exactly as the house paints them.
+    bed_alpha: f32 = 1.0,
+    banner_bed: f32 = 0.05,
+    /// THE TWO READOUTS (CONTROLS-BAR.md, fifth ruling): the ink printed in the far-left and
+    /// far-right seats, where there is glass and no pill. The caller owns the truth of the text.
+    readout_left: [:0]const u8 = "",
+    readout_right: [:0]const u8 = "",
+    /// BOB'S BALL AT XXXL (Barticus, 2026-12-15): the radius, in device px, of the ball the focused
+    /// SPIN seat wears. 0 = a plain pill. The caller owns it because only the caller knows where the
+    /// glass ends — the ball may break the bar's top and bottom, never the screen's.
+    spin_ball_r: f64 = 0.0,
+    /// TRUE when paintBar is drawing the button's own gold ring — the ring IS the button's border, so the
+    /// ball's dark rim is dropped and there is one contour, not two (Barticus, 2026-12-16).
+    ring: bool = false,
+    /// THE BUTTON'S BREATH (Barticus, 2026-12-15: "the Button now fades in & out while the machine is
+    /// spining 'like breathing'"): 1.0 leaves it solid; the caller hands down one breath for the spin.
+    spin_ball_alpha: f64 = 1.0,
+    /// THE PRESS, IN PIXELS (Barticus, 2026-12-16): "make it look like a button being pressed ... moves
+    /// like it has been pressed". The ball and its word travel together by this offset — a press that
+    /// moves the sphere but leaves the lettering floating would read as two objects.
+    spin_ball_dy: f64 = 0.0,
+};
+
+fn roundRectPath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r0: f64) void {
+    const r = @min(@min(r0, w * 0.5), h * 0.5);
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, x + w - r, y + r, r, -std.math.pi / 2.0, 0);
+    c.cairo_arc(cr, x + w - r, y + h - r, r, 0, std.math.pi / 2.0);
+    c.cairo_arc(cr, x + r, y + h - r, r, std.math.pi / 2.0, std.math.pi);
+    c.cairo_arc(cr, x + r, y + r, r, std.math.pi, 1.5 * std.math.pi);
+    c.cairo_close_path(cr);
+}
+
+/// The outline a theme asked for, built on geometry it may not change.
+fn shapePath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r0: f64, sh: Shape, ch: f64) void {
+    switch (sh) {
+        .stadium => roundRectPath(cr, x, y, w, h, r0),
+        .square => c.cairo_rectangle(cr, x, y, w, h),
+        .chamfer => {
+            const k = @min(@min(ch, w * 0.5), h * 0.5);
+            if (k <= 0.01) {
+                c.cairo_rectangle(cr, x, y, w, h);
+                return;
+            }
+            c.cairo_new_sub_path(cr);
+            c.cairo_move_to(cr, x + k, y);
+            c.cairo_line_to(cr, x + w - k, y);
+            c.cairo_line_to(cr, x + w, y + k);
+            c.cairo_line_to(cr, x + w, y + h - k);
+            c.cairo_line_to(cr, x + w - k, y + h);
+            c.cairo_line_to(cr, x + k, y + h);
+            c.cairo_line_to(cr, x, y + h - k);
+            c.cairo_line_to(cr, x, y + k);
+            c.cairo_close_path(cr);
+        },
+        .triangle => {
+            c.cairo_new_sub_path(cr);
+            c.cairo_move_to(cr, x + w * 0.5, y);
+            c.cairo_line_to(cr, x + w, y + h);
+            c.cairo_line_to(cr, x, y + h);
+            c.cairo_close_path(cr);
+        },
+    }
+}
+
+/// The theme's outline, published so the screen's own hardware (the reel window's rim, the pool
+/// frames) can be drawn from the SAME path builder the bar and the pills use. One shape law.
+pub fn outline(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r0: f64, sh: Shape, ch: f64) void {
+    shapePath(cr, x, y, w, h, r0, sh, ch);
+}
+
+fn circlePath(cr: *c.cairo_t, cx: f64, cy: f64, r: f64) void {
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, cx, cy, r, 0.0, 2.0 * std.math.pi);
+}
+
+/// One word, centred in a rect, in the HOUSE type face — the usersBar's own call.
+fn wordCentred(cr: *c.cairo_t, label: []const u8, cx: f64, cy: f64, font: f64, ink: [4]f64) void {
+    var buf: [128]u8 = undefined;
+    if (label.len >= buf.len) return;
+    @memcpy(buf[0..label.len], label);
+    buf[label.len] = 0;
+    const z: [*c]const u8 = @ptrCast(&buf);
+    c.cairo_select_font_face(cr, mono_family, c.FONT_SLANT_NORMAL, c.FONT_WEIGHT_NORMAL);
+    c.cairo_set_font_size(cr, font);
+    var ext: c.TextExtents = undefined;
+    c.cairo_text_extents(cr, z, &ext);
+    c.cairo_move_to(cr, cx - ext.width * 0.5 - ext.x_bearing, cy + font * 0.30);
+    c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], ink[3]);
+    c.cairo_show_text(cr, z);
+}
+
+/// THE FOCUS BED: the plate under the seat that holds the CFC (Barticus, 2026-12-14: "the bed belongs
+/// to the SEAT, not to the seat's text"). One fill, no border, the bar's own darker plate.
+/// THE FOCUSED PILL WEARS BOB'S BALL (Barticus, 2026-12-15): "we lost the focused pill behind the
+/// focused text on the bottom bar ... that shading was really nice ... it was in unfocused color & was
+/// to look like your balls 'light & dark shading' so the fancy Bobs balls & cut in half vertically &
+/// stretched the length of the focused pill & the white text with 3 borders on top of the focused 'ball
+/// pill'". So the CFC's bed is the BALL ITSELF, unrolled along the pill: the sphere's own light-to-dark
+/// run (the same three stops bobBall uses, at the ball's own dimmed weight — the unfocused colour) laid
+/// VERTICALLY across the pill's height, which is what "cut in half vertically & stretched the length"
+/// asks for, plus the ball's rim and one soft specular so it still reads as the same material. The text
+/// keeps the three rules (paintPhrase) and sits on top; nothing else is added.
+fn paintFocusBed(cr: *c.cairo_t, r: L.Rect, radius: f64, idle_ink: [4]f64, opts: Options, scale: f64, rich: bool, al: f64, lit: bool) void {
+    // THE PLATE IS OURS, NOT THE THEME'S (Barticus, 2026-12-15: "NO pills showing"): the weight that
+    // fades the BAR's own bed must never fade the focus plate, or a theme with bar_bed 0 gets a focus
+    // with no pill in it at all. The ornament is always at its own weight; `al` is the caller's breath.
+    _ = opts.bed_alpha;
+    // GLASS AT 55%, SHADING INTACT (Barticus, 2026-12-15: "keep all the shading as is 'it looks great'
+    // BUT give it some transparency"). 76% was invisible over a black bar — measured, it only darkened
+    // the fill from #074C2D to #06411F; at 55% the glass actually reads as glass.
+    // One weight for both, because this bed IS both: the rich branch paints the big ball, the plain branch
+    // every focused pill. Only the alpha moves; every stop, rim and specular is untouched.
+    // THE BUTTON IS AN OBJECT, NOT A WINDOW (Barticus, 2026-12-16: "all i will see is the BarsBorder as an
+    // arch over the button"). At 55% the big ball let the bar's bed edge — a straight 9% step at the bed's
+    // top and bottom — ghost straight across the green face: a seam through a button reads as a line, which
+    // is exactly what he was killing. The focused PILL stays glass at 0.55; BOB'S BALL is solid.
+    // AND THE FOCUSED PILL IS AS BRIGHT AS THE BALL (Barticus, 2026-12-16: "we need the 'focused green' to
+    // be brighter -> the same as big green button"). The stops were never the problem — the WEIGHT was:
+    // the plate is glass at 0.55 while the ball is solid at 1.0, so the same emerald came out at half the
+    // luma (measured on the glass: plate 103 green at its top against the ball's 143). 0.75 puts the
+    // plate's own profile on the ball's: 140 / 106 / 92 / 75 against 143 / 139 / 103 / 70 down the
+    // centreline. One light, two shapes, and the UNFOCUSED weight (0.55) never moves — that shading is
+    // the keeper.
+    // ONE WEIGHT, ALWAYS (Barticus, 2026-12-17: "you just took away the pills?"). The plate was 0.75 lit
+    // and 0.55 at rest, and 0.55 of a body whose crown is 0.34 grey is 19% grey on a bar bed that is
+    // near-black — the plate was there through both glass changes and could not be seen. The reason it
+    // looked fine before is that the emerald and the idle wash under it were doing the plate's work. With
+    // the ink gone at rest nothing was left, so the body is painted at the disc's own weight and the pill
+    // is visible because it is BLACK GLASS, not because something is tinted on it.
+    const bed: f64 = 1.0;
+    const a = bed * al;
+    if (a <= 0.002) return;
+    // THE PLATE NO LONGER WEARS THE TYPE'S INK (Barticus, 2026-12-17). It used to be re-skinned with
+    // `idle_ink` at rest, which is why the unfocused pill was the unfocused TEXT colour and the button was
+    // a grey nobody could place on a chart. The resting state is black glass now, and the word keeps the
+    // ink at the caller. The parameter stays so every seat keeps one signature.
+    _ = idle_ink;
+    const x = @as(f64, @floatFromInt(r.x));
+    const y = @as(f64, @floatFromInt(r.y));
+    const w = @as(f64, @floatFromInt(r.w));
+    const h = @as(f64, @floatFromInt(r.h));
+
+    // A FRESH PATH, OR THE BAR COMES WITH IT (Barticus, 2026-12-15: the green filled the whole bar):
+    // shapePath appends to whatever path is current, and paintBar leaves the bar's own stadium current.
+    // cairo_fill then fills BOTH — the pill and the bar. Every layer below therefore rebuilds the path
+    // and fills it, never a clip: a pattern fill is bound to its path, so the shading cannot escape.
+    if (rich) {
+        // THE BIG BALL CARRIES THE SMALL BALLS' SHADING (Barticus, 2026-12-15: "it doesnt have the
+        // richness of the shading that the other smaller ball have ... add that"): not a top-to-bottom
+        // wash but the same SPHERE a bead wears — a lit core up and to the left, the emerald falling
+        // away from it, the under-side sunk, and one hot specular — so a 124 px button has as much
+        // depth as a 20 px bead, in the richer, darker green he asked for.
+        // THE BALL IS UNFOCUSED INK UNTIL THE WALK ARRIVES (Barticus, 2026-12-16: "the button itself
+        // needs to turn 'unfocused text color' & ONLY green when in focus"). The sphere is the same
+        // sphere in both states — one light core, the body, a sunken foot — only the hue moves: at rest
+        // it wears the same sand the bar's unfocused words wear, and focus is what turns it emerald.
+        // Every emerald stop is the SAME arithmetic on `base`, so the lit ball is byte-for-byte what it
+        // was on 2026-12-15; the idle ball is that shading re-skinned, never a second ball.
+        // THE BUTTON IS THE PILLS' GLASS, ONLY ROUND (Barticus, 2026-12-17: "the unfocused button black
+        // glass ... & see if we can match that green of the pills for the SPIN button ... that color green
+        // !!!"). He found the fault exactly, and it was structural: the ball ran on its OWN colour chart —
+        // `house_emerald` focused, the bar's UNFOCUSED TEXT ink at rest — and a second glass pass then laid
+        // a 0.50/0.42 tint over it, so its green was a composite of two inks and its grey was the type's
+        // grey. Nothing else on the bar was painted that way, which is why nothing else matched.
+        //
+        // It is one material now: glassBody's three body stops turned RADIAL — a button is a sphere, so the
+        // same crown, mid and near-black foot wrap round a core instead of running down a plate — with the
+        // SAME ink laid over them at the SAME weight the pills use: glass_green at 0.52 focused, black at
+        // 0.58 at rest. The ball keeps its roundness and its band; it loses its second palette.
+        const ink: [3]f64 = if (lit) glass_green else .{ 0.0, 0.0, 0.0 };
+        const ink_a: f64 = if (lit) glass_green_a else 0.0; // the disc's bare body at rest — see the pill
+        const core_x = x + w * 0.38;
+        const core_y = y + h * 0.32;
+        c.cairo_new_path(cr);
+        shapePath(cr, x, y, w, h, radius, opts.paint.pill_shape, opts.paint.pill_chamfer);
+        const p = c.cairo_pattern_create_radial(core_x, core_y, radius * 0.05, core_x, core_y, radius * 1.18);
+        c.cairo_pattern_add_color_stop_rgba(p, 0.0, 0.34, 0.36, 0.38, 0.62 * a);
+        c.cairo_pattern_add_color_stop_rgba(p, 0.42, 0.13, 0.14, 0.15, 0.60 * a);
+        c.cairo_pattern_add_color_stop_rgba(p, 1.0, 0.02, 0.02, 0.03, 0.80 * a);
+        c.cairo_set_source(cr, p);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(p);
+
+        // THE INK, over the whole body: the pills' own number, in this one place, so green means one thing
+        c.cairo_new_path(cr);
+        shapePath(cr, x, y, w, h, radius, opts.paint.pill_shape, opts.paint.pill_chamfer);
+        c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], ink_a * a);
+        c.cairo_fill(cr);
+
+        // AND THE BAND — the corner disc's, at the disc's height, inset clear of the rim: the button now
+        // catches its light where the pills and the discs do, which is most of what "glass look" means.
+        c.cairo_new_path(cr);
+        shapePath(cr, x, y, w, h, radius, opts.paint.pill_shape, opts.paint.pill_chamfer);
+        c.cairo_save(cr);
+        c.cairo_clip(cr);
+        const bw = w * 0.86;
+        c.cairo_new_path(cr);
+        roundRectPath(cr, x + (w - bw) * 0.5, y + h * 0.07, bw, h * 0.36, h * 0.18);
+        c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.10 * a);
+        c.cairo_fill(cr);
+        c.cairo_restore(cr);
+
+        // the rim, so the ball keeps an edge on any bed — UNLESS the gold ring is its border: then the rim
+        // would be a second contour four pixels inside the ring, and he asked for ONE line ("so it looks
+        // like it is 1 border"). The ball's own gradient is dark at its edge, so it keeps its shape.
+        // AND NO OUTLINE AT ALL AT REST (Barticus, 2026-12-17: "i dont think we need the borders around the
+        // 'unfocused BUTTON or pills' only the green border when 'focused'"). The green rim is not
+        // decoration, it is the same signal as the green glass: a border is something to look at, so it
+        // only exists when there is something to look at.
+        if (!opts.ring and lit) {
+            c.cairo_new_path(cr);
+            shapePath(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius, opts.paint.pill_shape, opts.paint.pill_chamfer);
+            const b = borderFor(opts.paint, lit);
+            c.cairo_set_source_rgba(cr, b[0], b[1], b[2], b[3]);
+            c.cairo_set_line_width(cr, border_w * scale);
+            c.cairo_stroke(cr);
+        }
+        return;
+    }
+
+    // THE UNFOCUSED PILL IS BLACK GLASS, THE FOCUSED PILL IS GREEN GLASS (Barticus, 2026-12-17): "the
+    // unfocused pills now need to be black glass -> but that helps with celebrations 'when some thing
+    // needs focus put on it' it turns green 'so the pots can turn green if they go off & the users tokes
+    // on a win can go green so the unfocused pills in the game are black & the focused pills are green'".
+    // This is NOT a new material: it is `glassBody` — the corner disc's own function — black body, the
+    // colour laid back over it, one rim, one band. And it is the answer to his own question ("is it the
+    // same green just more transparency ?? or a dif green ???"): the disc is NOT the ball's #008850. It
+    // is the pair's emerald (45,122,91) laid over black glass at 26-50%, which is why it reads better.
+    // So the focus is the DISC'S ink on the DISC'S glass, at one weight, and the resting pill is the same
+    // glass with no ink at all. Black is the furniture; green is something to look at.
+    c.cairo_new_path(cr);
+    shapePath(cr, x, y, w, h, radius, opts.paint.pill_shape, opts.paint.pill_chamfer);
+    // AND NO OUTLINE AT REST — see the button's rim above: a border is something to look at, so the
+    // resting pill keeps none and the focused one keeps the green.
+    const pb = borderFor(opts.paint, lit);
+    const pbv: [4]f64 = if (lit) .{ pb[0], pb[1], pb[2], pb[3] } else .{ 0.0, 0.0, 0.0, 0.0 };
+    // AND THE BLACK IS MADE THE SAME WAY THE GREEN IS: not a different glass, the same body with an ink
+    // laid over it — black is the ink of "nothing here", at the weight that turns the disc's lit crown
+    // (0.34 grey) into a dark plate with one crisp highlight. So there is still ONE glass in the house;
+    // the resting pill simply has no colour on it, which is exactly what "unfocused" means now.
+    // AND THE RESTING PILL IS THE CORNER DISC, EXACTLY (Barticus, 2026-12-17: "you just took away the
+    // pills?"). The plate was being buried by a BLACK INK laid over it — 0.58 of black over a body whose
+    // crown is already 0.34 grey leaves 25 on a bed of 7, which is a plate nobody can see. The corner discs
+    // have never worn that ink: an unlit disc is the bare body (crown 62% grey, mid, near-black foot) and
+    // nothing else, which is why they read at rest and the pills did not. So the resting pill IS the disc —
+    // same body, no tint — and focus lays the emerald on that same body at 0.52. One graph, two inks,
+    // and the furniture is finally visible.
+    const ink3: [3]f64 = if (lit) glass_green else .{ 0.0, 0.0, 0.0 };
+    glassBody(cr, x, y, w, h, scale, .{ ink3[0], ink3[1], ink3[2], 1.0 },
+        if (lit) glass_green_a else 0.0, pbv, pbv[3]);
+}
+
+/// ONE LINE OF TEXT, AND NOTHING ELSE (Barticus, 2026-12-14): "there should be no tint on the end
+/// pills 'it looks silly' & the small text under & over Granny has NO HOPE of seeing" ... "on 1 line
+/// 'eg: 50 Times -> Spin <- Lines 15' ... & no pills borders on any pills if in focus or not >> the
+/// only change should be the color of the text ... the 3 borders around 'every individual letter'
+/// might be able to be done".
+///
+/// So no plate, no wash, no rule, no subtitle, no border anywhere: one line of type per show pill, one
+/// size, centred. Each LETTER carries the house's three rules around its own outline — black, house
+/// green, black — and the middle one is lit only while the control holds the CFC. The fill is the ink:
+/// focused on the CFC, unfocused everywhere else. That is the WHOLE of the focus treatment.
+///
+/// AND ONE PHRASE WEARS TWO LINES (Barticus, 2026-12-15): "the No Win = No/ Win -> on 2 lines". NO over
+/// WIN, both centred on the same cx. Every other phrase stays one line, because every other phrase is a
+/// price or a warning and reads better as a single band.
+fn paintPhrase(
+    cr: *c.cairo_t,
+    label: []const u8,
+    cx: f64,
+    cy: f64,
+    size: f64,
+    ink: [4]f64,
+    focused: bool,
+    scale: f64,
+) void {
+    // "NO WIN" IS NOT A PILL'S WORD ANY MORE (Barticus, 2026-12-19): "the NO WIN banner needs to go BUT ->
+    // over to the right side ... a solid white focused text color with 'NO WIN' in the gap that fades in &
+    // out could be better !!! so nothing flashing on the cards". The phrase left this painter entirely and
+    // is drawn by render.paintNoWinGap into the gap between the two right-hand walls. Returning here is the
+    // whole of the removal: no plate, no outline, no two-line stack on a card, ever again.
+    if (std.mem.eql(u8, label, "NO WIN")) return;
+    const two = std.mem.eql(u8, label, "NO WIN");
+    const lh = size * 1.16; // the stacked lines' own leading
+    var seg: usize = 0;
+    while (seg < (if (two) @as(usize, 2) else @as(usize, 1))) : (seg += 1) {
+        const text: []const u8 = if (!two) label else if (seg == 0) "NO" else "WIN";
+        var buf: [128]u8 = undefined;
+        if (text.len >= buf.len) return;
+        @memcpy(buf[0..text.len], text);
+        buf[text.len] = 0;
+        const z: [*c]const u8 = @ptrCast(&buf);
+        c.cairo_select_font_face(cr, mono_family, c.FONT_SLANT_NORMAL, c.FONT_WEIGHT_NORMAL);
+        c.cairo_set_font_size(cr, size);
+        var ext: c.TextExtents = undefined;
+        c.cairo_text_extents(cr, z, &ext);
+        const yoff: f64 = if (!two) 0.0 else if (seg == 0) -lh * 0.5 else lh * 0.5;
+        c.cairo_new_path(cr);
+        c.cairo_move_to(cr, cx - ext.width * 0.5 - ext.x_bearing, cy + yoff + size * 0.30);
+        c.cairo_text_path(cr, z);
+
+        const black = [4]f64{ 0.0, 0.0, 0.0, 0.90 };
+        const mid: [4]f64 = if (focused)
+            [4]f64{ house_emerald[0], house_emerald[1], house_emerald[2], 0.95 }
+        else
+            black;
+        // widest first, so the three edges nest and the fill comes last and stays the brightest thing
+        c.cairo_set_source_rgba(cr, black[0], black[1], black[2], black[3]);
+        c.cairo_set_line_width(cr, 4.0 * scale);
+        c.cairo_stroke_preserve(cr);
+        c.cairo_set_source_rgba(cr, mid[0], mid[1], mid[2], mid[3]);
+        c.cairo_set_line_width(cr, 2.2 * scale);
+        c.cairo_stroke_preserve(cr);
+        c.cairo_set_source_rgba(cr, black[0], black[1], black[2], black[3]);
+        c.cairo_set_line_width(cr, 1.0 * scale);
+        c.cairo_stroke_preserve(cr);
+        c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], ink[3]);
+        c.cairo_fill(cr);
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════════
+// BOB'S BALLS: the ring around the CFC'd card and around the ceremony's grid.
+//
+// LOCKED (Barticus, 2026-12-15): "lock in the balls! but double check that while onscreen the balls are
+// moving still may 3seconds per lap". Three seconds, one head per lap, two heads half a lap apart, so a
+// ball beside a corner is lit every 1.5 s and the ring never reads as still. The geometry beside it —
+// chamfer, one big ball per 45, the even chord gaps — is frozen by amendments 6 and 7 of
+// docs/law/CONTROLS-BAR.md and proved by the span test below.
+/// THE HOME PILL — THE DARKER EMERALD, KEPT (Barticus, 2026-12-16: "the darker green you have now on the
+/// focused side pills is a good one for the home pills -> so keep them where you can get to them for
+/// other places as they look 'so very very nice!!!'"). This is the run the focused side pill wore before
+/// it was told to match the button: three bands of the emerald at 0.62 / 0.34 / 0.14, bound to a pill's
+/// own path. Superseded ON THE BAR, kept as a callable so any pill that wants a deep-emerald HOME weight
+/// gets exactly the shading he liked — not an approximation of it.
+pub const home_emerald_bands = [3][3]f64{
+    .{ 0.62, 0.82, 0.70 },
+    .{ 0.34, 0.46, 0.38 },
+    .{ 0.14, 0.20, 0.16 },
+};
+
+/// Paint a pill in the HOME weight (the darker emerald). `shape`/`chamfer` are the caller's, so this works
+/// on a stadium or a chamfer; alpha is the caller's own weight, the bands are flat multipliers.
+/// THE GLASS PASS (Barticus, 2026-12-17: "you know i need to ask what the main Button on the bottom
+/// pillsBar would look like in that glass look you just absolutely nailed ... give the main BUTTON &
+/// PILLS 'the glass look in the focused & unfocused colors they use now'"). So this is LIGHT laid on
+/// top of whatever bed is already there — the fills, the inks and the focus rule are untouched: a sheen
+/// pooled under the top rim and fading before the waist, an inner shadow along the under-side, and one
+/// rim-light stroke just inside the edge, the way a real button catches the room.
+pub fn glassOver(
+    cr: *c.cairo_t,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    sh: Shape,
+    ch: f64,
+    s: f64,
+    tint: [4]f64,
+    tint_a: f64,
+    rim: [4]f64,
+    rim_a: f64,
+) void {
+    // THE BODY IS THE GLASS (Barticus, 2026-12-17: "the colors you have on the small green button are
+    // much nicer — the real glass look ... you actually had the full pill glass looked when you first
+    // made the small buttons"). He is right, and the reason is VOLUME: the corner disc was painted with a
+    // body — a lit grey top, a mid, a near-black foot — and a hard specular band under the top rim. The
+    // first pass on this bar was a white wash over a flat fill, which has no body, so it read exactly as
+    // "the same as before". This is the disc's shading now, generalised to any shape.
+    //
+    // Light only still holds: the bed, the focus ring and the word are the caller's. This lays the body
+    // over them, so the focused / unfocused inks never move.
+    c.cairo_new_path(cr);
+    shapePath(cr, x, y, w, h, r, sh, ch);
+    glassBody(cr, x, y, w, h, s, tint, tint_a, rim, rim_a);
+}
+
+/// THE GLASS BODY over whatever path is already current — a chamfer, a stadium and a circle all take the
+/// same light. The caller owns the shape; this owns the shading (and it re-uses the path across its own
+/// clip, so the caller's geometry survives to the rim stroke exactly as it drew it).
+pub fn glassBody(
+    cr: *c.cairo_t,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    s: f64,
+    tint: [4]f64,
+    tint_a: f64,
+    rim: [4]f64,
+    rim_a: f64,
+) void {
+    // 1. the body: lit top, mid, near-black foot — the three stops measured off the corner disc
+    const g = c.cairo_pattern_create_linear(x, y, x, y + h);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.00, 0.34, 0.36, 0.38, 0.62);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.42, 0.13, 0.14, 0.15, 0.60);
+    c.cairo_pattern_add_color_stop_rgba(g, 1.00, 0.02, 0.02, 0.03, 0.80);
+    c.cairo_set_source(cr, g);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(g);
+    // 2. the colour laid back over the body — this is what keeps the glass ours and not grey
+    if (tint_a > 0.0) {
+        c.cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], tint_a);
+        c.cairo_fill_preserve(cr);
+    }
+
+    // 3. THE RIM — and it comes BEFORE the band for a reason that cost a build (2026-12-17): cairo's
+    //    save/restore saves the clip and the matrix, NOT the current path, and cairo_clip() consumes the
+    //    path. The rim used to be stroked after the band's clip/restore, which meant stroking an EMPTY
+    //    path — every disc, jackpot pill and shelf plate was shipping with no border at all, while the
+    //    bar's pills (which get theirs in paintFocusBed) had one. stroke_preserve leaves the outline
+    //    standing for the band's clip below, so the path is used twice and consumed once.
+    c.cairo_set_source_rgba(cr, rim[0], rim[1], rim[2], rim_a);
+    c.cairo_set_line_width(cr, border_w * s);
+    c.cairo_stroke_preserve(cr);
+
+    // 4. the specular band, clipped to the shape — the disc's own band, so a pill and a puck catch the
+    //    light from the same place at the same height. Inset clear of the rim, so the band never washes
+    //    the border it sits inside.
+    c.cairo_save(cr);
+    c.cairo_clip(cr);
+    const bw = w * 0.86;
+    c.cairo_new_path(cr);
+    roundRectPath(cr, x + (w - bw) * 0.5, y + h * 0.07, bw, h * 0.36, h * 0.18);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.10);
+    c.cairo_fill(cr);
+    c.cairo_restore(cr);
+}
+
+pub fn paintHomePill(
+    cr: *c.cairo_t,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    shape: Shape,
+    chamfer: f64,
+    alpha: f64,
+) void {
+    const base: [3]f64 = house_emerald;
+    c.cairo_new_path(cr);
+    shapePath(cr, x, y, w, h, radius, shape, chamfer);
+    const p = c.cairo_pattern_create_linear(x, y, x, y + h);
+    const stops = [_]f64{ 0.0, 0.48, 1.0 };
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        const b = home_emerald_bands[i];
+        c.cairo_pattern_add_color_stop_rgba(p, stops[i], base[0] * b[0], base[1] * b[1], base[2] * b[2], alpha);
+    }
+    c.cairo_set_source(cr, p);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(p);
+}
+
+pub const hero_lap_s: f64 = 4.2;
+/// The head's reach in phase units: how far behind a head a ball is still visibly lifted.
+pub const hero_span: f64 = 0.16;
+/// The cut, in design pixels at 1x, and the ball's diameter against the pitch. 0.44 read as beads welded
+/// to the edge; 0.36 reads as balls AROUND the tile.
+pub const hero_cham: f64 = 22.0;
+pub const hero_fill: f64 = 0.36;
+const hero_pitch_px: f64 = 18.0;
+
+pub const HeroShape = enum { chamfer, round, rect };
+
+/// One ball on the ring, flat-shaded by bobBallInk (the house sphere, no gradient per frame).
+fn heroPerim(w: f64, h: f64, sh: HeroShape, corner: f64, ch: f64) f64 {
+    const base = 2.0 * (w + h);
+    return switch (sh) {
+        // a cut replaces two straight runs with one 45: 2c of edge becomes c*sqrt(2)
+        .chamfer => blk: {
+            const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+            break :blk base - 4.0 * cc + 4.0 * cc * 1.4142135623730951;
+        },
+        .round => blk: {
+            const r = @max(0.0, @min(corner, @min(w, h) * 0.5));
+            break :blk base - 8.0 * r + 2.0 * std.math.pi * r;
+        },
+        .rect => base,
+    };
+}
+
+/// The ring's one table: the ball's radius, the pitch between neighbours, and how many fit.
+pub fn heroRing(total: f64, scale: f64) struct { r: f64, pitch: f64, n: usize } {
+    const pitch = hero_pitch_px * scale;
+    const n: usize = @intFromFloat(@max(6.0, @round(total / pitch)));
+    return .{ .r = pitch * hero_fill, .pitch = total / @as(f64, @floatFromInt(n)), .n = n };
+}
+
+/// THE PATH: arc fraction `t` (0..1, clockwise from the end of the top-left cut) to a point.
+pub fn heroPoint(x: f64, y: f64, w: f64, h: f64, sh: HeroShape, corner: f64, ch: f64, t: f64) [2]f64 {
+    const tt = @mod(t, 1.0);
+    if (sh != .chamfer) {
+        // the plain rect: top, right, bottom, left
+        const p = heroPerim(w, h, sh, corner, ch);
+        const d = tt * p;
+        if (d < w) return .{ x + d, y };
+        if (d < w + h) return .{ x + w, y + (d - w) };
+        if (d < 2.0 * w + h) return .{ x + w - (d - w - h), y + h };
+        return .{ x, y + h - (d - 2.0 * w - h) };
+    }
+    const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+    const cut = cc * 1.4142135623730951;
+    const sw = w - 2.0 * cc;
+    const shh = h - 2.0 * cc;
+    const p = 2.0 * (sw + shh) + 4.0 * cut;
+    var d = @mod(tt, 1.0) * p;
+    // 0: top • 1: TR cut • 2: right • 3: BR cut • 4: bottom • 5: BL cut • 6: left • 7: TL cut
+    const segs = [8]f64{ sw, cut, shh, cut, sw, cut, shh, cut };
+    var si: usize = 0;
+    while (si < 8) : (si += 1) {
+        if (d <= segs[si]) break;
+        d -= segs[si];
+    }
+    const len = if (si < 8) segs[si] else 0.0;
+    const f = if (len > 0.0) d / len else 0.0;
+    return switch (si) {
+        0 => .{ x + cc + d, y },
+        1 => .{ x + w - cc + cc * f, y + cc * f },
+        2 => .{ x + w, y + cc + d },
+        3 => .{ x + w - cc * f, y + h - cc + cc * f },
+        4 => .{ x + w - cc - d, y + h },
+        // bottom-left cut: (x + c, y + h) -> (x, y + h - c). It used to run the OTHER diagonal,
+        // from (x+c, y+h-c) to the raw corner, which put a Z-kink in every bottom-left corner.
+        5 => .{ x + cc * (1.0 - f), y + h - cc * f },
+        6 => .{ x, y + h - cc - d },
+        else => .{ x + cc * f, y + cc - cc * f },
+    };
+}
+
+/// THE RING, PAINTED. `t_s` is SECONDS on whatever clock the caller owns, so the phase is derived from
+/// the clock and never accumulated: a dropped frame cannot desync it and a proof can render any phase.
+///
+/// AND THE GAPS ARE EVEN (Barticus, 2026-12-15: "weird gaps on the corners & it make it look off ...
+/// the bigger ball in the corners actually looks good BUT the different gaps look really bad >>> so
+/// just ensure they are perfectly even gaps all round"). A chamfered ring is therefore laid out SPAN BY
+/// SPAN, not by sampling the whole perimeter: the four corner balls are PINNED on their cuts, and each
+/// span between two of them takes a WHOLE NUMBER of walk balls at ONE edge gap, so the hole beside a
+/// corner ball is the same hole as between any two walk balls. Sizes are fixed with the clock — only
+/// brightness breathes — because a breathing radius would open and shut the gaps either side of a
+/// corner ball twice a lap, which is exactly the "off" he saw.
+pub fn paintHeroBalls(
+    cr: *c.cairo_t,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    sh: HeroShape,
+    corner: f64,
+    ch: f64,
+    ink: [3]f64,
+    alpha: f64,
+    t_s: f64,
+    scale: f64,
+) void {
+    if (alpha <= 0.004 or w <= 6.0 or h <= 6.0) return;
+    // THE TATTOO WALK takes the chamfered ring; anything else keeps the per-ball painter below.
+    if (tattoo_walk and sh == .chamfer and ch > 1.0) {
+        if (paintHeroBallsTattoo(cr, x, y, w, h, ch, ink, alpha, t_s, scale)) return;
+    }
+    const total = heroPerim(w, h, sh, corner, ch);
+    const ring = heroRing(total, scale);
+    if (ring.r <= 0.6) return; // a tile too small to ring
+    const phase = @mod(t_s / hero_lap_s, 1.0);
+    const inv_total = 1.0 / @max(total, 0.001);
+
+    // THE CUT RING: four spans, four pinned corner balls, every gap solved on the CHORD.
+    //
+    // The corner ball sits `mid` in from the edge (half a cut), so the distance the EYE reads between it
+    // and its neighbour is the CHORD, not the arc: solving on arc length left every corner gap ~1px short
+    // of the walk gaps. A span is solved as `S = 2*dx + n*(2r + g)` with `dx = sqrt((big + r + g)^2 -
+    // mid^2)`, which puts the first and last walk balls exactly one walk-gap from their corner ball,
+    // measured the way the eye measures it.
+    if (sh == .chamfer and ch > 1.0) {
+        const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+        const mid = cc * 0.5; // the corner ball sits half a cut in from the edge
+        const big = ring.r * 1.35;
+        const g0 = @max(ring.pitch - 2.0 * ring.r, ring.r * 0.3);
+        const plan = heroSpanPlan(w - 2.0 * mid, h - 2.0 * mid, big, ring.r, mid, g0);
+        const cl = cc * 1.4142135623730951;
+        const sw = w - 2.0 * cc;
+        const shh = h - 2.0 * cc;
+        const e0h = mid + plan.dh - cc;
+        const e0v = mid + plan.dv - cc;
+        const Span = struct { p0: [2]f64, step: [2]f64, n: usize, s0: f64, e0: f64, es: f64 };
+        const spans = [4]Span{
+            // top, from the top-left corner ball, rightwards, on the edge line
+            .{ .p0 = .{ x + mid + plan.dh, y }, .step = .{ 2.0 * ring.r + plan.gh, 0.0 }, .n = plan.nh + 1,
+                .s0 = 0.0, .e0 = e0h, .es = 2.0 * ring.r + plan.gh },
+            // right, from the top-right corner ball, downwards
+            .{ .p0 = .{ x + w, y + mid + plan.dv }, .step = .{ 0.0, 2.0 * ring.r + plan.gv }, .n = plan.nv + 1,
+                .s0 = sw + cl, .e0 = e0v, .es = 2.0 * ring.r + plan.gv },
+            // bottom, from the bottom-right corner ball, leftwards
+            .{ .p0 = .{ x + w - mid - plan.dh, y + h }, .step = .{ -(2.0 * ring.r + plan.gh), 0.0 }, .n = plan.nh + 1,
+                .s0 = sw + cl + shh + cl, .e0 = e0h, .es = 2.0 * ring.r + plan.gh },
+            // left, from the bottom-left corner ball, upwards
+            .{ .p0 = .{ x, y + h - mid - plan.dv }, .step = .{ 0.0, -(2.0 * ring.r + plan.gv) }, .n = plan.nv + 1,
+                .s0 = sw + cl + shh + cl + sw + cl, .e0 = e0v, .es = 2.0 * ring.r + plan.gv },
+        };
+        var si: usize = 0;
+        while (si < spans.len) : (si += 1) {
+            const sp = spans[si];
+            var j: usize = 0;
+            while (j < sp.n) : (j += 1) {
+                const jf = @as(f64, @floatFromInt(j));
+                const bx = sp.p0[0] + sp.step[0] * jf;
+                const by = sp.p0[1] + sp.step[1] * jf;
+                const tt = @mod((sp.s0 + sp.e0 + sp.es * jf) * inv_total, 1.0);
+                var pulse: f64 = 0.0;
+                // ANTI-CLOCKWISE (Barticus, 2026-12-22: "all the balls should be going around
+                // 'anti-clockwise' ... even the info walls/banners"). The stations run top -> right ->
+                // bottom -> left, which is CLOCKWISE on the glass, so a light advancing in phase ran
+                // the opposite way to the machine's own border (ringPos runs the other way round).
+                // Measuring the pulse at the mirrored station flips the direction without moving a
+                // single ball: same ring, same gaps, same two antipodal heads, one way round.
+                inline for (.{ phase, phase + 0.5 }) |head| {
+                    var dd = @mod((1.0 - tt) - head, 1.0);
+                    if (dd > 0.5) dd = 1.0 - dd;
+                    const lin = 1.0 - @min(1.0, dd / hero_span);
+                    pulse = @max(pulse, lin * lin);
+                }
+                // THE FLOOR IS 0.55, NOT kmedia's 0.34: ours sits on the dark plate with no frame line,
+                // so at 0.34 the ring read as dents rather than balls. Same motion, more light.
+                bobBallInk(cr, bx, by, ring.r, (0.55 + 0.45 * pulse) * alpha, ink);
+            }
+        }
+        // The four corner balls: pinned on their 45s, FIXED size, light breathing on the lap.
+        const breath = 0.5 + 0.5 * @sin(t_s * 2.0 * std.math.pi / hero_lap_s);
+        const ca = (0.62 + 0.38 * breath) * alpha;
+        bobBallInk(cr, x + mid, y + mid, big, ca, ink);
+        bobBallInk(cr, x + w - mid, y + mid, big, ca, ink);
+        bobBallInk(cr, x + w - mid, y + h - mid, big, ca, ink);
+        bobBallInk(cr, x + mid, y + h - mid, big, ca, ink);
+        return;
+    }
+
+    // Every other shape: one uniform walk of `ring.n` balls from t = 0.
+    var i: usize = 0;
+    while (i < ring.n) : (i += 1) {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(ring.n));
+        const q = heroPoint(x, y, w, h, sh, corner, ch, t);
+        var pulse: f64 = 0.0;
+        inline for (.{ phase, phase + 0.5 }) |head| {
+            var dd = @mod((1.0 - t) - head, 1.0); // the same anti-clockwise flip as the rect path
+            if (dd > 0.5) dd = 1.0 - dd;
+            const lin = 1.0 - @min(1.0, dd / hero_span);
+            pulse = @max(pulse, lin * lin);
+        }
+        bobBallInk(cr, q[0], q[1], ring.r, (0.55 + 0.45 * pulse) * alpha, ink);
+    }
+}
+
+// ── THE TATTOO WALK ────────────────────────────────────────────────────────────────────────────────
+// Barticus, 2026-12-23: "go for it >>> & if it works >>> we can add it to all the infoWalls banners
+// too >>> same smoothness of movement, just cheaper on fuel".
+//
+// THE BEAD IS A RIGID BODY. Its centre is fixed by the layout; the only thing that changes per frame
+// is the walk's light. So the LIT ring is drawn ONCE into a device-space surface plus an A8 mask of the
+// same silhouettes, and the walk becomes ONE veil sprite sliding along the span through that mask —
+// the light turned OFF instead of ON, as he asked. Measured before it was allowed in here
+// (KidulWM/scripts/lab/tattoo-walk.c, the same bobBallInk ported verbatim): at 2560x1600, 444 beads,
+// 10.66 ms/frame as shipped -> 0.84 ms/frame, 12.8x, same contrast (spread 40 vs 41 on the green
+// channel, inverted) and a largest per-pixel step of 2/255 across consecutive frames at speed. Nothing
+// is quantised, so nothing can band — which is why the 2026-12-22 sprite attempt was rejected and this
+// one is not the same animal.
+//
+// Flip this to false to get the shipped per-ball painter back, pixel for pixel: the old path is
+// untouched, and the A/B gate for the cabinet still works with the const off.
+pub const tattoo_walk = false;
+
+/// The eight straight runs of a chamfered ring, in walk order from the top edge (heroPoint's t = 0).
+const TattooSeg = struct { ox: f64, oy: f64, dx: f64, dy: f64, len: f64 };
+
+fn tattooSegments(x: f64, y: f64, w: f64, h: f64, ch: f64) [8]TattooSeg {
+    const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+    const cut = cc * 1.4142135623730951;
+    const sw = w - 2.0 * cc;
+    const shh = h - 2.0 * cc;
+    const d = 0.7071067811865476;
+    return .{
+        .{ .ox = x + cc, .oy = y, .dx = 1.0, .dy = 0.0, .len = sw },
+        .{ .ox = x + w - cc, .oy = y, .dx = d, .dy = d, .len = cut },
+        .{ .ox = x + w, .oy = y + cc, .dx = 0.0, .dy = 1.0, .len = shh },
+        .{ .ox = x + w, .oy = y + h - cc, .dx = -d, .dy = d, .len = cut },
+        .{ .ox = x + w - cc, .oy = y + h, .dx = -1.0, .dy = 0.0, .len = sw },
+        .{ .ox = x + cc, .oy = y + h, .dx = -d, .dy = -d, .len = cut },
+        .{ .ox = x, .oy = y + h - cc, .dx = 0.0, .dy = -1.0, .len = shh },
+        .{ .ox = x, .oy = y + cc, .dx = d, .dy = -d, .len = cut },
+    };
+}
+
+// ── THE CACHE IS A SHELF, NOT A SLOT ───────────────────────────────────────────────────────────────
+// ONE SLOT WAS FOUR RINGS (2026-12-23, found by the RING timer): the cabinet's ring is not the only
+// caller — the pot badges each ring themselves at their own scale — so a single-slot cache rebuilt the
+// whole ring on EVERY call and cost 3.38 ms/call, more than the per-ball painter it was meant to beat.
+// Same lesson as the mark shelf above, same fix: eight slots keyed on the full geometry, LRU-evicted.
+const TATTOO_SHELF = 8;
+
+const Tattoo = struct {
+    base: ?*c.cairo_surface_t = null,
+    mask: ?*c.cairo_surface_t = null,
+    veil: ?*c.cairo_surface_t = null,
+    s: f64 = 0.0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    ux: f64 = 0.0,
+    uy: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    ch: f64 = 0.0,
+    sc: f64 = 0.0,
+    ink: [3]f64 = .{ 0.0, 0.0, 0.0 },
+    span: f64 = 0.0,
+    veil_h: f64 = 0.0,
+    used: u64 = 0,
+    live: bool = false,
+};
+var g_tattoo_shelf: [TATTOO_SHELF]Tattoo = @splat(.{});
+var g_tattoo_tick: u64 = 0;
+
+fn tattooFree(t: *Tattoo) void {
+    if (t.base) |p| c.cairo_surface_destroy(p);
+    if (t.mask) |p| c.cairo_surface_destroy(p);
+    if (t.veil) |p| c.cairo_surface_destroy(p);
+    t.* = .{};
+}
+
+/// Is this slot still the ring we are asked for? Everything that moves a ball, resizes the ring,
+/// changes its ink or rescales the glass is in the key; the clock is NOT, because the clock only
+/// moves the veil and a slot that rebuilt on the clock would rebuild 60 times a second.
+fn tattooHits(t: *const Tattoo, x: f64, y: f64, w: f64, h: f64, ch: f64, ink: [3]f64, scale: f64, s: f64) bool {
+    return t.live and t.s == s and t.x == x and t.y == y and t.w == w and t.h == h and
+        t.ch == ch and t.sc == scale and
+        t.ink[0] == ink[0] and t.ink[1] == ink[1] and t.ink[2] == ink[2];
+}
+
+/// Find the slot for this ring, or the one to evict: a free slot if there is one, else the least
+/// recently used. Returns the index, never builds.
+fn tattooSlot(x: f64, y: f64, w: f64, h: f64, ch: f64, ink: [3]f64, scale: f64, s: f64) usize {
+    g_tattoo_tick += 1;
+    var victim: usize = 0;
+    var free: ?usize = null;
+    var oldest: u64 = ~@as(u64, 0);
+    for (&g_tattoo_shelf, 0..) |*t, i| {
+        if (tattooHits(t, x, y, w, h, ch, ink, scale, s)) {
+            t.used = g_tattoo_tick;
+            return i;
+        }
+        if (!t.live and free == null) free = i;
+        if (t.live and t.used < oldest) {
+            oldest = t.used;
+            victim = i;
+        }
+    }
+    const i = free orelse victim;
+    tattooFree(&g_tattoo_shelf[i]);
+    return i;
+}
+
+/// Build the ring into slot `i`: the lit balls into `base`, the same silhouettes into `mask`, and the
+/// veil's one-dimensional falloff into `veil`. Every ball is the SHIPPED bobBallInk at alpha 1.0, so the
+/// cached ring is the paint that used to be laid down before every frame — same bytes, drawn once.
+fn tattooBuild(i: usize, x: f64, y: f64, w: f64, h: f64, ch: f64, ink: [3]f64, scale: f64, s: f64) bool {
+    const t = &g_tattoo_shelf[i];
+    const total = heroPerim(w, h, .chamfer, 0.0, ch);
+    const ring = heroRing(total, scale);
+    if (ring.r <= 0.6) return false;
+    const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+    const mid = cc * 0.5;
+    const big = ring.r * 1.35;
+    const band = big + 3.0;
+    const ux = x - band;
+    const uy = y - band;
+    const dw: c_int = @intFromFloat(@ceil((w + 2.0 * band) * s));
+    const dh: c_int = @intFromFloat(@ceil((h + 2.0 * band) * s));
+    if (dw < 4 or dh < 4) return false;
+
+    const base = c.cairo_image_surface_create(c.FORMAT_ARGB32, dw, dh);
+    const mask = c.cairo_image_surface_create(c.FORMAT_A8, dw, dh);
+    if (c.cairo_surface_status(base) != c.CAIRO_STATUS_SUCCESS or
+        c.cairo_surface_status(mask) != c.CAIRO_STATUS_SUCCESS)
+    {
+        c.cairo_surface_destroy(base);
+        c.cairo_surface_destroy(mask);
+        return false;
+    }
+    const bcr = c.cairo_create(base);
+    const mcr = c.cairo_create(mask);
+    // device space: a ball at user (bx,by) lands at ((bx-ux)*s, (by-uy)*s); the radius scales with it
+    c.cairo_scale(bcr, s, s);
+    c.cairo_translate(bcr, -ux, -uy);
+    c.cairo_scale(mcr, s, s);
+    c.cairo_translate(mcr, -ux, -uy);
+
+    // THE SAME SPAN PLAN the shipped painter uses — same corner balls, same even gaps, same count.
+    const g0 = @max(ring.pitch - 2.0 * ring.r, ring.r * 0.3);
+    const plan = heroSpanPlan(w - 2.0 * mid, h - 2.0 * mid, big, ring.r, mid, g0);
+    const gh = 2.0 * ring.r + plan.gh;
+    const gv = 2.0 * ring.r + plan.gv;
+    const spans = [4]struct { p0: [2]f64, step: [2]f64, n: usize }{
+        .{ .p0 = .{ x + mid + plan.dh, y }, .step = .{ gh, 0.0 }, .n = plan.nh + 1 },
+        .{ .p0 = .{ x + w, y + mid + plan.dv }, .step = .{ 0.0, gv }, .n = plan.nv + 1 },
+        .{ .p0 = .{ x + w - mid - plan.dh, y + h }, .step = .{ -gh, 0.0 }, .n = plan.nh + 1 },
+        .{ .p0 = .{ x, y + h - mid - plan.dv }, .step = .{ 0.0, -gv }, .n = plan.nv + 1 },
+    };
+    for (spans) |sp| {
+        var j: usize = 0;
+        while (j < sp.n) : (j += 1) {
+            const jf = @as(f64, @floatFromInt(j));
+            const bx = sp.p0[0] + sp.step[0] * jf;
+            const by = sp.p0[1] + sp.step[1] * jf;
+            bobBallInk(bcr, bx, by, ring.r, 1.0, ink);
+            c.cairo_new_path(mcr);
+            c.cairo_arc(mcr, bx, by, ring.r, 0.0, 6.283185307179586);
+            c.cairo_set_source_rgba(mcr, 0.0, 0.0, 0.0, 1.0);
+            c.cairo_fill(mcr);
+        }
+    }
+    c.cairo_destroy(bcr);
+    c.cairo_destroy(mcr);
+    c.cairo_surface_flush(base);
+    c.cairo_surface_flush(mask);
+
+    // THE VEIL: the shipped light inverted. alpha = 0.55 + 0.45*pulse, so the light it gives up is
+    // 0.45*pulse — strongest AT the head, nothing at hero_span. One straight run, built once, in the
+    // ink sunk rather than black, because a ball in shadow is still an emerald ball.
+    const span = hero_span * total;
+    const vh = 2.0 * big + 6.0;
+    const vw: c_int = @intFromFloat(@ceil(2.0 * span * s));
+    const vhh: c_int = @intFromFloat(@ceil(vh * s));
+    const veil = c.cairo_image_surface_create(c.FORMAT_ARGB32, vw, vhh);
+    if (c.cairo_surface_status(veil) != c.CAIRO_STATUS_SUCCESS) {
+        c.cairo_surface_destroy(base);
+        c.cairo_surface_destroy(mask);
+        return false;
+    }
+    const vcr = c.cairo_create(veil);
+    var cx: c_int = 0;
+    while (cx < vw) : (cx += 1) {
+        const dd = @abs((@as(f64, @floatFromInt(cx)) / s) - span) / total;
+        const lin = 1.0 - @min(1.0, dd / hero_span);
+        const a = 0.45 * lin * lin;
+        c.cairo_rectangle(vcr, @floatFromInt(cx), 0.0, 1.0, @floatFromInt(vhh));
+        c.cairo_set_source_rgba(vcr, ink[0] * 0.15, ink[1] * 0.15, ink[2] * 0.15, a);
+        c.cairo_fill(vcr);
+    }
+    c.cairo_destroy(vcr);
+    c.cairo_surface_flush(veil);
+
+    t.* = .{
+        .base = base, .mask = mask, .veil = veil, .s = s, .x = x, .y = y, .ux = ux, .uy = uy,
+        .w = w, .h = h, .ch = ch, .sc = scale, .ink = ink, .span = span, .veil_h = vh,
+        .used = g_tattoo_tick, .live = true,
+    };
+    return true;
+}
+
+/// Paint the ring the tattoo way. Returns false (having drawn nothing) if the transform is rotated or
+/// the cache cannot be built, so the caller falls back to the always-correct per-ball painter.
+fn paintHeroBallsTattoo(
+    cr: *c.cairo_t,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    ch: f64,
+    ink: [3]f64,
+    alpha: f64,
+    t_s: f64,
+    scale: f64,
+) bool {
+    var m: c.Matrix = undefined;
+    c.cairo_get_matrix(cr, &m);
+    if (m.xy != 0.0 or m.yx != 0.0 or m.xx <= 0.0 or m.yy <= 0.0) return false;
+    const s = m.xx;
+    const i = tattooSlot(x, y, w, h, ch, ink, scale, s);
+    if (!g_tattoo_shelf[i].live) {
+        if (!tattooBuild(i, x, y, w, h, ch, ink, scale, s)) return false;
+    }
+    const t = &g_tattoo_shelf[i];
+    const total = heroPerim(w, h, .chamfer, 0.0, ch);
+    const ring = heroRing(total, scale);
+    const big = ring.r * 1.35;
+    const band = big + 3.0;
+    const bd = band * s;
+    const dwd = (w + 2.0 * band) * s;
+    const dhd = (h + 2.0 * band) * s;
+    const span_d = t.span * s;
+
+    c.cairo_save(cr);
+    // device pixels from here (the mark sprite's idiom: 1:1, so every composite is a blit)
+    c.cairo_scale(cr, 1.0 / m.xx, 1.0 / m.yy);
+    c.cairo_translate(cr, -m.x0, -m.y0);
+    // ...then to the SURFACE's own device origin: cache pixel 0 is the user point (ux,uy), and a
+    // composite placed at (0,0) lands in the frame's corner instead of on the panel. One translate.
+    c.cairo_translate(cr, t.ux * m.xx + m.x0, t.uy * m.yy + m.y0);
+
+    // 1. THE SETTLED RING — four thin strip blits, each clipped to its own band. A surface composite
+    //    fills the CLIP, not the pattern, so the strips are the whole reason this is cheap.
+    const strips = [4][4]f64{
+        .{ 0.0, 0.0, dwd, 2.0 * bd },
+        .{ 0.0, dhd - 2.0 * bd, dwd, 2.0 * bd },
+        .{ 0.0, 0.0, 2.0 * bd, dhd },
+        .{ dwd - 2.0 * bd, 0.0, 2.0 * bd, dhd },
+    };
+    for (strips) |r| {
+        c.cairo_save(cr);
+        c.cairo_rectangle(cr, r[0], r[1], r[2], r[3]);
+        c.cairo_clip(cr);
+        c.cairo_set_source_surface(cr, t.base.?, 0.0, 0.0);
+        c.cairo_paint_with_alpha(cr, @min(1.0, alpha));
+        c.cairo_restore(cr);
+    }
+
+    // 2. THE WALK — two antipodal heads, each a veil sliding along the path through the ball mask.
+    //    The stroke runs anti-clockwise (the (1 - t) flip in the shipped painter), so the veil's
+    //    station is 1 - phase, or the light would travel the wrong way round the cabinet.
+    const segs = tattooSegments(x, y, w, h, ch);
+    var head_i: usize = 0;
+    while (head_i < 2) : (head_i += 1) {
+        const head = @mod(1.0 - (t_s / hero_lap_s + 0.5 * @as(f64, @floatFromInt(head_i))), 1.0);
+        const hd = head * total;
+        var s0: f64 = 0.0;
+        var si: usize = 0;
+        while (si < 8) : (si += 1) {
+            const sg = segs[si];
+            // signed wrap of the head's arc distance onto this segment's own axis
+            const k = @mod(hd - s0 + total * 0.5, total) - total * 0.5;
+            if (k + span_d < -bd or k - span_d > sg.len * s + bd) {
+                s0 += sg.len;
+                continue;
+            }
+            const oxd = (sg.ox - t.ux) * s;
+            const oyd = (sg.oy - t.uy) * s;
+            const cxd = oxd + sg.dx * k * s;
+            const cyd = oyd + sg.dy * k * s;
+            const exd = oxd + sg.dx * sg.len * s;
+            const eyd = oyd + sg.dy * sg.len * s;
+            const rx0 = @min(oxd, exd) - bd;
+            const ry0 = @min(oyd, eyd) - bd;
+            const rx1 = @max(oxd, exd) + bd;
+            const ry1 = @max(oyd, eyd) + bd;
+
+            c.cairo_save(cr);
+            c.cairo_rectangle(cr, rx0, ry0, rx1 - rx0, ry1 - ry0);
+            c.cairo_clip(cr);
+            const vh2 = t.veil_h * s * 0.5;
+            // pattern space -> device: rotate onto the segment, centre the sprite's head on (cxd, cyd)
+            const pm: c.Matrix = .{
+                .xx = sg.dx,
+                .yx = sg.dy,
+                .xy = -sg.dy,
+                .yy = sg.dx,
+                .x0 = cxd - sg.dx * span_d + sg.dy * vh2,
+                .y0 = cyd - sg.dy * span_d - sg.dx * vh2,
+            };
+            const vp = c.cairo_pattern_create_for_surface(t.veil.?);
+            c.cairo_pattern_set_filter(vp, c.FILTER_GOOD);
+            c.cairo_pattern_set_extend(vp, c.EXTEND_PAD);
+            c.cairo_pattern_set_matrix(vp, &pm);
+            if (alpha < 0.999) {
+                // the ring's own fade must dim the veil with it; a group over the band only
+                c.cairo_push_group(cr);
+                c.cairo_set_source(cr, vp);
+                c.cairo_mask_surface(cr, t.mask.?, 0.0, 0.0);
+                c.cairo_pop_group_to_source(cr);
+                c.cairo_paint_with_alpha(cr, alpha);
+            } else {
+                c.cairo_set_source(cr, vp);
+                c.cairo_mask_surface(cr, t.mask.?, 0.0, 0.0);
+            }
+            c.cairo_pattern_destroy(vp);
+            c.cairo_restore(cr);
+            s0 += sg.len;
+        }
+    }
+    c.cairo_restore(cr);
+
+    // 3. THE FOUR CORNER BALLS keep their own painter: four balls is 0.15 ms, and their light breathes
+    //    on the lap, so they are the one part of the ring that is not a rigid body.
+    const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+    const mid = cc * 0.5;
+    const breath = 0.5 + 0.5 * @sin(t_s * 2.0 * std.math.pi / hero_lap_s);
+    const ca = (0.62 + 0.38 * breath) * alpha;
+    bobBallInk(cr, x + mid, y + mid, big, ca, ink);
+    bobBallInk(cr, x + w - mid, y + mid, big, ca, ink);
+    bobBallInk(cr, x + w - mid, y + h - mid, big, ca, ink);
+    bobBallInk(cr, x + mid, y + h - mid, big, ca, ink);
+    return true;
+}
+
+/// The HALF-SLACK of a span: how far along the edge the first walk ball must sit so that its CHORD to the
+/// corner ball (which sits `mid` inside the edge) equals `big + r + g` — one walk gap, as the eye measures
+/// it.
+fn heroChordDx(big: f64, r: f64, mid: f64, g: f64) f64 {
+    const chd = big + r + g;
+    const d2 = chd * chd - mid * mid;
+    return if (d2 > 0.0) @sqrt(d2) else 0.0;
+}
+
+/// The gap of one span, given how many ball-to-ball intervals it holds. f(g) = 2*dx(g) + n*(2r + g) - s is
+/// strictly increasing in g, so a bisection is both exact and impossible to send off the rails: the naive
+/// fixed-point pass diverged on a squat, wide span and clamped to a 0.25r gap, a visible hole again.
+fn heroSpanChord(s: f64, big: f64, r: f64, mid: f64, n_int: usize) f64 {
+    const nf = @as(f64, @floatFromInt(n_int));
+    var lo: f64 = 0.0;
+    var hi: f64 = s;
+    if (2.0 * heroChordDx(big, r, mid, 0.0) + nf * (2.0 * r) >= s) return 0.0; // not even one interval
+    var i: usize = 0;
+    while (i < 56) : (i += 1) {
+        const g = 0.5 * (lo + hi);
+        const f = 2.0 * heroChordDx(big, r, mid, g) + nf * (2.0 * r + g) - s;
+        if (f > 0.0) hi = g else lo = g;
+    }
+    return 0.5 * (lo + hi);
+}
+
+/// THE SPAN PLAN: how many walk balls fit between two corner balls, and at what EDGE gap. Both directions
+/// are solved together; the (nh, nv) pair that brings the horizontal and vertical gaps closest to each
+/// other wins — one even ring.
+fn heroSpanPlan(d_h: f64, d_v: f64, big: f64, r: f64, mid: f64, g0: f64) struct { nh: usize, nv: usize, gh: f64, gv: f64, dh: f64, dv: f64 } {
+    const dx_est = heroChordDx(big, r, mid, g0);
+    const n0h: usize = @intFromFloat(@max(1.0, @round((d_h - 2.0 * dx_est) / (2.0 * r + g0))));
+    const n0v: usize = @intFromFloat(@max(1.0, @round((d_v - 2.0 * dx_est) / (2.0 * r + g0))));
+    var best_nh: usize = 0;
+    var best_nv: usize = 0;
+    var best_gh: f64 = 0.0;
+    var best_gv: f64 = 0.0;
+    var best_err: f64 = 1e18;
+    var k: usize = 0;
+    while (k < 7) : (k += 1) {
+        const nh = n0h + k;
+        const gh = heroSpanChord(d_h, big, r, mid, nh);
+        if (gh <= 0.0) continue;
+        const dxh = heroChordDx(big, r, mid, gh);
+        if (2.0 * dxh >= d_h) continue;
+        var k2: usize = 0;
+        while (k2 < 7) : (k2 += 1) {
+            const nv = n0v + k2;
+            const gv = heroSpanChord(d_v, big, r, mid, nv);
+            if (gv <= 0.0) continue;
+            const dxv = heroChordDx(big, r, mid, gv);
+            if (2.0 * dxv >= d_v) continue;
+            const err = @abs(gh - gv) * 8.0 + @abs(gh - g0);
+            if (err < best_err) {
+                best_err = err;
+                best_nh = nh;
+                best_nv = nv;
+                best_gh = gh;
+                best_gv = gv;
+            }
+        }
+    }
+    if (best_nh == 0) return .{ .nh = 1, .nv = 1, .gh = 0.0, .gv = 0.0, .dh = 0.0, .dv = 0.0 };
+    return .{
+        .nh = best_nh,
+        .nv = best_nv,
+        .gh = best_gh,
+        .gv = best_gv,
+        .dh = heroChordDx(big, r, mid, best_gh),
+        .dv = heroChordDx(big, r, mid, best_gv),
+    };
+}
+
+test "the corner gaps ARE the walk gaps, solved on the chord the eye reads" {
+    const sizes = [_][4]f64{
+        .{ 218.0, 214.0, 22.0, 1.0 }, // the CFC'd card at 1x
+        .{ 327.0, 321.0, 33.0, 1.5 }, // the CFC'd card at 1.5x
+        .{ 1162.0, 678.0, 35.2, 1.0 }, // the fifteen-card ceremony
+        .{ 200.0, 100.0, 20.0, 1.0 },
+        .{ 120.0, 120.0, 22.0, 1.0 },
+    };
+    for (sizes) |sz| {
+        const w = sz[0];
+        const h = sz[1];
+        const ch = sz[2];
+        const sc = sz[3];
+        const total = heroPerim(w, h, .chamfer, 0.0, ch);
+        const ring = heroRing(total, sc);
+        const cc = @max(0.0, @min(ch, @min(w, h) * 0.5));
+        const mid = cc * 0.5;
+        const big = ring.r * 1.35;
+        const g0 = @max(ring.pitch - 2.0 * ring.r, ring.r * 0.3);
+        const s_h = w - 2.0 * mid;
+        const s_v = h - 2.0 * mid;
+        const plan = heroSpanPlan(s_h, s_v, big, ring.r, mid, g0);
+        const nhf = @as(f64, @floatFromInt(plan.nh));
+        const nvf = @as(f64, @floatFromInt(plan.nv));
+        const r = ring.r;
+        // 1. each span closes EXACTLY on the next corner ball
+        try std.testing.expect(@abs(2.0 * plan.dh + nhf * (2.0 * r + plan.gh) - s_h) < 1e-9);
+        try std.testing.expect(@abs(2.0 * plan.dv + nvf * (2.0 * r + plan.gv) - s_v) < 1e-9);
+        // 2. the corner gap IS a walk gap, measured on the chord
+        try std.testing.expect(@abs(@sqrt(plan.dh * plan.dh + mid * mid) - (big + r + plan.gh)) < 1e-9);
+        try std.testing.expect(@abs(@sqrt(plan.dv * plan.dv + mid * mid) - (big + r + plan.gv)) < 1e-9);
+        // 3. positive, real gaps and at least one walk ball per span
+        try std.testing.expect(plan.gh > 0.0 and plan.gv > 0.0);
+        try std.testing.expect(plan.nh >= 1 and plan.nv >= 1);
+        // 4. horizontal and vertical share one gap to within a fraction of a pixel
+        try std.testing.expect(@abs(plan.gh - plan.gv) < 1.0);
+        try std.testing.expect(big > r * 1.2);
+    }
+}
+
+test "the chamfered ring never walks a cut: every point is on an edge or on a 45" {
+    const w = 218.0;
+    const h = 214.0;
+    const ch = 22.0;
+    const c0 = ch;
+    var i: usize = 0;
+    while (i < 480) : (i += 1) {
+        const t = @as(f64, @floatFromInt(i)) / 480.0;
+        const p = heroPoint(0.0, 0.0, w, h, .chamfer, 0.0, ch, t);
+        const on_edge = @abs(p[0]) < 1e-6 or @abs(p[0] - w) < 1e-6 or
+            @abs(p[1]) < 1e-6 or @abs(p[1] - h) < 1e-6;
+        const on_cut = @abs(p[0] + p[1] - c0) < 1e-6 or
+            @abs((w - p[0]) + p[1] - c0) < 1e-6 or
+            @abs((w - p[0]) + (h - p[1]) - c0) < 1e-6 or
+            @abs(p[0] + (h - p[1]) - c0) < 1e-6;
+        try std.testing.expect(on_edge or on_cut);
+    }
+}
+
+fn opts_broke_dummy() bool {
+    return false;
+}
+
+/// THE BUTTON'S RING (Barticus, 2026-12-16): the circle the bar's outline detours around. `r` is the
+/// ring's STROKE CENTRELINE — the ball's radius, plus the four-pixel gap, plus half of the one-pixel
+/// stroke — because the arch is not a second border laid beside the line: it IS the line, diverted.
+const BtnRing = struct { cx: f64, cy: f64, r: f64 };
+
+/// One chord: where the ring's centreline crosses a horizontal line at `ly` — the two junction points
+/// and the two arc angles. Screen coordinates, y down, so an increasing angle runs clockwise.
+const Chord = struct {
+    ok: bool = false,
+    x1: f64 = 0, // the left junction
+    x2: f64 = 0, // the right junction
+    a1: f64 = 0, // the angle at x1
+    a2: f64 = 0, // the angle at x2
+};
+
+fn chordAt(b: BtnRing, ly: f64) Chord {
+    const v = ly - b.cy; // signed: above the centre is negative
+    const rr = b.r * b.r - v * v;
+    if (rr <= 0.0) return .{}; // the line misses the ring entirely
+    const dx = @sqrt(rr);
+    return .{
+        .ok = true,
+        .x1 = b.cx - dx,
+        .x2 = b.cx + dx,
+        .a1 = std.math.atan2(v, -dx),
+        .a2 = std.math.atan2(v, dx),
+    };
+}
+
+/// THE BAR'S OUTLINE WITH THE BUTTON'S ARCH CUT INTO IT — ONE PATH, EXACT AT ALL FOUR POINTS.
+/// Barticus, 2026-12-16: "it needs to be px perfect because any gap or overlap 'even it the colors' will
+/// be seen, so the cut of the line needs to be 'as perfect as possible' on all 4 points where the 2
+/// borders meet". Two strokes that meet at a clip edge CANNOT be exact: cairo antialiases the clip, so the
+/// shared pixel is painted twice at partial coverage and the join reads as a light seam — the "gap or
+/// overlap even if the colours" he can see. So the line does not stop and the arch does not start: ONE
+/// path runs along the top edge, leaves it exactly where the ring's centreline crosses, comes back to it
+/// on the far side, runs down the corner and the bottom edge, and detours under the button the same way.
+/// Every junction is a vertex of a single stroked path, so the join is arithmetic, not composition. The
+/// same numbers drive the ring the ball wears and the arch the bar shows, so the two borders cannot
+/// disagree by a pixel.
+fn framePath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r0: f64, sh: Shape, ch: f64, ring: ?BtnRing) void {
+    if (sh == .triangle) { // the bar is never a triangle; the shape law still carries one
+        shapePath(cr, x, y, w, h, r0, sh, ch);
+        return;
+    }
+    const xL = x;
+    const xR = x + w;
+    const yT = y;
+    const yB = y + h;
+    const k: f64 = switch (sh) {
+        .stadium => r0,
+        .chamfer => @min(@min(ch, w * 0.5), h * 0.5),
+        .square, .triangle => 0.0,
+    };
+
+    // THE FOUR POINTS. A junction that would land in a corner is not a junction: the line is drawn
+    // straight there, exactly as it was before the ring existed.
+    var top = Chord{};
+    var bot = Chord{};
+    if (ring) |b| {
+        const t = chordAt(b, yT);
+        if (t.ok and t.x1 > xL + k and t.x2 < xR - k) top = t;
+        const q = chordAt(b, yB);
+        if (q.ok and q.x1 > xL + k and q.x2 < xR - k) bot = q;
+    }
+
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, xL + k, yT);
+    if (top.ok) {
+        c.cairo_line_to(cr, top.x1, yT);
+        c.cairo_arc(cr, ring.?.cx, ring.?.cy, ring.?.r, top.a1, top.a2); // over the button
+        // the arc lands on (x2, yT) itself — the same number the line stopped at, so there is no join
+        // left to paint twice
+    }
+    c.cairo_line_to(cr, xR - k, yT);
+    switch (sh) {
+        .stadium => c.cairo_arc(cr, xR - r0, yT + r0, r0, -std.math.pi / 2.0, std.math.pi / 2.0),
+        .chamfer => {
+            c.cairo_line_to(cr, xR, yT + k);
+            c.cairo_line_to(cr, xR, yB - k);
+        },
+        .square, .triangle => c.cairo_line_to(cr, xR, yB),
+    }
+    c.cairo_line_to(cr, xR - k, yB);
+    if (bot.ok) {
+        c.cairo_line_to(cr, bot.x2, yB);
+        c.cairo_arc(cr, ring.?.cx, ring.?.cy, ring.?.r, bot.a2, bot.a1); // under the button
+    }
+    c.cairo_line_to(cr, xL + k, yB);
+    switch (sh) {
+        .stadium => c.cairo_arc(cr, xL + r0, yB - r0, r0, std.math.pi / 2.0, 3.0 * std.math.pi / 2.0),
+        .chamfer => {
+            c.cairo_line_to(cr, xL, yB - k);
+            c.cairo_line_to(cr, xL, yT + k);
+        },
+        .square, .triangle => c.cairo_line_to(cr, xL, yT),
+    }
+    c.cairo_close_path(cr);
+}
+
+/// WHETHER THE BOTTOM BAR WEARS ITS FRAME — and with it the arch over the button, which is the same
+/// stroke (straight, arch, straight). Off by the 2026-12-16 ruling: "each section now stands on its own".
+pub const BAR_FRAME: bool = false;
+
+pub fn paintBar(
+    cr: *c.cairo_t,
+    bar: L.BarControl,
+    labels: [L.seat_count][:0]const u8,
+    scale: f64,
+    opts: Options,
+) void {
+    const focused = bar.pillSeat(); // a readout's focus wears its pair's pill (fifth ruling)
+    const bx = @as(f64, @floatFromInt(bar.track.x));
+    const by = @as(f64, @floatFromInt(bar.track.y + bar.slot_dy() + bar.bar_dy()));
+    const bw = @as(f64, @floatFromInt(bar.track.w));
+    const bh = @as(f64, @floatFromInt(bar.track.h));
+    const br = bh * 0.5;
+
+    // ── THE BAR ITSELF, by PACKET ─────────────────────────────────────────
+    const inx = skin.pair();
+    const ramp = skin.ramp(inx);
+    const lit = skin.packRamp(inx, focused);
+    _ = &lit; // the pack ramp is selected for the inks below; no pill is drawn from it any more
+
+    // TWO BORDERS, ONE LINE (Barticus, 2026-12-16: "put a border 'around the Button' maybe 4px away from
+    // the Button but in the same color as the pills'Bar'Border BUT we need to cut it off 'both the
+    // pillsBarBorder that now goes straight through the Button' so it stops & starts where it touches the
+    // Button's border & the same for the actual button border in the same color so it looks like it is 1
+    // border BUT it is actually 2 borders that touch each other ... SO all i will see is the BarsBorder as
+    // an arch over the button"). The ring is the BUTTON's border, four pixels out from the ball it wraps;
+    // the bar's stadium stops at the ring and the ring stops at the bar, each clipped away where the other
+    // is, so the outline reads as one stroke: straight, arch, straight.
+    var button_ring: ?BtnRing = null;
+    if (opts.spin_ball_r > 1.0) {
+        var k: usize = 0;
+        while (k < L.seat_count) : (k += 1) {
+            if (!L.BarControl.pill_at[k]) continue;
+            if (L.BarControl.controlOf(k) != .spin) continue;
+            const sr = bar.seatRect(k);
+            button_ring = BtnRing{
+                .cx = @as(f64, @floatFromInt(sr.centreX())),
+                .cy = @as(f64, @floatFromInt(sr.centreY())),
+                // the ball's radius, the four-pixel gap, and half of the one-pixel stroke: this is the
+                // ring's CENTRELINE, which is the only radius a stroke of the bar's own weight can meet
+                .r = opts.spin_ball_r + 4.5,
+            };
+            break;
+        }
+    }
+
+
+    shapePath(cr, bx, by, bw, bh, br, opts.paint.shape, opts.paint.chamfer);
+    // NO BED AT ALL WHEN THE CALLER ASKS FOR NONE (Barticus, 2026-12-17: "we need to loose the black
+    // background on the bottom bar ... so it looks like the 3 legit button they have become"). The floor
+    // was 0.91 — a bar could be asked to clear and the painter would put 91% black straight back, which is
+    // why setting bar_bed to 0 drew nothing different. The floor is gone: the caller owns the number, 0
+    // means bare ground, and the pills and the button stand on the cabinet's own art.
+    const ground: f64 = @as(f64, opts.bed_alpha);
+    if (ground <= 0.004) {
+        // bare ground: the stadium path is rebuilt for whatever stroke follows, nothing is filled
+        shapePath(cr, bx, by, bw, bh, br, opts.paint.shape, opts.paint.chamfer);
+    } else if (ground >= 0.999) {
+        // THE BAR'S GROUND IS BLACK, NOT THE PACK'S COLOUR (Barticus, 2026-12-15: "there should be NO
+        // color in the Bars background ... that looks really bad"). The pack's green bar_bg used to sit
+        // under a black seat-plate and nobody saw it; the moment the plate became a pill the green was
+        // exposed. The bar is the clearest GROUND on the screen, so it is black at the theme's weight —
+        // the only colour in the bar is the focused pill's ball-shading.
+        c.cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
+        c.cairo_fill_preserve(cr);
+    } else {
+        // the same bed, laid at the caller's weight: clip to the stadium, paint the pack's bed into
+        // a group, then drop the group at alpha. Nothing else about the bar changes.
+        c.cairo_save(cr);
+        c.cairo_clip(cr);
+        c.cairo_push_group(cr);
+        shapePath(cr, bx, by, bw, bh, br, opts.paint.shape, opts.paint.chamfer);
+        c.cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0); // black ground, see above
+        c.cairo_fill(cr);
+        c.cairo_pop_group_to_source(cr);
+        c.cairo_paint_with_alpha(cr, ground);
+        c.cairo_restore(cr);
+        shapePath(cr, bx, by, bw, bh, br, opts.paint.shape, opts.paint.chamfer); // the frame's path, rebuilt for the stroke below
+    }
+    // THE BAR'S HAIRLINE IS THE ENGINE'S (2026-12-16, law GAMES-TEMPLATE §4: "we take control of ALL the
+    // borders"). 2026-12-14's ruling ("remove the pillsBar border ... the skin's own border is the only
+    // border up there") is superseded: a skin no longer draws borders at all. The rule is the sheet's old
+    // geometry — the bar's own rect outset by FOUR, so the background reads at full strength in the gap
+    // between the bed and the line — one pixel, stroke_hi, path half a pixel in.
+    // THE BAR'S FRAME IS GONE (Barticus, 2026-12-16: "i really dont thing we need a border around the
+    // bottom bar anymore 'each section now stands on its own' ... 'that save us a lot of headaches as we
+    // dont need to worry about perfect borders anymore'"). The bar is a black ground with three objects standing on it and no line
+    // holding them together. THE GEOMETRY STAYS IN THE FILE, unreachable: outset four and a half, one
+    // pixel wide, path half a pixel in, the arch at the ball's radius plus four and a half, round joins at
+    // the junctions — exactly the knowledge a chamfer or a ball string inherits when it is time to wrap
+    // something again. Flip the const and nothing else needs touching.
+    if (BAR_FRAME) {
+        const o = 4.5;
+        const frame = opts.paint.stroke orelse [4]f64{ 0.85, 0.80, 0.62, 1.0 };
+        c.cairo_save(cr);
+        c.cairo_set_source_rgba(cr, frame[0], frame[1], frame[2], frame[3]);
+        c.cairo_set_line_width(cr, 1.0);
+        // A ROUND JOIN AT EVERY JUNCTION (Barticus, 2026-12-16): where the straight line meets the arch
+        // the two tangents cross at about fifty-five degrees, and the corner has to be filled with the
+        // same half-width the strokes already carry. Round does that with the cap's own disc — no miter
+        // spike pointing out of the outline, no notch pointing in.
+        c.cairo_set_line_join(cr, c.LINE_JOIN_ROUND);
+        framePath(cr, bx - o, by - o, bw + 2 * o, bh + 2 * o, (bh + 2 * o) * 0.5, opts.paint.shape, opts.paint.chamfer, button_ring);
+        c.cairo_stroke(cr);
+        c.cairo_restore(cr);
+    }
+
+    // ── THE SLIVERS — one pill either side when the bar holds more than a window (users-home.md:
+    // VISIBLE = 5 in focus plus 1 either side). CLIPPED TO THE BAR: the waiting pill slides in
+    // under the frame and only a nib shows at each end, exactly as the usersHome's mask does.
+    // The balls live OUTSIDE the bar and say how many groups are still out there.
+    if (bar.pills > L.seat_count) {
+        c.cairo_save(cr);
+        shapePath(cr, bx, by, bw, bh, br, opts.paint.shape, opts.paint.chamfer);
+        c.cairo_clip(cr);
+        const first: i64 = bar.spread;
+        const edges = [_]i64{ first - 1, first + @as(i64, @intCast(L.seat_count)) };
+        const dim = ramp.idleTypeInk();
+        for (edges) |idx| {
+            if (idx < 0 or idx >= @as(i64, @intCast(bar.pills))) continue;
+            const r = bar.seatRect(@intCast(idx));
+            const rx = @as(f64, @floatFromInt(r.x + bar.inset));
+            const ry = @as(f64, @floatFromInt(r.y + bar.inset));
+            const rw = @as(f64, @floatFromInt(r.w - 2 * bar.inset));
+            const rh = @as(f64, @floatFromInt(r.h - 2 * bar.inset));
+            shapePath(cr, rx, ry, rw, rh, rh * 0.5, opts.paint.pill_shape, opts.paint.pill_chamfer);
+            c.cairo_set_source_rgba(cr, dim[0], dim[1], dim[2], 0.09);
+            c.cairo_fill_preserve(cr);
+            c.cairo_set_source_rgba(cr, dim[0], dim[1], dim[2], 0.20);
+            c.cairo_set_line_width(cr, 1.0);
+            c.cairo_stroke(cr);
+        }
+        c.cairo_restore(cr);
+    }
+
+    // THE PILLS' OWN BED — a hole in the bar by default; a theme that wants plates
+    // inside the bar sets `pills_bg_alpha`, for EVERY pill, one key each.
+    // NO BEDS INSIDE THE BAR (Barticus, 2026-12-15: "NO color in the Bars background ... that looks
+    // really bad"). The pack's per-pill green wash was filling every seat's rect, which on a bar with
+    // wide readout seats is the whole bar. The bar's ground is black; a pill shows its colour only when
+    // the focus puts the ball-shading on it.
+    if (false and skin.pillBedAlpha() > 0.0) {
+        var i: usize = 0;
+        while (i < L.seat_count) : (i += 1) {
+            if (!L.BarControl.pill_at[i]) continue; // a readout has no pill (fifth ruling)
+            const p = bar.pill(i);
+            shapePath(cr, @floatFromInt(p.x), @floatFromInt(p.y), @floatFromInt(p.w), @floatFromInt(p.h), @as(f64, @floatFromInt(p.h)) * 0.5, opts.paint.pill_shape, opts.paint.pill_chamfer);
+            skin.pillBedSource(cr);
+            c.cairo_fill(cr);
+        }
+    }
+
+    // ── ONE LINE, THREE SHOW PILLS, NO PILLS AT ALL (Barticus, 2026-12-14) ──
+    // "on the show pills '5' Times / SPIN / Lines '15' & zero tint or small text or pills borders 'all
+    // gone' & on 1 line 'eg: 50 Times -> Spin <- Lines 15' that makes it nice and even & big enough for
+    // Granny from her chair ... & no pills borders on any pills if in focus or not >> the only change
+    // should be the color of the text". So: one phrase per show pill, one size, one baseline, no plate
+    // and no rule. The letterforms themselves wear the three rules, and focus is the ink.
+    {
+        const idle_ink = ramp.idleTypeInk();
+        const lit_ink = ramp.focusTypeInk();
+        const fs = @as(f64, @floatFromInt(bar.text_size)) * 1.45;
+        var i: usize = 0;
+        while (i < L.seat_count) : (i += 1) {
+            // THE BED COMES FIRST (Barticus, 2026-12-14): a section seat (the balls' pill) has no word
+            // of its own, so the empty-label `continue` below used to skip its bed as well — which left
+            // a readout's focus wearing NOTHING once the bed moved off the readout. The bed belongs to
+            // the SEAT, not to the seat's text.
+            const r = bar.seatRect(i);
+            // THE PLATE IS THE PILL'S, NEVER THE SEAT'S (Barticus, 2026-12-15: "there should be NO
+            // color in the Bars background ... it fills the whole Bar with background color & not just
+            // the pill ... have the color shading only on the focused pill itself like the other 2
+            // pills show"). A readout's SEAT is the whole end of the bar, so the bed drawn on the seat
+            // painted the bar green. It goes on the pill's own rect, at the pill's own radius.
+            // THE PLATE (Barticus, 2026-12-15): Times and Lines wear a pill that HUGS its words, and
+            // SPIN wears BOB'S BALL at XXXL — one true circle, free to break the bar's top and bottom,
+            // with the word over it in its own three-rule borders. A readout's SEAT is the whole end of
+            // the bar, so the plate may never be cut from the seat: it is cut from the PHRASE (or, on
+            // the button, from the radius the caller allows).
+            const on_focus = i == bar.pillSeat() and L.BarControl.pill_at[i];
+            const is_f = on_focus;
+            const plate_ctl = L.BarControl.controlOf(i);
+            // THE BUTTON IS AN OBJECT ON THE BAR, NOT A FOCUSED PILL (Barticus, 2026-12-16): the ball
+            // "needs to stay there" and its word stays "on there at all times" — so focus no longer
+            // decides whether the ball exists. Walk the chrome away and BOB'S BALL and its ring are still
+            // on the bar; walk it back and nothing about the object changes.
+            const button = L.BarControl.pill_at[i] and plate_ctl == .spin;
+            // ONE BREATH, AND ONLY THE BUTTON TAKES IT (Barticus, 2026-12-15): the word rides the ball's
+            // own fade, so the button breathes as one object. A ghost of it stays on the glass.
+            const breath: f64 = if (button) @max(opts.spin_ball_alpha, 0.10) else 1.0;
+            // AND ITS WORD NEVER GREYS OUT (Barticus, 2026-12-16: "it turns the unfocused text color like
+            // the other balls & when it comes into focus it turns green ... BUT it will need to stay in
+            // the focused text color because the ball will now be unfocused text color"). The ball under
+            // it is the ball's own UNFOCUSED shading, so if the word went grey too the button would read
+            // as dead — the bar's one live object, greyed. The word therefore keeps the FOCUSED ink at
+            // all times, and what focus ADDS is the emerald mid-border: `focused` below is paintPhrase's
+            // argument, and that is the "it turns green".
+            // ALL THREE LIVE PLATES KEEP THE FOCUSED INK (Barticus, 2026-12-16: the plate is what turns
+            // unfocused ink, "& ONLY green when in focus" — so the word cannot go grey with it, or the
+            // plate would be sand text on sand and the bar's three objects would read as dead). A label
+            // seat IS one of the three; the logo bays carry no label and are untouched.
+            var ink: [4]f64 = if (is_f or labels[i].len > 0) lit_ink else idle_ink;
+            // AND THE BALL IS AT FULL LIGHT FOR THE WHOLE SPIN (Barticus, 2026-12-16): "so full opacity
+            // when 'in Spin' ... like a light coming through the real machines plastic". So the word does
+            // not ride the alpha any more — nothing on this bar fades to a ghost; the button is the one
+            // object that stays lit while the reels turn.
+            if (button and opts.spin_ball_alpha < 0.999) ink[3] = ink[3] * opts.spin_ball_alpha;
+            if (button and opts.spin_ball_r > 1.0) {
+                // THE BALL IS PAINTED WHETHER OR NOT THE FOCUS IS ON IT, and its bed is the unfocused
+                // shading — the ball is a ball, not a focus flag.
+                const rcx = @as(f64, @floatFromInt(r.centreX()));
+                const rcy = @as(f64, @floatFromInt(r.centreY()));
+                const rr = opts.spin_ball_r;
+                const pdy = opts.spin_ball_dy;
+                const ball = L.Rect{
+                    .x = @intFromFloat(@round(rcx - rr)),
+                    .y = @intFromFloat(@round(rcy - rr + pdy)),
+                    .w = @intFromFloat(@round(rr * 2.0)),
+                    .h = @intFromFloat(@round(rr * 2.0)),
+                };
+                var btn_opts = opts;
+                btn_opts.ring = BAR_FRAME and button_ring != null;
+                // ONE PASS, ONE MATERIAL: the second glassOver that used to ride on top of this ball is
+                // gone with the second palette — the ball paints its own body, ink, band and rim now, so a
+                // tint laid over it could only muddy the ink the pills taught it.
+                paintFocusBed(cr, ball, rr, idle_ink, btn_opts, scale, true, breath, is_f);
+            } else if (labels[i].len > 0 and plate_ctl != .spin) {
+                // THE STANDARD PILL (Barticus, 2026-12-15: "just check the Times & Lines pills are the full
+                // 'standard sized pills we have everywhere else we have pills' & center the text in them"):
+                // the plate is the PILL's own rect at the pill's own radius, and the word is centred in it
+                // by paintPhrase.
+                // RESTORED 2026-12-17: this branch was swallowed by a surgery on the button's glass one
+                // commit ago and the bar came out with two pills' worth of nothing — Barticus saw it
+                // immediately ("you just took away the pills?"). The pills were never removed by design;
+                // the editor removed them, which is why the plate is now a named branch and not a tail of
+                // the button's.
+                const p = bar.pill(i);
+                // ONE GLASS, ONE PASS: paintFocusBed IS the glass — body, ink, rim, band — so the plate is
+                // the same single material as the corner disc, and no second pass sits over it.
+                paintFocusBed(cr, p, @as(f64, @floatFromInt(p.h)) * 0.5, idle_ink, opts, scale, false, 1.0, is_f);
+            }
+            const word_dy: f64 = if (button) opts.spin_ball_dy else 0.0;
+            paintPhrase(cr, labels[i], @as(f64, @floatFromInt(r.centreX())), @as(f64, @floatFromInt(r.centreY())) + word_dy, fs, ink, is_f, scale);
+        }
+    }
+
+    // THE RING IS NOT DRAWN HERE ANY MORE (Barticus, 2026-12-16): the arch is part of the bar's outline,
+    // above, because two strokes that MEET can never be pixel-exact. One path, one stroke, four junctions
+    // that are vertices rather than clip edges.
+
+}
+
+/// BOB'S BALLS AT THE BAR'S ENDS (users-home.md: "1 ball per every 5 pills ... if 6-10 pills = 1
+/// ball, if 11-15 2 balls"). One lit crumb per group still waiting on that side; a group that
+/// comes into view takes its ball with it, which is the "ball moved from right to left" the eye
+/// follows when the bar pages. House crumb: halo, body, off-centre highlight, rim.
+/// THE LINE INKS (eighth ruling, Barticus in the room): "as they are played they turn focusedText
+/// house colour & the highest line number in play — 'the focused line-number' — is house gradient with
+/// a small logo on each end as it looks like a gem 'meant to' ... so a little house gem/logo on each
+/// end & '1-<gemLine>-2' white/green/sandy". So: not yet in play sits at idle ink; a line in play is
+/// plain unfocusedText, fully legible; the line the CFC is on is THE GEM — house emerald gradient
+/// plate, its numeral in focusedText, a sand gem on each end — and when all fifteen are in play the
+/// whole plate turns that gradient and every numeral goes focusedText. Pure, so the law is testable
+/// without a canvas.
+pub const LineInk = enum { not_yet, in_play, frontier, complete };
+pub fn lineInk(idx: usize, enabled: usize, total: usize) LineInk {
+    if (enabled == 0) return .not_yet;
+    if (enabled >= total) return .complete;
+    const n = idx + 1;
+    if (n == enabled) return .frontier;
+    if (n < enabled) return .in_play;
+    return .not_yet;
+}
+
+/// WHICH BADGE WEARS THE GEM: always the highest line in play — the "focused line-number" — and it
+/// keeps it when the pack is complete, because it is still the last line the CFC added.
+pub fn lineGem(enabled: usize) ?usize {
+    if (enabled == 0) return null;
+    return enabled - 1;
+}
+
+/// THE MARK'S WEIGHT ON THE BAR (Barticus, 2026-12-14: "they need to be about 65% opacity max & maybe
+/// as low as 45% ... they need some transparency"). Measured: at 0.65 the emblem's brightest green lands
+/// on 115 of 255 over the bar's bed — still reads as solid. 0.45 puts it near 80 and lets the black
+/// through. One number, one place.
+/// AND THEN 25% (Barticus, 2026-12-15): "the logos at the bottom are too big & still too bright ... &
+/// quite a bit more transparency '25% opacity' or something very faint". So the RESTING weight is a
+/// quarter — a watermark on the bar, not a row of buttons — and the light only comes up while that
+/// mark's own reel is turning (balls.markLift).
+pub const mark_alpha: f64 = 0.35; // "if 25% now -> try 35%" (Barticus, 2026-12-15)
+
+pub const house_emerald = [3]f64{ 0.00, 0.53, 0.31 }; // #008850, the house green
+pub const house_emerald_light = [3]f64{ 0.12, 0.68, 0.44 }; // the lighter head of the gradient
+pub const house_sand = [3]f64{ 0.851, 0.682, 0.290 }; // the house gold, worn by the gems
+
+/// THE PAIR'S EMERALD (Barticus, 2026-12-17: "the green on the small green button look a better green ->
+/// is it the same green just more transparency ?? or a dif green ???"). It is a DIFFERENT green: the
+/// corner disc wears render.kig's `emerald` — #2D7A5B, (45,122,91) — laid over black glass, while the
+/// ball and the old focused plate wore `house_emerald` #008850 straight. Measured side by side the pair's
+/// is the softer, greyer green and it is the one he named. So the FOCUSED PILL now wears it: one ink, in
+/// one glass, for the two objects that answer the same question — "where am I".
+pub const glass_green = [3]f64{ 0.176, 0.478, 0.357 }; // #2D7A5B, render.kig's emerald
+pub const glass_green_a: f64 = 0.52; // the disc's own ceiling is 0.50; a lit seat holds a shade more
+/// The resting pill's ink: black, laid on the same body at a weight that keeps the crown's highlight but
+/// takes the grey out of it. Not a different glass — the absence of one.
+pub const glass_black_a: f64 = 0.58;
+
+/// THE PILLS' RIM (Barticus, 2026-12-17): "the unfocused pills should have the same green border that
+/// the Button has when it is unfocused ... 'it looks good on the Button' so lets go with it". One ink
+/// for every round object on the bar — the big ball, the side pills, whoever wears it — so the three
+/// controls share one contour instead of the pills going sand when they lose the focus.
+pub const rim_ink = [3]f64{ 0.10, 0.42, 0.26 };
+
+/// THE ONE BORDER (Barticus, 2026-12-17): "they all need to have the same green border 'not breathing'
+/// like the small green button ... lets make it house emerald green border ... the black button gets lost
+/// without a border on the black background & it'll tie everything in with the same hint of house color".
+/// Every glass object in the house wears this contour: one ink, one weight, one alpha, and NOTHING about
+/// it animates — no focus ramp, no spin breath — so a border reads as a material rather than a pulse.
+///
+/// AND A THEME MAY RE-INK IT WITHOUT LOSING THE GLASS (his question, answered by construction): the body
+/// is a geometry and the rim is a colour. Granny's purple borders turn these same plates purple with not
+/// one stop of the shading moving. That is the whole reason the body was ever separated from the fill.
+pub const border_ink = [3]f64{ 0.00, 0.533, 0.333 }; // #008850, house emerald
+pub const border_alpha: f64 = 0.92; // the disc's weight, held still
+
+/// The theme's border ink, or the house's. Alpha is the theme's if it gave one.
+pub fn borderInk(ink: ?[4]f64) [4]f64 {
+    if (ink) |t| return .{ t[0], t[1], t[2], t[3] };
+    return .{ border_ink[0], border_ink[1], border_ink[2], border_alpha };
+}
+
+/// The ink this object wears: the focused ink when it holds the CFC, the idle ink when it does not, and
+/// the idle falls back to the focused ink so a theme that names ONE border colour gets it in both states.
+pub fn borderFor(paint: Paint, lit: bool) [4]f64 {
+    return borderInk(if (lit) paint.border else (paint.border_idle orelse paint.border));
+}
+
+/// The border's stroke weight, in device px — the disc's own, so a pill, a puck and a plate agree.
+pub var border_w: f64 = 2.4; // device px; 1.6 was a hairline on the TV, 2.4 reads (ladder: ~/border-ladder.png)
+
+/// the signature move: a two-stop emerald gradient, light at the top-left, house green at the
+/// bottom-right, owned by the pattern so the caller must destroy it after the fill.
+fn emeraldGradient(x: f64, y: f64, w: f64, h: f64) *c.cairo_pattern_t {
+    const p = c.cairo_pattern_create_linear(x, y, x + w, y + h);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, house_emerald_light[0], house_emerald_light[1], house_emerald_light[2], 1.0);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, house_emerald[0], house_emerald[1], house_emerald[2], 1.0);
+    return p;
+}
+
+/// BOB'S BALL (Barticus, 2026-12-14): "those balls they are very good BUT they almost steal the
+/// focus, so a little smaller (4/5ths) & maybe some transparency & possibly house emerald gradient
+/// with your shine/shading on the balls ... start at 70% opacity". A lit sphere, not a disc: the
+/// radial gradient is offset up-left so the body reads round, the foot of the ball goes to a deep
+/// emerald, a thin rim keeps the edge off the bed and one specular carries the shine. `alpha` is the
+/// whole ball's opacity, so the caller can fade it without recolouring it.
+pub const bob_ball_alpha: f64 = 0.70; // "start at 70% opacity & we'll go from there"
+
+pub fn bobBall(cr: *c.cairo_t, x: f64, y: f64, r: f64, alpha: f64) void {
+    const p = c.cairo_pattern_create_radial(x - r * 0.34, y - r * 0.40, r * 0.05, x, y, r * 1.06);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, 0.55, 0.93, 0.73, alpha); // the light head
+    c.cairo_pattern_add_color_stop_rgba(p, 0.42, house_emerald_light[0], house_emerald_light[1], house_emerald_light[2], alpha);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, house_emerald[0] * 0.52, house_emerald[1] * 0.52, house_emerald[2] * 0.52, alpha);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r, 0.0, 6.283185307179586);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(p);
+
+    // the rim: half a pixel of deep emerald so the ball keeps an edge on any bed
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r - 0.3, 0.0, 6.283185307179586);
+    c.cairo_set_source_rgba(cr, house_emerald[0] * 0.35, house_emerald[1] * 0.35, house_emerald[2] * 0.35, alpha * 0.55);
+    c.cairo_set_line_width(cr, 1.0);
+    c.cairo_stroke(cr);
+
+    // the shine: one small specular, up-left, never a full highlight ring
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x - r * 0.36, y - r * 0.44, @max(0.6, r * 0.24), 0.0, 6.283185307179586);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, alpha * 0.46);
+    c.cairo_fill(cr);
+}
+
+/// THE KCOIN: A COIN OF TRANSPARENT EMERALD (Barticus, 2026-12-14: "the 'Kcoins' that ATM are the gold
+/// coins should look like 'emeralds/emerald glass coins' ... when it comes look like a coin made of
+/// transparent emerald ... that is a clear separation from any known currency ... if we get them correct
+/// they will just look better"). Three layers and no fourth: a translucent emerald body that lets the
+/// card behind it show through, a bright emerald rim that gives the disc its edge, and a specular that
+/// ROTATES with `phase` — a glass coin turning catches light, a metal one only glints. `phase` is
+/// radians; the caller spins the disc (`squash`) and hands it the same clock, so the shine turns with it.
+pub fn paintKCoin(cr: *c.cairo_t, x: f64, y: f64, r: f64, alpha: f64, phase: f64) void {
+    if (alpha <= 0.004 or r <= 0.2) return;
+    // 1. ITS OWN DARK HALO, so glass reads against a bright card as a metal disc never had to
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r * 1.16, 0.0, 6.283185307179586);
+    c.cairo_set_source_rgba(cr, 0.0, 0.02, 0.01, 0.30 * alpha);
+    c.cairo_fill(cr);
+
+    // 2. THE BODY: transparent emerald, light gathered up-left, the card showing through the middle
+    const p = c.cairo_pattern_create_radial(x - r * 0.30, y - r * 0.34, r * 0.06, x, y, r * 1.02);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, 0.62, 1.0, 0.84, 0.78 * alpha);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.45, house_emerald_light[0], house_emerald_light[1], house_emerald_light[2], 0.62 * alpha);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, house_emerald[0] * 0.55, house_emerald[1] * 0.60, house_emerald[2] * 0.55, 0.70 * alpha);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r, 0.0, 6.283185307179586);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(p);
+
+    // 3. THE RIM, and a second, inner ring: the two lines that make it a struck coin and not a bubble
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r * 0.94, 0.0, 6.283185307179586);
+    c.cairo_set_source_rgba(cr, 0.46, 0.98, 0.74, 0.92 * alpha);
+    c.cairo_set_line_width(cr, @max(1.0, r * 0.11));
+    c.cairo_stroke(cr);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r * 0.70, 0.0, 6.283185307179586);
+    c.cairo_set_source_rgba(cr, 0.30, 0.78, 0.56, 0.45 * alpha);
+    c.cairo_set_line_width(cr, @max(0.8, r * 0.055));
+    c.cairo_stroke(cr);
+
+    // 4. THE TURNING SPECULAR: an arc of the rim that catches the light, plus the glint that rides it
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r * 0.80, phase - 1.05, phase - 0.28);
+    c.cairo_set_source_rgba(cr, 0.86, 1.0, 0.94, 0.72 * alpha);
+    c.cairo_set_line_width(cr, @max(1.0, r * 0.15));
+    c.cairo_stroke(cr);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x + @cos(phase) * r * 0.46, y + @sin(phase) * r * 0.46, @max(0.7, r * 0.10), 0.0, 6.283185307179586);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.55 * alpha);
+    c.cairo_fill(cr);
+}
+
+/// THE MARK, FAINT, INSIDE THE CFC'D CARD (Barticus, 2026-12-14: "try the 'Bet & no win' CFC'd card
+/// background with the logo very faint behind the bet size & no win text BUT maybe only 25% opacity
+/// ... just in the background on the tint of the CFC'd card space ... & maybe on the winners cerimony
+/// too have it CFC'd"). The mark is fitted to the card's own square, upright, behind the words, and
+/// never while the reels turn — the spin belongs to the sections, not to this plate.
+pub fn paintCardMark(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, alpha: f64) void {
+    const size = @min(w, h) * 0.80;
+    paintMark(cr, x + w * 0.5, y + h * 0.5, size, alpha, 0.0);
+}
+
+/// THE BALL, LIT AND UNLIT ONCE (Barticus, 2026-12-14: "with maybe a little extra special darker
+/// shading oposite the light shading on each ball"). `bobBall` puts ONE specular up-left; this adds
+/// the shadow the sphere owes the other way — a soft crescent in the ball's own deep emerald, centred
+/// down-right, clipped to the ball so the silhouette never widens. The pair is what makes a sphere
+/// read round at 20 px across, where a single specular reads flat.
+pub fn bobBallShaded(cr: *c.cairo_t, x: f64, y: f64, r: f64, alpha: f64) void {
+    bobBallInk(cr, x, y, r, alpha, house_emerald);
+}
+
+/// THE SAME SPHERE IN ANY INK. The bar's balls wear the pack's UNFOCUSED TEXT ink (Barticus,
+/// 2026-12-14: "as the balls will be with the green logos, turn them back to the unfocusedTextColor
+/// so there is some contrast in color"), so the specular is that ink lifted and the shadow is that ink
+/// sunk — never a second palette. `ink` is the sphere's own colour; the two stops are derived.
+// ONE BALL IS DRAWN FROM SCRATCH, EVERY FRAME, AND THAT IS THE RIGHT PRICE (2026-12-22).
+// I tried a sprite cache here (quantise the light to 1/32 and the radius to 1/4 device px, blit a
+// cached sphere): it measured 58.6% -> 56.7% of the core, and it would have bought that 2 points
+// with BANDING IN THE CHASE — the silk. Barticus: "keep that smoothness when the spin is on & the
+// walk of the border lights too, keep the silk". Two points is not worth one visible step in the
+// light, so the ball keeps its exact gradients and the CPU win is taken structurally instead
+// (the static machine cached as one layer), where the ball's own drawing is untouched.
+
+pub fn bobBallInk(cr: *c.cairo_t, x: f64, y: f64, r: f64, alpha: f64, ink: [3]f64) void {
+    // ONE SPECULAR, UP-LEFT (the same geometry as bobBall: it is the sphere, not the palette)
+    const p0 = c.cairo_pattern_create_radial(x - r * 0.34, y - r * 0.40, r * 0.06, x - r * 0.18, y - r * 0.20, r * 1.02);
+    c.cairo_pattern_add_color_stop_rgba(p0, 0.0, @min(1.0, ink[0] + (1.0 - ink[0]) * 0.85), @min(1.0, ink[1] + (1.0 - ink[1]) * 0.85), @min(1.0, ink[2] + (1.0 - ink[2]) * 0.85), alpha);
+    c.cairo_pattern_add_color_stop_rgba(p0, 0.42, ink[0], ink[1], ink[2], alpha);
+    c.cairo_pattern_add_color_stop_rgba(p0, 1.0, ink[0] * 0.62, ink[1] * 0.62, ink[2] * 0.62, alpha);
+    c.cairo_set_source(cr, p0);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r, 0.0, 6.283185307179586);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(p0);
+
+    c.cairo_save(cr);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r, 0.0, 6.283185307179586);
+    c.cairo_clip(cr);
+
+    const p = c.cairo_pattern_create_radial(x + r * 0.46, y + r * 0.62, r * 0.10, x + r * 0.36, y + r * 0.50, r * 1.24);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, ink[0] * 0.16, ink[1] * 0.18, ink[2] * 0.16, alpha * 0.72);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.62, ink[0] * 0.28, ink[1] * 0.30, ink[2] * 0.28, alpha * 0.30);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, 0.0, 0.0, 0.0, 0.0);
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x, y, r, 0.0, 6.283185307179586);
+    c.cairo_set_source(cr, p);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(p);
+    c.cairo_restore(cr);
+}
+
+// ── THE MARK ────────────────────────────────────────────────────────────────
+//
+// THE HOUSE EMBLEM, the SAME bytes as KidulWM's emblem.zig and kidul-browser's Emblem.kig
+// (docs/law/mark.md §3, one master, one pin, three copies). A copy is allowed only while all three
+// are hash-pinned; move BOTH pins in the commit that says so. The 0.76 alpha ruling is baked into the
+// master already — the caller supplies a further alpha (the ceremony's breath) and nothing else.
+// REPINNED 2026-12-19: the keyhole is 35% bigger and centred on the stone (Barticus: "try with a bigger
+// keyhole 'not huge' BUT bigger & make sure it is 'centered-up/down/left/right' ... it could be a keeper").
+// The art is otherwise untouched; emblem-orig.png keeps the previous cut beside it.
+// RE-PINNED 2026-12-23: the kite (34bca06) moved the bytes and left this pin on the old cut. Cut from
+// the bytes on disk, agreeing with KidulWM's emblem.png and run.sh's MARK_PIN.
+pub const mark_pin = "1b03bff882dd3a8cf46b836460348ecc179a7337fab91206344ab3ae9c71eeb6";
+const mark_png = @embedFile("assets/kidul/emblem.png").*;
+pub const mark_bytes: []const u8 = mark_png[0..];
+
+var g_mark: ?*c.cairo_surface_t = null;
+
+const MarkStream = struct {
+    data: []const u8,
+    off: usize = 0,
+};
+
+fn markRead(closure: ?*anyopaque, buf: [*c]u8, len: c_uint) callconv(.c) c_int {
+    const s: *MarkStream = @ptrCast(@alignCast(closure orelse return c.CAIRO_STATUS_READ_ERROR));
+    const want: usize = @intCast(len);
+    const have = s.data.len - s.off;
+    const n = @min(want, have);
+    if (n == 0) return c.CAIRO_STATUS_READ_ERROR;
+    @memcpy(buf[0..n], s.data[s.off..][0..n]);
+    s.off += n;
+    return c.CAIRO_STATUS_SUCCESS;
+}
+
+/// Decode the embedded mark once. Null means the embedded bytes are unusable, and the caller simply
+/// draws nothing rather than a broken image.
+pub fn markSurface() ?*c.cairo_surface_t {
+    if (g_mark) |s| return s;
+    var st = MarkStream{ .data = mark_bytes };
+    const s = c.cairo_image_surface_create_from_png_stream(markRead, &st);
+    if (c.cairo_surface_status(s) != c.CAIRO_STATUS_SUCCESS) {
+        c.cairo_surface_destroy(s);
+        return null;
+    }
+    if (c.cairo_image_surface_get_width(s) <= 0) {
+        c.cairo_surface_destroy(s);
+        return null;
+    }
+    g_mark = s;
+    return s;
+}
+
+// ── THE EMBLEM IS RESAMPLED ONCE (2026-12-22) ─────────────────────────────────────────────────────
+// Measured on this box: paintMark's cairo_paint_with_alpha cost 7.67 ms of a ~40 ms frame, twice a frame,
+// and paintMarkCut's two cairo_mask_surface passes another 3.2 — and clipping them to their own box did
+// NOT help (a clip costs its own mask when it is not the one cairo was going to use anyway). The cost is
+// the TRANSFORM: every pass scales a 1024 px PNG down to ~150 device px with a general filter, twice, on
+// every frame, for a logo that never changes size. So the emblem is resampled ONCE at the device size it
+// will be seen at and every later pass is a 1:1 blit — the same law as the background cache.
+// ── ONE SLOT WAS FOUR SIZES (2026-12-23, measured) ────────────────────────────────────────────────
+// This cache held exactly ONE sprite and served FOUR sizes — the bar's marks, the SPIN disc's cut, the
+// pot balls and the emblem — so every call destroyed the previous sprite and resampled the PNG again.
+// Measured at 1280x800@2x: 3.3 ms per blit of a 60-120 px emblem, twice a frame, 6.6 ms of a 38 ms
+// frame. Nothing was being cached; the slot only looked like a cache. It is now a shelf of eight,
+// keyed on the half-pixel bucket, so each size is resampled once per process and a size that stops
+// being asked for is evicted rather than kept forever.
+const MARK_SHELF = 8;
+const MarkSpr = struct { surf: ?*c.cairo_surface_t = null, px: f64 = -1.0, used: u64 = 0 };
+var g_mark_shelf: [MARK_SHELF]MarkSpr = @splat(.{});
+var g_mark_tick: u64 = 0;
+
+/// The emblem at `device_px` on its longest side, ARGB32, cached per size on a shelf of eight.
+fn markSprite(device_px: f64) ?*c.cairo_surface_t {
+    const surf = markSurface() orelse return null;
+    const iw = @as(f64, @floatFromInt(c.cairo_image_surface_get_width(surf)));
+    const ih = @as(f64, @floatFromInt(c.cairo_image_surface_get_height(surf)));
+    if (iw <= 0.0 or ih <= 0.0) return null;
+    const q = @round(device_px * 2.0) / 2.0; // half-pixel buckets: a resize repaints, a jitter does not
+    g_mark_tick += 1;
+    var slot: usize = 0;
+    var found = false;
+    for (&g_mark_shelf, 0..) |*e, i| {
+        if (e.surf != null and e.px == q) {
+            e.used = g_mark_tick;
+            return e.surf.?;
+        }
+        if (!found) {
+            if (e.surf == null) {
+                slot = i;
+                found = true;
+            } else if (g_mark_shelf[slot].surf != null and e.used < g_mark_shelf[slot].used) {
+                slot = i;
+            }
+        }
+    }
+    if (g_mark_shelf[slot].surf) |old| c.cairo_surface_destroy(old);
+    g_mark_shelf[slot] = .{ .surf = null, .px = q, .used = g_mark_tick };
+    const k = q / @max(iw, ih);
+    const w: c_int = @intFromFloat(@ceil(iw * k));
+    const h: c_int = @intFromFloat(@ceil(ih * k));
+    if (w < 1 or h < 1) return null;
+    const sp = c.cairo_image_surface_create(c.FORMAT_ARGB32, w, h);
+    if (c.cairo_surface_status(sp) != c.CAIRO_STATUS_SUCCESS) {
+        c.cairo_surface_destroy(sp);
+        return null;
+    }
+    const cr2 = c.cairo_create(sp);
+    c.cairo_scale(cr2, k, k);
+    c.cairo_set_source_surface(cr2, surf, 0, 0);
+    c.cairo_paint(cr2);
+    c.cairo_destroy(cr2);
+    c.cairo_surface_flush(sp);
+    g_mark_shelf[slot].surf = sp;
+    return sp;
+}
+
+/// Put the cached emblem on the glass at 1:1 device pixels, centred on (cx,cy) in DESIGN space. `ink`
+/// null = the emblem's own colours; non-null = the emblem used as a STENCIL for that ink (the cut).
+/// Returns false on a rotated matrix or a sprite failure, so the caller keeps its always-correct path.
+fn blitMarkSprite(cr: *c.cairo_t, cx: f64, cy: f64, size: f64, alpha: f64, ink: ?[3]f64) bool {
+    if (alpha <= 0.0) return true; // nothing to see, and that is a success
+    var m: c.Matrix = undefined;
+    c.cairo_get_matrix(cr, &m);
+    if (m.xy != 0.0 or m.yx != 0.0 or m.xx <= 0.0 or m.yy <= 0.0) return false;
+    const sp = markSprite(size * m.xx) orelse return false;
+    const wdev = @as(f64, @floatFromInt(c.cairo_image_surface_get_width(sp)));
+    const hdev = @as(f64, @floatFromInt(c.cairo_image_surface_get_height(sp)));
+    const ox = @round(m.xx * cx + m.x0 - wdev * 0.5);
+    const oy = @round(m.yy * cy + m.y0 - hdev * 0.5);
+    c.cairo_save(cr);
+    c.cairo_scale(cr, 1.0 / m.xx, 1.0 / m.yy);
+    c.cairo_translate(cr, -m.x0, -m.y0);
+    c.cairo_rectangle(cr, ox, oy, wdev, hdev);
+    c.cairo_clip(cr);
+    if (ink) |i| {
+        c.cairo_set_source_rgba(cr, i[0], i[1], i[2], @min(1.0, alpha));
+        c.cairo_mask_surface(cr, sp, ox, oy);
+        c.cairo_mask_surface(cr, sp, ox, oy); // two passes: the emblem's alpha peaks at 192/255
+    } else {
+        c.cairo_translate(cr, ox, oy);
+        const pat = c.cairo_pattern_create_for_surface(sp);
+        c.cairo_pattern_set_filter(pat, c.FILTER_NEAREST);
+        c.cairo_set_source(cr, pat);
+        c.cairo_paint_with_alpha(cr, @min(1.0, alpha));
+        c.cairo_pattern_destroy(pat);
+    }
+    c.cairo_restore(cr);
+    return true;
+}
+
+/// A SURFACE COMPOSITE FILLS THE CLIP, NOT THE PATTERN — so clip to the surface's own box first.
+/// Measured on this box, 2026-12-22: `cairo_paint_with_alpha` of a 200 px mark onto a 1024x576 glass cost
+/// 6.63 ms of a 40 ms frame, twice a frame, and the two `cairo_mask_surface` passes of the cut another
+/// 3.2 ms. cairo only discovers a surface pattern's extend is NONE after it has walked to the pixel, so an
+/// unclipped composite pays for the whole canvas. One rect, in the surface's own (already transformed)
+/// space, and the composite costs what the emblem costs. The pixels cannot move: outside this rect the
+/// source has nothing to contribute.
+fn clipToSurf(cr: *c.cairo_t, w: f64, h: f64) void {
+    c.cairo_rectangle(cr, -w * 0.5, -h * 0.5, w, h);
+    c.cairo_clip(cr);
+}
+
+/// THE MARK ON ITS PIVOT: centred, scaled so its longest side is `size`, rotated `angle` about its own
+/// centre, painted at `alpha`. The pivot is the point he named — "on the same pivot point" — so a lean
+/// rocks the logo in place and never walks it along the bar.
+pub fn paintMark(cr: *c.cairo_t, cx: f64, cy: f64, size: f64, alpha: f64, angle: f64) void {
+    if (angle == 0.0 and blitMarkSprite(cr, cx, cy, size, alpha, null)) return;
+    const surf = markSurface() orelse return;
+    const iw = @as(f64, @floatFromInt(c.cairo_image_surface_get_width(surf)));
+    const ih = @as(f64, @floatFromInt(c.cairo_image_surface_get_height(surf)));
+    if (iw <= 0 or ih <= 0 or size <= 0) return;
+    const k = size / @max(iw, ih);
+
+    c.cairo_save(cr);
+    c.cairo_translate(cr, cx, cy);
+    c.cairo_rotate(cr, angle);
+    c.cairo_scale(cr, k, k);
+    clipToSurf(cr, iw, ih);
+    c.cairo_set_source_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+    c.cairo_paint_with_alpha(cr, @min(1.0, alpha));
+    c.cairo_restore(cr);
+}
+
+/// THE MARK CUT OUT OF A GREEN GROUND (Barticus, 2026-12-16): "shade a logo in all black & leave just
+/// the borders for the keyhole & outside border in the house green ... what is the black key hole now,
+/// becomes dark green & what is now green turns black". The emblem's own PNG is a green thing with a
+/// HOLE through it (measured: the keyhole's alpha is 0), so masking solid ink with it turns the emblem
+/// black and leaves the hole untouched — the ground's own gradient showing through it. That is the same
+/// thing as cutting the mark out of the button, and it costs one composite.
+pub fn paintMarkCut(cr: *c.cairo_t, cx: f64, cy: f64, size: f64, alpha: f64, angle: f64, ink: [3]f64) void {
+    if (angle == 0.0 and blitMarkSprite(cr, cx, cy, size, alpha, ink)) return;
+    const surf = markSurface() orelse return;
+    const iw = @as(f64, @floatFromInt(c.cairo_image_surface_get_width(surf)));
+    const ih = @as(f64, @floatFromInt(c.cairo_image_surface_get_height(surf)));
+    if (iw <= 0 or ih <= 0 or size <= 0) return;
+    const k = size / @max(iw, ih);
+
+    c.cairo_save(cr);
+    c.cairo_translate(cr, cx, cy);
+    c.cairo_rotate(cr, angle);
+    c.cairo_scale(cr, k, k);
+    clipToSurf(cr, iw, ih);
+    // the emblem's own alpha peaks at 192/255, so one pass leaves the cut grey; two passes take it to
+    // 94% — a black that reads as a hole in the plastic rather than a smudge on it.
+    c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], @min(1.0, alpha));
+    c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+    if (alpha > 0.0) c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+    c.cairo_restore(cr);
+}
+
+/// THE EMBLEM AS BLACK GLASS (Barticus, 2026-12-17): "the logo cut out will need a black glass look logo
+/// put in the space". The cut was flat ink, which on lit plastic reads as a sticker rather than an inlay.
+/// This lays the HOUSE GLASS — `glassBody`'s own three stops, measured off the corner disc — into the
+/// emblem's silhouette, then one specular band clipped by that same silhouette. The keyhole still shows
+/// the button's gradient through it, because the emblem's own alpha is 0 there: ink only where the mark
+/// is, glass-light only where the glass would catch it. No new asset, one composite over the other.
+pub fn paintMarkGlass(cr: *c.cairo_t, cx: f64, cy: f64, size: f64, alpha: f64, angle: f64) void {
+    const surf = markSurface() orelse return;
+    const iw = @as(f64, @floatFromInt(c.cairo_image_surface_get_width(surf)));
+    const ih = @as(f64, @floatFromInt(c.cairo_image_surface_get_height(surf)));
+    if (iw <= 0 or ih <= 0 or size <= 0 or alpha <= 0.0) return;
+    const k = size / @max(iw, ih);
+    const a = @min(1.0, alpha);
+
+    c.cairo_save(cr);
+    c.cairo_translate(cr, cx, cy);
+    c.cairo_rotate(cr, angle);
+    c.cairo_scale(cr, k, k);
+
+    clipToSurf(cr, iw, ih);
+    // 1. the body: the disc's own gradient, top to foot, masked by the emblem
+    const g = c.cairo_pattern_create_linear(0, -ih * 0.5, 0, ih * 0.5);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.00, 0.34, 0.36, 0.38, 0.62 * a);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.42, 0.13, 0.14, 0.15, 0.60 * a);
+    c.cairo_pattern_add_color_stop_rgba(g, 1.00, 0.02, 0.02, 0.03, 0.80 * a);
+    c.cairo_set_source(cr, g);
+    // the emblem's alpha peaks at 192/255, so one pass leaves it thin; two passes are the density the
+    // flat cut needed, and the same rule applies to glass.
+    c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+    c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+    c.cairo_pattern_destroy(g);
+
+    // 2. the specular band, clipped to the emblem by masking the band with it
+    c.cairo_push_group(cr);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.13 * a);
+    c.cairo_rectangle(cr, -iw * 0.34, -ih * 0.5 + ih * 0.10, iw * 0.68, ih * 0.28);
+    c.cairo_fill(cr);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+
+    c.cairo_restore(cr);
+}
+
+/// THE EMBLEM IS BLACK, WITH A GRAIN (Barticus, 2026-12-17: "telling you to glass look the black logo on
+/// the button was a mistake as it looks washed out 'so back to black if you can & give the black a
+/// texture if possible for the logo on the button'").
+///
+/// The glass version was mine to withdraw: a 0.60-0.80 glass over a lit emerald face can only lighten the
+/// mark, so the house logo arrived at exactly the tone of the button it sits on and disappeared. Black is
+/// the right answer, and BLACK IS NOT FLAT — a solid fill at this size reads as a hole punched in the
+/// plastic. So the body is near-black with a lit crown, then a cross-hatch grain laid at two angles and
+/// 1 px, then one thin specular so the surface still catches the light. Same mask trick as before (the
+/// emblem's own silhouette is the cutter); what changed is that the paint inside it is a MATERIAL.
+pub fn paintMarkBlack(cr: *c.cairo_t, cx: f64, cy: f64, size: f64, alpha: f64, angle: f64) void {
+    const surf = markSurface() orelse return;
+    const iw = @as(f64, @floatFromInt(c.cairo_image_surface_get_width(surf)));
+    const ih = @as(f64, @floatFromInt(c.cairo_image_surface_get_height(surf)));
+    if (iw <= 0 or ih <= 0 or size <= 0 or alpha <= 0.0) return;
+    const k = size / @max(iw, ih);
+    const a = @min(1.0, alpha);
+
+    c.cairo_save(cr);
+    c.cairo_translate(cr, cx, cy);
+    c.cairo_rotate(cr, angle);
+    c.cairo_scale(cr, k, k);
+
+    // Before the group, not after: push_group allocates its surface from the CLIP EXTENTS, so an
+    // unclipped group is a full-canvas surface to compose a logo into.
+    clipToSurf(cr, iw, ih);
+    // One group, composed flat, cut once: the black, its grain and its light cannot disagree about where
+    // the emblem is, because the emblem cuts all three at the same moment.
+    c.cairo_push_group(cr);
+    const rect = [4]f64{ -iw * 0.5, -ih * 0.5, iw, ih };
+
+    // 1. THE BODY — near-black, with the crown kept: enough light at the top that the mark has a bevel.
+    const g = c.cairo_pattern_create_linear(0, -ih * 0.5, 0, ih * 0.5);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.00, 0.13, 0.135, 0.145, 0.94 * a);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.30, 0.05, 0.052, 0.058, 0.96 * a);
+    c.cairo_pattern_add_color_stop_rgba(g, 1.00, 0.015, 0.015, 0.02, 0.98 * a);
+    c.cairo_set_source(cr, g);
+    c.cairo_rectangle(cr, rect[0], rect[1], rect[2], rect[3]);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(g);
+
+    // 2. THE GRAIN — the texture he asked for. Two cross-hatches at 45 and -45, one device pixel wide, at
+    //    5% white: at arm's length it is not a pattern, it is a surface. `step` is in emblem pixels, so it
+    //    scales with the mark and never turns into moire on the TV.
+    //    5% was invisible under the TV's own downscale (measured: it survived neither the 1080p frame nor
+    //    the eye), so the grain is a LIGHT line one way and a DARK line the other at 3 px: the pair reads
+    //    as texture at any scale, because contrast survives downscaling and a lone faint line does not.
+    //    AND THE GEOMETRY IS IN DEVICE PIXELS, NOT EMBLEM PIXELS — that was the whole bug: the mark's
+    //    surface is far larger than the size it is drawn at, so a 1 px line and a 3 px step came out at
+    //    0.17 px each and the "texture" was a grey wash nobody could see. Divide by k and the grain lands
+    //    on the glass at exactly the px it was written in.
+    const step: f64 = 3.0 / k;
+    const lw: f64 = 1.0 / k;
+    const grains = .{ .{ 1.0, 0.13, true }, .{ -1.0, 0.16, false } };
+    inline for (grains) |gr| {
+        c.cairo_new_path(cr);
+        if (gr[2]) c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, gr[1] * a) else c.cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, gr[1] * a);
+        var t: f64 = -ih;
+        while (t <= iw + ih) : (t += step) {
+            c.cairo_move_to(cr, rect[0] + t, rect[1]);
+            c.cairo_line_to(cr, rect[0] + t + gr[0] * ih, rect[1] + ih);
+        }
+        c.cairo_set_line_width(cr, lw);
+        c.cairo_stroke(cr);
+    }
+
+    // 3. ONE SPECULAR, thin, across the upper third — a black solid with no light at all reads as a void.
+    const sp = c.cairo_pattern_create_linear(0, -ih * 0.5, 0, ih * 0.5);
+    c.cairo_pattern_add_color_stop_rgba(sp, 0.00, 1.0, 1.0, 1.0, 0.10 * a);
+    c.cairo_pattern_add_color_stop_rgba(sp, 0.18, 1.0, 1.0, 1.0, 0.04 * a);
+    c.cairo_pattern_add_color_stop_rgba(sp, 0.42, 1.0, 1.0, 1.0, 0.0);
+    c.cairo_set_source(cr, sp);
+    c.cairo_rectangle(cr, rect[0], rect[1], rect[2], rect[3]);
+    c.cairo_fill(cr);
+    c.cairo_pattern_destroy(sp);
+
+    c.cairo_pop_group_to_source(cr);
+    // two passes: the emblem's own alpha peaks at 192/255, and a black that is 75% of the way there is a
+    // grey that says "washed out" all over again.
+    c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+    c.cairo_mask_surface(cr, surf, -iw * 0.5, -ih * 0.5);
+
+    c.cairo_restore(cr);
+}
+
+/// one sand gem: a four-sided lozenge, the house's logo mark at the badge's ends.
+fn gem(cr: *c.cairo_t, cx: f64, cy: f64, r: f64) void {
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, cx, cy - r);
+    c.cairo_line_to(cr, cx + r * 0.72, cy);
+    c.cairo_line_to(cr, cx, cy + r);
+    c.cairo_line_to(cr, cx - r * 0.72, cy);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, house_sand[0], house_sand[1], house_sand[2], 1.0);
+    c.cairo_fill(cr);
+}
+
+/// THE LINE NUMBERS: "the lines need to be CFC'd -> so a slightly tinted background & 'the lines with
+/// the numbers on their ends for what line that numbers adds to the users playable lines'". One badge
+/// per line on one faintly tinted plate in the right end's space, five to a row so it reads as three
+/// short shelves and never as a column of whispers.
+pub fn paintLineBadges(cr: *c.cairo_t, bar: L.BarControl, total: usize, enabled: usize, fs: f64, f_text: [4]f64, un_f_text: [4]f64) void {
+    if (total == 0) return;
+    // ONE NUMBER, AND IT IS THE TRUTH (Barticus, 2026-12-14: "just a single 1->15 number is all
+    // that should show on the right side empty pill position & it should be current with live
+    // changing as the user adds or removes lines"). The fifteen-badge grid was a catalogue of every
+    // line the pack owns; what a player needs in the bar is how many they are actually playing.
+    // The lines THEMSELVES belong on the machine, drawn over the reels (see paintLinesOver).
+    const rect = lineBadgeRect(bar, total, fs);
+    const complete = enabled >= total and total > 0;
+
+    if (complete) {
+        // the whole pack in play wears the house gradient, as the badge plate did
+        const p = emeraldGradient(rect[0], rect[1], rect[2], rect[3]);
+        roundRectPath(cr, rect[0], rect[1], rect[2], rect[3], fs * 0.7);
+        c.cairo_set_source(cr, p);
+        c.cairo_fill(cr);
+        c.cairo_pattern_destroy(p);
+        roundRectPath(cr, rect[0] + 0.5, rect[1] + 0.5, rect[2] - 1, rect[3] - 1, fs * 0.7);
+        c.cairo_set_source_rgba(cr, house_emerald_light[0], house_emerald_light[1], house_emerald_light[2], 0.85);
+        c.cairo_set_line_width(cr, 1.0);
+        c.cairo_stroke(cr);
+    } else {
+        roundRectPath(cr, rect[0], rect[1], rect[2], rect[3], fs * 0.7);
+        c.cairo_set_source_rgba(cr, 0, 0, 0, 0.32); // the slightly tinted background
+        c.cairo_fill(cr);
+    }
+
+    var b: [8]u8 = std.mem.zeroes([8]u8);
+    const raw = std.fmt.bufPrint(&b, "{d}", .{@max(enabled, 1)}) catch "0";
+    const cx = rect[0] + rect[2] * 0.5;
+    const cy = rect[1] + rect[3] * 0.5;
+    wordCentred(cr, raw, cx, cy, fs * 1.5, if (complete or enabled > 0) f_text else un_f_text);
+}
+
+/// The badge plate's box {x, y, w, h}: INSIDE the bar's band at the right end, right-aligned to the
+/// seat, so it never crosses the reel cabinet's gold rim and never crowds the banner above. The grid is
+/// the LINES control's own readout — its numbers are the number — so the end needs no second numeral.
+pub fn lineBadgeRect(bar: L.BarControl, total: usize, fs: f64) [4]f64 {
+    const cols: usize = 5;
+    const rows = (total + cols - 1) / cols;
+    const pitch = fs * 1.35;
+    const r = bar.seatRect(L.seat_count - 1);
+    const bh: f64 = @floatFromInt(bar.track.h);
+    const by: f64 = @floatFromInt(bar.track.y + bar.slot_dy() + bar.bar_dy());
+    const pw = pitch * @as(f64, @floatFromInt(cols)) + fs * 0.9;
+    const ph = pitch * @as(f64, @floatFromInt(rows)) + fs * 0.7;
+    const rx: f64 = @floatFromInt(r.x + r.w);
+    return .{ rx - pw - fs * 0.45, by + bh - ph - fs * 0.30, pw, ph };
+}
+
+pub fn paintBalls(cr: *c.cairo_t, bar: L.BarControl, scale: f64) void {
+    const cy = @as(f64, @floatFromInt(bar.track.y + bar.slot_dy() + bar.bar_dy())) + @as(f64, @floatFromInt(bar.track.h)) * 0.5;
+    const lx = @as(f64, @floatFromInt(bar.track.x));
+    const rx = @as(f64, @floatFromInt(bar.track.x + bar.track.w));
+    const r: f64 = 6.0 * scale;
+    const step: f64 = 18.0 * scale;
+    const gold = [4]f64{ 0.580, 0.557, 0.482, 1.0 };
+    var k: u8 = 0;
+    while (k < bar.balls_left) : (k += 1) {
+        const x = lx - 22.0 * scale - @as(f64, @floatFromInt(k)) * step;
+        crumbball(cr, x, cy, r, gold);
+    }
+    k = 0;
+    while (k < bar.balls_right) : (k += 1) {
+        const x = rx + 22.0 * scale + @as(f64, @floatFromInt(k)) * step;
+        crumbball(cr, x, cy, r, gold);
+    }
+}
+
+/// ONE PILL, CFC'd — a far pill's own bar (SOUNDS' ON/OFF). Same bed, same frame ink, same
+/// radius as the usersBar's pill; width is ONE seat, so it reads as a bar of one.
+pub fn paintOneBar(cr: *c.cairo_t, track: L.Rect, pitch: i32, dy: i32, label: [:0]const u8, s: f64, focused: bool) void {
+    const h = @as(f64, @floatFromInt(track.h));
+    const w = @as(f64, @floatFromInt(pitch - 2 * 24));
+    const cx = @as(f64, @floatFromInt(track.x + @divTrunc(track.w, 2)));
+    const cy = @as(f64, @floatFromInt(track.y + @divTrunc(track.h, 2) + dy));
+    const x = cx - w * 0.5;
+    const y = cy - h * 0.5;
+    roundRectPath(cr, x, y, w, h, h * 0.5);
+    c.cairo_set_source_rgba(cr, 0.086, 0.094, 0.086, 0.96);
+    c.cairo_fill_preserve(cr);
+    c.cairo_set_source_rgba(cr, 0.302, 0.290, 0.251, 0.85);
+    c.cairo_set_line_width(cr, 1.0);
+    c.cairo_stroke(cr);
+    if (focused) {
+        // halo + wash + one hairline, the house's focused pill
+        roundRectPath(cr, x - 4 * s, y - 4 * s, w + 8 * s, h + 8 * s, (h + 8 * s) * 0.5);
+        c.cairo_set_source_rgba(cr, 0.910, 0.902, 0.875, 0.06);
+        c.cairo_fill(cr);
+    }
+    kcontrols_text(cr, label, cx, cy, s, focused);
+}
+
+fn kcontrols_text(cr: *c.cairo_t, label: [:0]const u8, cx: f64, cy: f64, s: f64, focused: bool) void {
+    const ink: [4]f64 = if (focused)
+        .{ 0.949, 0.945, 0.929, 0.96 }
+    else
+        .{ 0.910, 0.902, 0.875, 0.55 };
+    wordCentred(cr, label, cx, cy, 26.0 * s, ink);
+}
+
+fn crumbball(cr: *c.cairo_t, x: f64, y: f64, r: f64, ink: [4]f64) void {
+    c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], 0.10);
+    c.cairo_arc(cr, x, y, r * 1.5, 0, 2.0 * std.math.pi);
+    c.cairo_fill(cr);
+    c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], 0.45);
+    c.cairo_arc(cr, x, y, r, 0, 2.0 * std.math.pi);
+    c.cairo_fill(cr);
+    c.cairo_set_source_rgba(cr, 0.910, 0.902, 0.875, 0.22);
+    c.cairo_arc(cr, x - r * 0.23, y - r * 0.23, r * 0.30, 0, 2.0 * std.math.pi);
+    c.cairo_fill(cr);
+    c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], 0.55);
+    c.cairo_set_line_width(cr, 1.0);
+    c.cairo_arc(cr, x, y, r, 0, 2.0 * std.math.pi);
+    c.cairo_stroke(cr);
+}
+
+// ── THE SEVENTH RULING'S OWN TESTS (line inks, and the badges inside the glass) ──────────────
+const testing = std.testing;
+
+test "every line in play is readable, the highest is the gem, and the pack turns emerald" {
+    const total: usize = 15;
+    // nothing in play: everything waits
+    var i: usize = 0;
+    while (i < total) : (i += 1) try testing.expectEqual(LineInk.not_yet, lineInk(i, 0, total));
+    try testing.expectEqual(@as(?usize, null), lineGem(0));
+    // five in play: 1..4 read as unfocusedText, 5 is the frontier (the gem), 6.. wait
+    try testing.expectEqual(LineInk.in_play, lineInk(0, 5, total));
+    try testing.expectEqual(LineInk.in_play, lineInk(3, 5, total));
+    try testing.expectEqual(LineInk.frontier, lineInk(4, 5, total));
+    try testing.expectEqual(LineInk.not_yet, lineInk(5, 5, total));
+    try testing.expectEqual(@as(?usize, 4), lineGem(5));
+    // all fifteen: the plate takes the gradient, and the gem stays on the last line the CFC added
+    while (i < total) : (i += 1) {
+        try testing.expectEqual(LineInk.complete, lineInk(i, total, total));
+    }
+    try testing.expectEqual(@as(?usize, 14), lineGem(total));
+}
+
+test "the line badges sit inside the glass at 1x and 1.5x, inside the bar band" {
+    inline for (.{ 1.0, 1.5 }) |sc| {
+        const l = L.init(sc);
+        const rect = lineBadgeRect(l.bar, L.line_count, 16 * sc);
+        const w: f64 = @floatFromInt(l.width);
+        const h: f64 = @floatFromInt(l.height);
+        try testing.expect(rect[0] >= 0 and rect[0] + rect[2] <= w);
+        try testing.expect(rect[1] >= 0 and rect[1] + rect[3] <= h);
+        // the plate's bottom rides just inside the band's own bottom edge
+        const bh: f64 = @floatFromInt(l.bar.track.h);
+        const by: f64 = @floatFromInt(l.bar.track.y + l.bar.slot_dy() + l.bar.bar_dy());
+        try testing.expectApproxEqAbs(by + bh - 16 * sc * 0.30, rect[1] + rect[3], 0.001);
+    }
+}
+
+// ── THE FOUR POINTS, PROVEN (Barticus, 2026-12-16: "it needs to be px perfect because any gap or overlap
+// 'even it the colors' will be seen"). The arch and the straight line are the same path, so the claim is
+// arithmetic, and arithmetic is testable: each junction sits on the ring's centreline to the last bit of
+// the mantissa, and each junction IS the arc's own endpoint — the number the line stopped at.
+test "the arch meets the bar's line on the ring's own centreline, top and bottom, both ends" {
+    const b = BtnRing{ .cx = 959.5, .cy = 1000.0, .r = 77.5 }; // the cave's own numbers
+    inline for (.{ 960.0 - 4.5, 960.0 + 80.0 + 4.5 }) |ly| {
+        const ch = chordAt(b, ly);
+        try std.testing.expect(ch.ok);
+        const v = ly - b.cy;
+        inline for (.{ 0, 1 }) |which| {
+            const jx = if (which == 0) ch.x1 else ch.x2;
+            const dx = jx - b.cx;
+            try std.testing.expectApproxEqAbs(@as(f64, 0.0), dx * dx + v * v - b.r * b.r, 1e-9);
+        }
+        try std.testing.expectApproxEqAbs(ch.x1, b.cx + b.r * std.math.cos(ch.a1), 1e-9);
+        try std.testing.expectApproxEqAbs(ly, b.cy + b.r * std.math.sin(ch.a1), 1e-9);
+        try std.testing.expectApproxEqAbs(ch.x2, b.cx + b.r * std.math.cos(ch.a2), 1e-9);
+        try std.testing.expectApproxEqAbs(ly, b.cy + b.r * std.math.sin(ch.a2), 1e-9);
+    }
+}
+
+test "a line that misses the ring is left straight: no detour, no phantom arch" {
+    const b = BtnRing{ .cx = 0.0, .cy = 500.0, .r = 77.5 };
+    try std.testing.expect(!chordAt(b, 0.0).ok); // 500 pixels away
+    try std.testing.expect(!chordAt(b, 500.0 + 77.5).ok); // exactly tangent: nothing to cross
+    const near = chordAt(b, 500.0 + 60.0);
+    try std.testing.expect(near.ok);
+    // sixty pixels off the centre with a 77.5 ring: half a chord of sqrt(77.5^2 - 60^2) = 49.05
+    try std.testing.expectApproxEqAbs(std.math.sqrt(77.5 * 77.5 - 60.0 * 60.0), near.x2 - b.cx, 1e-12);
+    try std.testing.expect(near.x1 < b.cx and near.x2 > b.cx);
+}

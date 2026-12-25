@@ -1,0 +1,107 @@
+//! type.zig — ONE TABLE OF TYPE SIZES (law: docs/law/TYPE-METRICS.md).
+//!
+//! Barticus, 2026-12-10: "if we control the font we can ensure the text quality & size is 100% correct
+//! every time ... if the games can benifit from the subtitle styled numbers & letters it'll look
+//! instantly more professional if they are ALL perfectly sized & placed". The reason it looked sized
+//! all over the place is that every site eyeballed its own number. This is the table.
+//!
+//! TWO FAMILIES, and every text on the glass belongs to one of them:
+//!   GLASS  — type that sits on the machine itself (bar, banner, walls). It picks a RUNG.
+//!   CARD   — type that sits on a card and must breathe with the card. It picks a RATIO.
+//! A size that is neither a rung nor a ratio is a bug, not a preference.
+
+
+const std = @import("std");
+/// THE HOUSE MONO, NAMED AS THE FAMILY THAT ACTUALLY EXISTS (Barticus, 2026-12-16, LOCKED).
+/// Upstream's family name ("Fantasque Sans Mono") exists on neither box; the installed build is the
+/// Nerd Font Mono patched one, so cairo silently substituted and every label was a fallback. It lives
+/// HERE because every surface that draws a word needs it — the cabinet's rails included — and a second
+/// copy of a font name is how one surface quietly starts wearing a different typeface.
+/// Law: docs/law/GAMES-TEMPLATE.md §10.
+pub const mono_family: [:0]const u8 = "FantasqueSansM Nerd Font Mono";
+
+/// The rungs, in points AT 1x. Ascending, unique, and closed: the glass may not use anything else.
+pub const Rung = enum {
+    micro, // legal small print a player must still be able to read
+    tiny, // secondary labels ("BET", "KCOINS", names under cards)
+    small, // in-panel detail
+    body, // the default reading size
+    label, // the bar's own numerals at 1x
+    subhead, // banner line, banners on the walls
+    head, // panel headlines
+    numeral, // a big standing number (the offer, the price)
+    jackpot, // a jackpot figure
+    hero, // the one number on the glass at 5m
+
+    pub fn points(self: Rung) f64 {
+        return switch (self) {
+            .micro => 9.0,
+            .tiny => 11.0,
+            .small => 12.5,
+            .body => 14.0,
+            .label => 16.0,
+            .subhead => 19.0,
+            .head => 22.0,
+            .numeral => 26.0,
+            .jackpot => 40.0,
+            .hero => 56.0,
+        };
+    }
+};
+
+pub const rungs = [_]Rung{ .micro, .tiny, .small, .body, .label, .subhead, .head, .numeral, .jackpot, .hero };
+
+/// A rung's size on the glass: points at 1x, times the layout scale. Nothing else is allowed to
+/// multiply a rung — if a site needs a size between rungs, the table is wrong, not the site.
+pub fn px(r: Rung, scale: f64) f64 {
+    return r.points() * scale;
+}
+
+/// CARD type: a fraction of the card's own width, so a card can be drawn at any size and its letter
+/// and its name keep their proportions. One ratio per role — never a one-off.
+pub const card = struct {
+    pub const letter: f64 = 0.34; // the big glyph on a symbol card
+    pub const name: f64 = 0.075; // the word under it
+    pub const pip: f64 = 0.050; // a corner pip or index, where a card game needs one
+};
+
+/// The subtitle variant's halo, as a fraction of the em (law: 0.14 em total). Kept here so the stroke
+/// and the sizes it must clear are read from the same page.
+pub const halo_em: f64 = 0.07;
+
+test "the table is ascending, unique and closed" {
+    var prev: f64 = 0;
+    for (rungs) |r| {
+        const p = r.points();
+        try std.testing.expect(p > prev);
+        prev = p;
+    }
+    // no duplicate sizes: two rungs that measure the same are two names for one mistake
+    for (rungs, 0..) |a, i| {
+        for (rungs[i + 1 ..]) |b| try std.testing.expect(a.points() != b.points());
+    }
+}
+
+test "a rung scales exactly with the glass, so 1x and 1.5x never drift" {
+    for (rungs) |r| {
+        try std.testing.expectApproxEqAbs(r.points() * 1.5, px(r, 1.5), 1e-9);
+        try std.testing.expectApproxEqAbs(r.points(), px(r, 1.0), 1e-9);
+    }
+}
+
+test "the bar's own numeral is a rung, not a magic number" {
+    // the bar draws its readouts at 16 at 1x (measured on the glass); that had better be .label
+    try std.testing.expectApproxEqAbs(16.0, px(.label, 1.0), 1e-9);
+}
+
+test "card type is proportional and ordered: the letter is the loudest thing on a card" {
+    try std.testing.expect(card.letter > card.name);
+    try std.testing.expect(card.name > card.pip);
+    try std.testing.expect(card.pip > 0.0 and card.letter < 0.6);
+}
+
+test "the halo is a fraction of the em, so it is correct at every rung" {
+    for (rungs) |r| {
+        try std.testing.expectApproxEqAbs(px(r, 1.0) * 0.14, px(r, 1.0) * halo_em * 2.0, 1e-9);
+    }
+}

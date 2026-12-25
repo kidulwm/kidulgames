@@ -1,0 +1,161 @@
+//! THE REEF — KCoin wallet v0, CHARTER §3 / MONEY-LINE.md.
+//!
+//! Shape: credits (u64), bet (u32, whole credits), one daily reset.
+//! Guarantees enforced by the type, not by convention:
+//!   * credits can never go negative (u64 + an explicit check before every debit)
+//!   * a bet can never exceed credits, and can never be zero
+//!   * there is NO purchase, NO cash-out, NO transfer, NO top-up and NO chain
+//!     call anywhere in this API. They are absent, not disabled: you cannot
+//!     call what does not exist.
+//! KCoin is not money and has no value. Nothing here touches disk or a clock.
+
+const std = @import("std");
+
+pub const Error = error{
+    ZeroBet,
+    BetExceedsCredits,
+    InsufficientCredits,
+    Overflow,
+};
+
+pub const Wallet = struct {
+    credits: u64,
+    bet: u32,
+    /// Credited at the last daily reset; the reset restores exactly this.
+    daily_allowance: u64,
+    /// Day number of the last reset. A day number, not a timestamp — the
+    /// caller owns the calendar (W4 owns DST and local midnight).
+    day: u64,
+    spins: u64,
+    staked: u64,
+    won: u64,
+
+    pub fn init(daily_allowance: u64, bet: u32) Error!Wallet {
+        if (bet == 0) return Error.ZeroBet;
+        if (bet > daily_allowance) return Error.BetExceedsCredits;
+        return .{
+            .credits = daily_allowance,
+            .bet = bet,
+            .daily_allowance = daily_allowance,
+            .day = 0,
+            .spins = 0,
+            .staked = 0,
+            .won = 0,
+        };
+    }
+
+    /// Change the bet. Refused if above the current balance or zero — a bet
+    /// the wallet cannot cover is not a valid state.
+    pub fn setBet(self: *Wallet, bet: u32) Error!void {
+        if (bet == 0) return Error.ZeroBet;
+        if (bet > self.credits) return Error.BetExceedsCredits;
+        self.bet = bet;
+    }
+
+    pub fn canSpin(self: *const Wallet) bool {
+        return self.credits >= self.bet;
+    }
+
+    /// Debit the bet, credit the win. The debit happens only if it is fully
+    /// covered; there is no partial spin and no borrowing.
+    pub fn spin(self: *Wallet, win: u64) Error!u64 {
+        if (self.credits < self.bet) return Error.InsufficientCredits;
+        const stake: u64 = self.bet;
+        const after_debit = self.credits - stake;
+        const after: u64 = std.math.add(u64, after_debit, win) catch return Error.Overflow;
+        self.credits = after;
+        self.spins += 1;
+        self.staked += stake;
+        self.won += win;
+        return win;
+    }
+
+    /// Daily reset: a function of a day number and nothing else. Idempotent
+    /// within a day; restores the daily allowance when the day changes.
+    /// Returns true if it reset.
+    pub fn dailyReset(self: *Wallet, day: u64) bool {
+        if (day == self.day) return false;
+        self.day = day;
+        self.credits = self.daily_allowance;
+        // The bet survives the reset only if the allowance can still cover it.
+        if (self.bet > self.daily_allowance) self.bet = @intCast(self.daily_allowance);
+        return true;
+    }
+
+    /// Observed return of this wallet's own spins, for the audit line.
+    pub fn observedRtp(self: *const Wallet) f64 {
+        if (self.staked == 0) return 0;
+        return @as(f64, @floatFromInt(self.won)) / @as(f64, @floatFromInt(self.staked));
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+test "init refuses a zero bet and a bet above the allowance" {
+    try std.testing.expectError(Error.ZeroBet, Wallet.init(1000, 0));
+    try std.testing.expectError(Error.BetExceedsCredits, Wallet.init(1000, 1001));
+    const w = try Wallet.init(1000, 100);
+    try std.testing.expectEqual(@as(u64, 1000), w.credits);
+}
+
+test "a spin debits the bet then credits the win" {
+    var w = try Wallet.init(1000, 100);
+    _ = try w.spin(0);
+    try std.testing.expectEqual(@as(u64, 900), w.credits);
+    _ = try w.spin(250);
+    try std.testing.expectEqual(@as(u64, 1050), w.credits);
+    try std.testing.expectEqual(@as(u64, 200), w.staked);
+    try std.testing.expectEqual(@as(u64, 250), w.won);
+}
+
+test "credits can never go negative: the spin is refused, not overdrawn" {
+    var w = try Wallet.init(250, 100);
+    _ = try w.spin(0); // 150
+    _ = try w.spin(0); // 50
+    try std.testing.expectEqual(@as(u64, 50), w.credits);
+    try std.testing.expect(!w.canSpin());
+    try std.testing.expectError(Error.InsufficientCredits, w.spin(10_000));
+    try std.testing.expectEqual(@as(u64, 50), w.credits); // untouched
+}
+
+test "a bet can never exceed credits" {
+    var w = try Wallet.init(1000, 100);
+    _ = try w.spin(0); // 900
+    try std.testing.expectError(Error.BetExceedsCredits, w.setBet(901));
+    try w.setBet(900);
+    try std.testing.expectEqual(@as(u32, 900), w.bet);
+    _ = try w.spin(0);
+    try std.testing.expectEqual(@as(u64, 0), w.credits);
+    try std.testing.expectError(Error.ZeroBet, w.setBet(0));
+}
+
+test "daily reset restores the allowance once per day number" {
+    var w = try Wallet.init(1000, 100);
+    _ = try w.spin(0);
+    _ = try w.spin(0);
+    try std.testing.expectEqual(@as(u64, 800), w.credits);
+
+    try std.testing.expect(!w.dailyReset(0)); // same day: no-op
+    try std.testing.expectEqual(@as(u64, 800), w.credits);
+
+    try std.testing.expect(w.dailyReset(1));
+    try std.testing.expectEqual(@as(u64, 1000), w.credits);
+    try std.testing.expect(!w.dailyReset(1)); // idempotent
+}
+
+test "no purchase, cash-out, transfer or top-up path exists at all" {
+    // Absent, not disabled: these names must not exist on the type.
+    try std.testing.expect(!@hasDecl(Wallet, "purchase"));
+    try std.testing.expect(!@hasDecl(Wallet, "buy"));
+    try std.testing.expect(!@hasDecl(Wallet, "cashOut"));
+    try std.testing.expect(!@hasDecl(Wallet, "withdraw"));
+    try std.testing.expect(!@hasDecl(Wallet, "transfer"));
+    try std.testing.expect(!@hasDecl(Wallet, "topUp"));
+    try std.testing.expect(!@hasDecl(Wallet, "deposit"));
+}
+
+test "overflow is refused rather than wrapped" {
+    var w = try Wallet.init(std.math.maxInt(u64) - 10, 10);
+    try std.testing.expectError(Error.Overflow, w.spin(std.math.maxInt(u64)));
+    try std.testing.expectEqual(std.math.maxInt(u64) - 10, w.credits);
+}

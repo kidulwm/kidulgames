@@ -1,0 +1,217 @@
+//! THE REEF — 243-ways win evaluation, MATHS.md §M3.
+//!
+//! Rules, quoted:
+//!  1. For each paying symbol s, walk reels 1->5 counting cells showing s OR
+//!     WILD (for s = WILD, count only WILD).
+//!  2. Stop at the first reel with count 0; k = reels walked.
+//!  3. k >= 3: ways = n1*n2*...*nk; win = pay_s(k) * ways.
+//!  4. Only the longest run per symbol pays.
+//!  5. A wild may complete different symbols in different combinations, but a
+//!     wild position is never counted twice inside one combination.
+//!  6. Scatter is not part of any run and pays on total bet.
+//!  7. Coinciding wins from different symbols are added.
+//!
+//! Pure: no clock, no allocator, no I/O. Results are a bounded value.
+
+const std = @import("std");
+const strips = @import("strips.kig");
+const paytable = @import("paytable.kig");
+
+pub const REELS = strips.REELS;
+pub const ROWS = strips.ROWS;
+pub const Symbol = strips.Symbol;
+pub const Grid = strips.Grid;
+
+/// At most one detail per line symbol; scatter is carried separately.
+pub const MAX_DETAILS = Symbol.line_count;
+
+pub const WinDetail = struct {
+    sym: Symbol,
+    k: u8, // 3, 4 or 5
+    counts: [REELS]u8, // occurrences of sym-or-wild per reel, 0 after the break
+    ways: u32,
+    pay: u32, // credits per way at k
+    win: u64, // pay * ways
+};
+
+pub const Result = struct {
+    total: u64 = 0, // line wins + scatter win
+    line_win: u64 = 0,
+    scatter_win: u64 = 0,
+    scatter_count: u8 = 0,
+    /// Number of paying symbol runs. `details[0..n_details]` are the runs,
+    /// ordered by symbol id. Bounded array: no allocation, no truncation.
+    n_details: u8 = 0,
+    details: [MAX_DETAILS]WinDetail = undefined,
+
+    pub fn runs(self: *const Result) []const WinDetail {
+        return self.details[0..self.n_details];
+    }
+
+    pub fn isWin(self: *const Result) bool {
+        return self.total != 0;
+    }
+};
+
+/// Count, on one reel, the cells that are `sym` or a wild substitute.
+/// For sym == .wild this counts wilds only (M3.1).
+pub fn countOnReel(grid: Grid, reel: usize, sym: Symbol) u8 {
+    var n: u8 = 0;
+    for (grid[reel]) |cell| {
+        if (cell == sym) {
+            n += 1;
+        } else if (sym != .wild and cell == .wild) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+pub fn evaluate(grid: Grid) Result {
+    var res = Result{};
+
+    // Line symbols: wild (0) is skipped because it can never start a run —
+    // it appears only on reels 2 and 4, so n_1 = 0 always, i.e. k = 0. This is
+    // the reason M2's paytable has no wild row. A test in proof.zig asserts
+    // the enumeration finds zero wild-as-itself wins.
+    var si: u8 = 1;
+    while (si < Symbol.line_count) : (si += 1) {
+        const sym: Symbol = @enumFromInt(si);
+
+        var counts: [REELS]u8 = .{ 0, 0, 0, 0, 0 };
+        var k: u8 = 0;
+        var ways: u32 = 1;
+
+        var r: usize = 0;
+        while (r < REELS) : (r += 1) {
+            const c = countOnReel(grid, r, sym);
+            counts[r] = c;
+            if (c == 0) break; // M3.2: the run stops here
+            k += 1;
+            ways *= c;
+        }
+
+        if (k < 3) continue; // M3.3
+
+        const pay = paytable.linePay(sym, k);
+        if (pay == 0) continue;
+
+        const win: u64 = @as(u64, pay) * ways;
+        res.line_win += win;
+        res.details[res.n_details] = .{
+            .sym = sym,
+            .k = k,
+            .counts = counts,
+            .ways = ways,
+            .pay = pay,
+            .win = win,
+        };
+        res.n_details += 1;
+    }
+
+    // M3.6: scatter pays on the total bet, counted over all 15 cells, and is
+    // paid at the 3/4/5 tier (not cumulative: 4 scatters pay the 4 tier only).
+    var sc: u8 = 0;
+    for (0..REELS) |r| {
+        for (0..ROWS) |row| {
+            if (grid[r][row] == .scatter) sc += 1;
+        }
+    }
+    res.scatter_count = sc;
+    res.scatter_win = paytable.scatterPay(sc);
+
+    res.total = res.line_win + res.scatter_win;
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+
+test "M8 worked example: 1,832 credits, zero scatters" {
+    const g = strips.gridFromStops(.{ 0, 7, 9, 8, 1 });
+    const res = evaluate(g);
+
+    try std.testing.expectEqual(@as(u8, 0), res.scatter_count);
+    try std.testing.expectEqual(@as(u64, 1832), res.total);
+    try std.testing.expectEqual(@as(u64, 1832), res.line_win);
+    try std.testing.expectEqual(@as(u64, 0), res.scatter_win);
+    try std.testing.expectEqual(@as(u8, 2), res.n_details);
+
+    // J: counts 1,1,1,1,1 -> 5-of-a-kind, 1,048
+    const jr = res.runs()[0];
+    try std.testing.expectEqual(Symbol.jack, jr.sym);
+    try std.testing.expectEqual(@as(u8, 5), jr.k);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1, 1 }, &jr.counts);
+    try std.testing.expectEqual(@as(u64, 1048), jr.win);
+
+    // 10: counts 1,1,1,2,0 -> 4-of-a-kind, 2 ways, 784
+    const tr = res.runs()[1];
+    try std.testing.expectEqual(Symbol.ten, tr.sym);
+    try std.testing.expectEqual(@as(u8, 4), tr.k);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 2, 0 }, &tr.counts);
+    try std.testing.expectEqual(@as(u32, 2), tr.ways);
+    try std.testing.expectEqual(@as(u64, 784), tr.win);
+}
+
+test "wilds complete the premium runs on the M2 reels (H,O,M / H,O,W ...)" {
+    const g = strips.gridFromStops(.{ 7, 7, 7, 7, 7 });
+    const res = evaluate(g);
+    var w_sum: u64 = 0;
+    for (res.runs()) |d| w_sum += d.win;
+    // H,O,M on reels 1/3/5 and H,O,W on 2/4: octopus and seahorse both get
+    // 4 ways because each wild doubles that reel's count (1x2x1x2x1). Whale
+    // 5-of-a-kind is 1 way. 7,680 + 7,872*4 + 5,904*4 = 62,784.
+    try std.testing.expectEqual(@as(u64, 62_784), res.total);
+    try std.testing.expectEqual(w_sum, res.total);
+}
+
+test "243 ways: full screen of whales pays the theoretical maximum" {
+    // Reel 5 has two whale stops; build a grid of all whales directly (the
+    // strips cannot produce it, which is exactly why it is the ceiling).
+    const g: Grid = .{
+        .{ .whale, .whale, .whale },
+        .{ .whale, .whale, .whale },
+        .{ .whale, .whale, .whale },
+        .{ .whale, .whale, .whale },
+        .{ .whale, .whale, .whale },
+    };
+    const res = evaluate(g);
+    try std.testing.expectEqual(@as(u32, 243), res.runs()[0].ways);
+    try std.testing.expectEqual(@as(u64, 1866240), res.total);
+}
+
+test "only the longest run pays: 4 scatters pay the 4 tier, not 3+4" {
+    const g: Grid = .{
+        .{ .scatter, .ten, .jack },
+        .{ .scatter, .ten, .jack },
+        .{ .scatter, .ten, .jack },
+        .{ .scatter, .ten, .jack },
+        .{ .ten, .jack, .queen },
+    };
+    const res = evaluate(g);
+    try std.testing.expectEqual(@as(u8, 4), res.scatter_count);
+    try std.testing.expectEqual(@as(u64, 26232), res.scatter_win);
+}
+
+test "one wild counts once per combination but may complete several symbols" {
+    // Reel 2 row 1 is the only wild on the screen and must not be counted
+    // twice for the same symbol (counts are per reel, per symbol).
+    const g: Grid = .{
+        .{ .jack, .ten, .queen },
+        .{ .wild, .octopus, .seahorse },
+        .{ .jack, .ten, .queen },
+        .{ .jack, .ten, .queen },
+        .{ .jack, .ten, .queen },
+    };
+    const res = evaluate(g);
+    var jack_win: u64 = 0;
+    var ten_win: u64 = 0;
+    for (res.runs()) |d| {
+        if (d.sym == .jack) jack_win = d.win;
+        if (d.sym == .ten) ten_win = d.win;
+    }
+    try std.testing.expectEqual(@as(u64, 1048), jack_win); // 5 J at 1 way
+    try std.testing.expectEqual(@as(u64, 784), ten_win); // 5 T pays 784 at 1 way
+    for (res.runs()) |d| {
+        try std.testing.expectEqual(@as(u32, 1), d.ways);
+    }
+}

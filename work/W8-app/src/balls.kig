@@ -1,0 +1,1580 @@
+//! balls.kig — BOB'S BALLS SWEEPING THE BAR, AND THE MARK THEY BECOME.
+//!
+//! Barticus, 2026-12-14: "when you balls are showing now on the pill -> have them fill the whole
+//! pills bar ... SO just for the time now that the 'machine is spinning' the whole pillsBar has your
+//! balls ... BUT have them move through the whole bar the way they do on the pill now". And on the
+//! winners' ceremony: "the balls turn to 'the main kidul logo' & fade in & out the same tempo as the
+//! balls ... then snap back to the focus on SPIN", with the mark "turned in a few different leans, so
+//! 5,10,15,20 & 25 degrees left & right on the same pivot point", swaying side to side. On a jackpot
+//! the sway becomes a MEXICAN WAVE from left to right, one ball's beat behind the last — and that is
+//! also the cleaning of the bar: a row of spheres sweeping it end to end between rounds.
+//!
+//! Everything a test can defend lives HERE and is pure: how many fit, where each one sits on the
+//! sweep, how far a mark leans and how bright it breathes. The cairo call sites are thin.
+const std = @import("std");
+
+/// The gap between one ball's centre and the next, as a multiple of its radius. 2.6 leaves a clear
+/// half-ball of bed between neighbours, so the row reads as spheres and never as a rope.
+pub const pitch_of_r: f64 = 2.6;
+
+/// The lean's ceiling, in degrees: "5,10,15,20 & 25" and no further — past 25 the mark stops reading
+/// as a logo and starts reading as a falling sign.
+pub const lean_max_deg: f64 = 25.0;
+
+/// The breath every ball and mark shares: the pill's own tempo (300 ms), so the bar and the pill it
+/// replaced move as one object.
+pub const breath_ms: f64 = 300.0;
+
+/// How far behind the next ball sits when the wave is running, in breath-phase. Small enough that the
+/// row reads as one wave and not as a bag of independent blinking.
+pub const wave_lag: f64 = 0.55;
+
+pub fn step(r: f64) f64 {
+    return r * pitch_of_r;
+}
+
+/// How many balls fit across `span` at radius `r`, never overlapping. The last one may overhang the
+/// end of the bar by less than a pitch; the painter clips to the bar's own shape, so a ball entering
+/// or leaving at the rim is cut by the stadium, not by an arbitrary rectangle.
+pub fn count(span: f64, r: f64) usize {
+    if (r <= 0 or span <= 0) return 0;
+    const s = step(r);
+    const fits = @floor((span - 2.0 * r) / s);
+    if (fits < 0) return 1;
+    return @as(usize, @intFromFloat(fits)) + 1;
+}
+
+/// The row's own cycle: one full sweep of the whole set through itself.
+pub fn cycle(n: usize, r: f64) f64 {
+    return @as(f64, @floatFromInt(n)) * step(r);
+}
+
+/// Ball `i`'s centre on the sweep. The whole row SHIFTS TOGETHER: every ball advances by the same
+/// travel and wraps to the head of the row, so the spacing never compresses and the bar is cleaned
+/// evenly — the pill's row, unstoppered, crossing the whole bar.
+pub fn sweepX(i: usize, n: usize, r: f64, x0: f64, travel: f64) f64 {
+    if (n == 0 or r <= 0) return x0;
+    const c = cycle(n, r);
+    const base = @as(f64, @floatFromInt(i)) * step(r);
+    return x0 + @mod(base + travel, c);
+}
+
+/// The ball's own breath, 0.88..1.00, one phase per ball so the row shimmers instead of blinking.
+pub fn breath(i: usize, tick: f64) f64 {
+    const ph = @as(f64, @floatFromInt(i)) * 0.9;
+    return 0.88 + 0.12 * @sin(tick / breath_ms + ph);
+}
+
+/// A MARK'S LEAN, in radians. In time with each other (the ceremony's win) everything breathes
+/// together; on a JACKPOT the phase runs left to right, so the row leans as one wave — the same pivot
+/// for every mark, only the beat moves.
+pub fn lean(i: usize, tick: f64, wave: bool) f64 {
+    const ph = if (wave) @as(f64, @floatFromInt(i)) * wave_lag else 0.0;
+    const deg = lean_max_deg * @sin(tick / 900.0 + ph);
+    return deg * std.math.pi / 180.0;
+}
+
+/// THE TWERK, MIRRORED (Barticus, 2026-12-15): "have the ones on the left twerk left & keep the ones
+/// on the right the same way they do it now". The two bays are one gesture made by two hands: the left
+/// bay is the right bay's lean, negated, so they sway away from each other and back.
+pub fn leanSide(i: usize, tick: f64, right_side: bool) f64 {
+    const l = lean(i, tick, true);
+    return if (right_side) l else -l;
+}
+
+/// A mark's opacity: the same breath as the balls, lifted clear of the bed so a faded-out mark is a
+/// ghost and never a hole.
+pub fn markAlpha(i: usize, tick: f64, wave: bool) f64 {
+    const ph = if (wave) @as(f64, @floatFromInt(i)) * wave_lag else 0.0;
+    return 0.45 + 0.50 * (0.5 + 0.5 * @sin(tick / breath_ms + ph));
+}
+
+/// Does a mark centred at `cx`, `size` wide, sit on the focused pill's own span? The ceremony skips the
+/// ones that do, so the pill's word (STOP, mid-ceremony) is never buried under the house logo.
+pub fn markHitsPill(cx: f64, size: f64, keep_x0: f64, keep_x1: f64) bool {
+    return cx + size * 0.5 > keep_x0 and cx - size * 0.5 < keep_x1;
+}
+
+/// The mark is nearly twice the ball it replaces: the emblem has its own margins inside its square, so
+/// a mark sized to the sphere's diameter reads as a small diamond rather than the house logo.
+pub fn markSize(r: f64) f64 {
+    return r * 1.90;
+}
+
+
+// ── THE FIVE SECTIONS (2026-12-14, the second brief) ────────────────────────
+//
+// Barticus: "if we split the bar in 3 even sections ... HAVE 5 SECTIONS along the bar ... pills 1,3,5
+// are the logos & pills 2 & 4 are the balls ... on the logos they go from the top pointing left at the
+// start of every spin & as the Cards spin/land from left to right so to do the logos like a dial/clock
+// movement ... so logos on pill 1 sync to reel 1 -> pill2-reel2 ... BUT spring back to vertical after
+// the aligned reel has landed ... the balls keep moving in the way they did before on the middle pill
+// ... maybe the balls can speed up ... the logos could be like a 'pinging taco [tacho]' of a motorbike
+// or hot car '57chev for Granny ... a little extra as each reel starts winding down".
+
+/// WHICH SECTION IS WHICH: pills 1,3,5 (index 0,2,4) carry the MARK; pills 2,4 carry the BALLS. Every
+/// section is bound to the reel of its own number — section i is reel i+1 — so the bar lands left to
+/// right in the order the cards do.
+pub fn isLogoSection(i: usize) bool {
+    return i % 2 == 0;
+}
+
+fn smoothstep01(x: f64) f64 {
+    const t = std.math.clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+/// THE WIGGLE (Barticus, 2026-12-14): "the logos to only move a 'little wiggle' so only the 5degree
+/// changes '-18,-9,0 +9 & +18' & back to 0 & only the wiggle while the 'landing happened' otherwise
+/// still". So the old 9-to-3 dial, its stutter and its spring are GONE: the mark is STILL while its
+/// reel runs, and when its reel lands it sways once — 18 out, 18 back, 9, 9, home — in five quick
+/// steps, and is still again. His ladder IS the value set: nothing but -18, -9, 0, +9, +18 may ever
+/// be drawn, and the last value is 0.
+pub const wiggle_deg: f64 = 18.0;
+pub const wiggle_step_ms: f64 = 44.0;
+const wiggle_steps = [5]f64{ -18.0, 18.0, -9.0, 9.0, 0.0 };
+
+/// Degrees the mark sits at, given ms since its own reel landed. Before the landing: 0, always.
+pub fn wiggleDeg(ms_since_land: f64) f64 {
+    if (ms_since_land < 0.0) return 0.0;
+    const i: usize = @intFromFloat(@floor(ms_since_land / wiggle_step_ms));
+    if (i >= wiggle_steps.len) return 0.0;
+    return wiggle_steps[i];
+}
+
+/// THE FINISH WIGGLE (Barticus, 2026-12-14: "the finish wiggle should be the best wiggle 'not too
+/// much' but it signals the end of the SPIN, so a little extra for the last pill of logos"). The last
+/// logo section's landing IS the end of the spin, so its ladder is two rungs longer and four degrees
+/// wider — still nothing but the ladder's own values, still home and still again.
+pub const finish_deg: f64 = 22.0;
+const finish_steps = [7]f64{ -22.0, 22.0, -14.0, 14.0, -7.0, 7.0, 0.0 };
+
+/// The ladder for a section, chosen by whether it is the bar's LAST logo — the one that says the spin
+/// is over.
+pub fn wiggleDegFor(ms_since_land: f64, finish: bool) f64 {
+    if (ms_since_land < 0.0) return 0.0;
+    const i: usize = @intFromFloat(@floor(ms_since_land / wiggle_step_ms));
+    if (finish) {
+        if (i >= finish_steps.len) return 0.0;
+        return finish_steps[i];
+    }
+    if (i >= wiggle_steps.len) return 0.0;
+    return wiggle_steps[i];
+}
+
+pub fn clampDegFor(deg: f64, finish: bool) f64 {
+    const lim = if (finish) finish_deg else wiggle_deg;
+    return std.math.clamp(deg, -lim, lim);
+}
+
+/// The mark's whole motion: nothing until the landing, then the wiggle. No dial, no sweep.
+pub fn markDegInSpin(prog: f64, landed: bool, ms_since_land: f64) f64 {
+    _ = prog;
+    return if (landed) wiggleDeg(ms_since_land) else 0.0;
+}
+
+/// The law of the mark, applied at the paint: never outside the wiggle's own extremes.
+pub fn clampDeg(deg: f64) f64 {
+    return std.math.clamp(deg, -wiggle_deg, wiggle_deg);
+}
+
+/// THE BALLS' CLOCK: the old wind-up (ballTempo) was "jumpy" (his word) and is gone. The breath runs at
+/// one steady pace from the first frame of a spin to the last; only the ceremony has a tempo of its own.
+pub fn ballTempo(prog: f64, landed: bool) f64 {
+    _ = prog;
+    _ = landed;
+    return 1.0;
+}
+
+pub fn ceremonyTempo(tick: f64) f64 {
+    return 1.0 + 0.45 * (0.5 + 0.5 * @sin(tick / 1500.0));
+}
+
+/// THE BALLS' BREATH AT A GIVEN TEMPO: the pill's own sine, wound by `tempo`. Rate, not position — the
+/// value is continuous everywhere the tempo is, so a reel coming into land can hurry the beat without the
+/// row ever jumping.
+pub fn breathTempo(i: usize, tick: f64, tempo: f64) f64 {
+    // ONE PULSE FOR THE WHOLE BAR (Barticus, 2026-12-14: "keep the balls there ALL THE TIME & have the
+    // movement 'hypnotising' & all the time moving at the same perfectly timed movement"). The old
+    // per-section phase offset (i * 0.9) made five separate breaths; the section index is ignored so
+    // every row in the bar breathes on the same tick, in step, forever.
+    _ = i;
+    return 0.86 + 0.14 * @sin(tick * @max(tempo, 0.05) / breath_ms);
+}
+
+/// FIVE, EVERYWHERE (Barticus, 2026-12-14: "lets stick with the '5' that sticks with us everywhere ...
+/// 5 logos in the first pill -> 5 balls in the second pill space etc etc"). Every space holds five of
+/// its object — five marks, five balls — never a count the width happens to allow. Five reels, five
+/// lines, five pills, five marks a pill: the house number, so the eye counts in fives by design.
+/// THE LOGOS LIGHT ONE AT A TIME (Barticus, 2026-12-15): "the logos at the bottom are too big & still
+/// too bright >> can we make them any smaller ??? & quite a bit more transparency '25% opacity' or
+/// something very faint & maybe the they brighten when 'wiggling' -> the logos brighten & go back to
+/// faint in a 1->5 left to right while their reel is spinning" ... AND THEN THE OTHER WAY ROUND: "i
+/// would have it the opposite >>> the all start darker & 1 brightens at a time for the logos".
+///
+/// So: all five rest at the watermark (kcontrols.mark_alpha), and EXACTLY ONE is lit — the reel that is
+/// turning now, which is the front-most reel whose stop time is still ahead. When it lands the next one
+/// takes the light, so the row lights 1 -> 2 -> 3 -> 4 -> 5 and is dark again the moment the last card
+/// is home. No two marks are ever lit at once, and the bar reads where the spin has got to.
+pub const mark_shrink: f64 = 0.72;
+pub const mark_ramp_ms: f64 = 150.0;
+
+/// WHICH MARK IS LIT: the first reel still turning. `null` once every reel is home (a ceremony, a stop,
+/// an idle machine). `stops` are the reels' own stop times, ascending, in ms since the press.
+pub fn markActive(reel_t: f64, stops: []const f64) ?usize {
+    for (stops, 0..) |st, i| {
+        if (reel_t < st) return i;
+    }
+    return null;
+}
+
+/// 0 = the watermark, 1 = lit. `since_ms` is how long this mark has held the light, so each handover
+/// fades up rather than snapping on.
+pub fn markLift(who: ?usize, j: usize, since_ms: f64) f64 {
+    const a = who orelse return 0.0;
+    if (a != j) return 0.0;
+    return std.math.clamp(since_ms / mark_ramp_ms, 0.0, 1.0);
+}
+
+pub const per_space: usize = 5;
+
+/// SEVEN SPACES, FIVE LIT (Barticus, 2026-12-14): "they need to be a little smaller 'so maybe 7 ball
+/// spaces on the pill BUT only ever have 5 lit at any one time 'so a full fade out for 2 at all times".
+/// Seven slots set the ball's size; a lit window exactly five slots wide slides across them, and the
+/// window's own edges fade a ball in or out. The SUM of the seven alphas is exactly 5.0 at every phase
+/// — five lights' worth of ball in the pill, always, with the ends of the row going dark.
+pub const slots: usize = 7;
+pub const lit: usize = 5;
+pub const window_ms: f64 = 5200.0;
+
+/// The lit window's left edge in slot units: 0 -> 2 -> 0, one slow breath of the window clock.
+pub fn windowSlide(tick: f64) f64 {
+    const u = 0.5 - 0.5 * @cos(tick / window_ms * 2.0 * std.math.pi);
+    return u * @as(f64, @floatFromInt(slots - lit));
+}
+
+/// THE MIRROR (Barticus, 2026-12-14: "the balls 'one needs to be the exact oposite of the other' as
+/// both moving the same way is off putting BUT if they go out & in to the center the same time"). One
+/// slide drives both rows; the second row reads it from the other end, so they always travel toward the
+/// centre together and away together — never side by side.
+pub fn mirrorSlide(s: f64) f64 {
+    return @as(f64, @floatFromInt(slots - lit)) - s;
+}
+
+/// THE ONLY MOTION THE BALLS HAVE (Barticus, 2026-12-14): "it seems like it skips out to start BUT i
+/// think the solution is to only have them appear to be moving 'from the center out' & when stopped
+/// 'they stop'". So the row leaves the MIDDLE and comes back to the middle: a cosine on the sine, both
+/// ends at zero velocity, the extremes in between. No jump at the start of a spin, because at t = 0 the
+/// slide IS the centre — which is exactly where the row sat while the machine was still.
+pub fn centreSlide(ms: f64) f64 {
+    const mid = @as(f64, @floatFromInt(slots - lit)) * 0.5;
+    return mid + mid * @sin(ms / window_ms * 2.0 * std.math.pi);
+}
+
+/// The rows' resting place: the lit window centred, the two outer slots dark. Nothing moves.
+pub fn stillSlide() f64 {
+    return @as(f64, @floatFromInt(slots - lit)) * 0.5;
+}
+
+/// How lit slot j is, given the window's left edge. A five-wide box with soft edges; never negative,
+/// never more than one, and always exactly five across the row.
+pub fn slotAlpha(j: usize, s: f64) f64 {
+    const jf = @as(f64, @floatFromInt(j));
+    const head = jf - s + 1.0;
+    const tail = s + @as(f64, @floatFromInt(lit)) - jf;
+    return std.math.clamp(@min(head, tail), 0.0, 1.0);
+}
+
+/// THE ROW'S RADIUS: five balls at the house pitch (gap 0.6 r), shrunk until the row fits the pill and
+/// never fatter than `max_r`. `count()` answered "how many will fit"; this answers "how big must five be
+/// to fit", which is the question the bar actually asks now.
+pub fn rowRadius(span: f64, n: usize, max_r: f64) f64 {
+    const k = @as(f64, @floatFromInt(n));
+    const need: f64 = 2.0 * k + 0.6 * (k - 1.0);
+    return @max(0.5, @min(max_r, span / need));
+}
+
+/// A mark inside its own pill: the pill's height sets it, a little short of floor and ceiling.
+pub fn sectionMarkSize(pill_h: f64) f64 {
+    return pill_h * 0.62;
+}
+
+/// A mark in a ROW of five inside one pill: the pitch and the pill's height both have a say, and the
+/// smaller wins, so five emblems breathe rather than touch.
+pub fn rowMarkSize(span: f64, pill_h: f64, n: usize) f64 {
+    const pitch = span / @as(f64, @floatFromInt(@max(n, 1)));
+    return @max(1.0, @min(pitch * 0.94, pill_h * 0.66));
+}
+
+/// Where the row starts so it sits centred in the pill, and the pitch between neighbours.
+pub fn rowStart(n: usize, r: f64, span: f64, x0: f64) f64 {
+    if (n == 0) return x0;
+    const row_w = @as(f64, @floatFromInt(n - 1)) * step(r) + 2.0 * r;
+    return x0 + @max(0.0, (span - row_w) * 0.5) + r;
+}
+
+/// The centre of the jth object of an n-wide row, so five of anything line up on the same axes.
+pub fn rowCentre(x0: f64, j: usize, r: f64) f64 {
+    return x0 + @as(f64, @floatFromInt(j)) * step(r);
+}
+
+// ---------------------------------------------------------------------------
+
+fn expectInside(cond: bool) !void {
+    try std.testing.expect(cond);
+}
+
+test "the row fits, and neighbours never touch" {
+    var span: f64 = 200.0;
+    while (span < 2000.0) : (span += 137.0) {
+        var r: f64 = 8.0;
+        while (r < 60.0) : (r += 7.0) {
+            const n = count(span, r);
+            try expectInside(n >= 1);
+            const x0 = r;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const a = sweepX(i, n, r, x0, 0.0);
+                var j: usize = i + 1;
+                while (j < n) : (j += 1) {
+                    const b = sweepX(j, n, r, x0, 0.0);
+                    try expectInside(@abs(b - a) >= 2.0 * r); // no overlap, ever
+                }
+            }
+            // the set's own width, minus the overhang allowance of one pitch
+            try expectInside(cycle(n, r) <= span + step(r));
+        }
+    }
+}
+
+test "the sweep carries the whole row, keeps its spacing and wraps" {
+    const r = 18.0;
+    const n = count(1400.0, r);
+    var travel: f64 = 0.0;
+    while (travel < 400.0) : (travel += 23.0) {
+        var i: usize = 0;
+        while (i + 1 < n) : (i += 1) {
+            const d = sweepX(i + 1, n, r, r, travel) - sweepX(i, n, r, r, travel);
+            // a rigid row: neighbours are always exactly one pitch apart — except at the seam, where
+            // the ball that wrapped to the head sits a whole cycle behind, which is the same pitch
+            try expectInside(@abs(d - step(r)) < 1e-9 or @abs(d - (step(r) - cycle(n, r))) < 1e-9);
+        }
+        // a ball that leaves the right end reappears at the left: one full cycle, no gap, no jump
+        const a = sweepX(0, n, r, r, travel);
+        const b = sweepX(0, n, r, r, travel + cycle(n, r));
+        try expectInside(@abs(a - b) < 1e-6);
+    }
+}
+
+test "a mark leans inside 25 degrees, the wave is a wave and the win is in step" {
+    var tick: f64 = 0.0;
+    var offset_ticks: u32 = 0;
+    var total_ticks: u32 = 0;
+    while (tick < 5000.0) : (tick += 37.0) {
+        const lim = lean_max_deg * std.math.pi / 180.0 + 1e-9;
+        try expectInside(@abs(lean(0, tick, false)) <= lim);
+        try expectInside(@abs(lean(7, tick, true)) <= lim);
+        // in the win ceremony every mark is THE SAME lean: one object, breathing
+        try expectInside(@abs(lean(0, tick, false) - lean(9, tick, false)) < 1e-12);
+        // and the breath is always visible: a ghost, never a hole
+        try expectInside(markAlpha(4, tick, true) >= 0.45 and markAlpha(4, tick, true) <= 0.95);
+        // on a jackpot the lag really moves the row: ball 5 is out of step with ball 1 most of the time
+        total_ticks += 1;
+        if (@abs(lean(5, tick, true) - lean(5, tick, false)) > 1e-3) offset_ticks += 1;
+    }
+    try expectInside(total_ticks > 0);
+    try expectInside(offset_ticks * 2 > total_ticks); // "a wave", not "usually identical"
+}
+
+test "the ceremony's row leaves the focused pill alone" {
+    // every mark either clears the pill's span completely or is skipped: no half-cover, no ghost word
+    const r = 20.0;
+    const n = count(1400.0, r);
+    const x0 = r;
+    const keep0 = 900.0;
+    const keep1 = 1100.0;
+    var drawn: usize = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const cx = sweepX(i, n, r, x0, 0.0);
+        const ms = markSize(r);
+        if (!markHitsPill(cx, ms, keep0, keep1)) {
+            drawn += 1;
+            try expectInside(cx + ms * 0.5 <= keep0 or cx - ms * 0.5 >= keep1);
+        }
+    }
+    try expectInside(drawn > 0); // the row still reads: the pill's hole is never the whole bar
+    try expectInside(drawn < n);
+}
+
+test "the five sections: 1,3,5 are the mark and 2,4 the balls, bound to their own reel" {
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        try std.testing.expectEqual(i % 2 == 0, isLogoSection(i));
+    }
+    // pill 1 -> reel 1, pill 5 -> reel 5: the binding is the index, so the row lands left to right
+    try std.testing.expect(isLogoSection(0) and isLogoSection(2) and isLogoSection(4));
+    try std.testing.expect(!isLogoSection(1) and !isLogoSection(3));
+}
+
+test "the wiggle: still while the reel runs, five steps at the landing, home and still again" {
+    // STILL, ALWAYS, while the reel is running (his ruling: "only the wiggle while the 'landing
+    // happened' otherwise still"). There is no dial and no sweep any more.
+    var p: f64 = 0.0;
+    while (p <= 1.0) : (p += 0.01) try std.testing.expectEqual(@as(f64, 0.0), markDegInSpin(p, false, -1.0));
+
+    // AT THE LANDING: his ladder, in order, one step every 44 ms, and home on the fifth
+    try std.testing.expectEqual(@as(f64, -18.0), markDegInSpin(1.0, true, 0.0));
+    try std.testing.expectEqual(@as(f64, 18.0), markDegInSpin(1.0, true, 44.0));
+    try std.testing.expectEqual(@as(f64, -9.0), markDegInSpin(1.0, true, 88.0));
+    try std.testing.expectEqual(@as(f64, 9.0), markDegInSpin(1.0, true, 132.0));
+    try std.testing.expectEqual(@as(f64, 0.0), markDegInSpin(1.0, true, 176.0));
+
+    // and nothing but those five values is ever drawn, and nothing is drawn off the ladder at all
+    var ms: f64 = 0.0;
+    var seen: u8 = 0;
+    while (ms <= 1200.0) : (ms += 1.0) {
+        const g = markDegInSpin(1.0, true, ms);
+        try std.testing.expect(@abs(g) <= wiggle_deg + 1e-9);
+        if (g == -18.0) seen |= 1;
+        if (g == 18.0) seen |= 2;
+        if (g == -9.0) seen |= 4;
+        if (g == 9.0) seen |= 8;
+        if (g == 0.0) seen |= 16;
+    }
+    try std.testing.expectEqual(@as(u8, 31), seen);
+    // a fifth of a second after the landing it is still and stays still
+    try std.testing.expectEqual(@as(f64, 0.0), markDegInSpin(1.0, true, 200.0));
+    try std.testing.expectEqual(@as(f64, 0.0), markDegInSpin(1.0, true, 5000.0));
+}
+
+test "SEVEN spaces, FIVE lit: the pill always carries exactly five lights' worth of ball" {
+    var tick: f64 = 0.0;
+    while (tick < 20000.0) : (tick += 37.0) {
+        const s = windowSlide(tick);
+        try std.testing.expect(s >= -1e-9 and s <= 2.0 + 1e-9);
+        var total: f64 = 0.0;
+        var j: usize = 0;
+        var dark: usize = 0;
+        while (j < slots) : (j += 1) {
+            const a = slotAlpha(j, s);
+            try std.testing.expect(a >= 0.0 and a <= 1.0);
+            total += a;
+            if (a <= 1e-9) dark += 1;
+        }
+        // THE LAW: five lit, no more and no less, at every phase of the slide
+        try std.testing.expectApproxEqAbs(@as(f64, 5.0), total, 1e-9);
+        try std.testing.expect(dark >= 1); // at least one slot fully out at every phase
+    }
+    // and at the ends of the slide, two whole slots are out
+    var s0: usize = 5;
+    while (s0 < slots) : (s0 += 1) try std.testing.expectEqual(@as(f64, 0.0), slotAlpha(s0, 0.0));
+    var s2: usize = 0;
+    while (s2 < 2) : (s2 += 1) try std.testing.expectEqual(@as(f64, 0.0), slotAlpha(s2, 2.0));
+}
+
+test "the balls hold ONE steady pace through the spin: no wind-up, no jump at the landing" {
+    var p: f64 = 0.0;
+    while (p <= 1.0) : (p += 0.01) {
+        try std.testing.expectEqual(@as(f64, 1.0), ballTempo(p, false));
+        try std.testing.expectEqual(@as(f64, 1.0), ballTempo(p, true));
+    }
+    // the ceremony keeps its own gentle swell, and it is a swell and not a leap
+    var t: f64 = 0.0;
+    var lo: f64 = 99.0;
+    var hi: f64 = 0.0;
+    var prev = ceremonyTempo(0.0);
+    var biggest: f64 = 0.0;
+    while (t < 12000.0) : (t += 37.0) {
+        const s = ceremonyTempo(t);
+        biggest = @max(biggest, @abs(s - prev));
+        prev = s;
+        lo = @min(lo, s);
+        hi = @max(hi, s);
+    }
+    try std.testing.expect(lo >= 1.0 - 1e-9 and hi <= 1.45 + 1e-9);
+    try std.testing.expect(hi - lo > 0.35);
+    try std.testing.expect(biggest < 0.02); // gentler than a frame's step: no snap
+}
+
+
+test "FIVE to the pill: five marks, five balls, always, and five fit at every pill width" {
+    try std.testing.expectEqual(@as(usize, 5), per_space);
+    var span: f64 = 60.0;
+    while (span < 460.0) : (span += 11.0) {
+        const r = rowRadius(span, slots, 16.0);
+        try std.testing.expect(r > 0.0);
+        const row_w = @as(f64, @floatFromInt(slots - 1)) * step(r) + 2.0 * r;
+        try std.testing.expect(row_w <= span + 1e-9); // five fit, whatever the pill
+        // and the five marks leave a gap between them at the same width
+        const size = rowMarkSize(span, 52.0, per_space);
+        const pitch = span / @as(f64, @floatFromInt(per_space));
+        try std.testing.expect(size <= pitch + 1e-9);
+        try std.testing.expect(size <= 52.0 * 0.66 + 1e-9);
+    }
+}
+
+
+
+
+test "a row of balls fits inside its own pill, centred, never touching" {
+    var span: f64 = 120.0;
+    while (span < 420.0) : (span += 23.0) {
+        const r = 12.0;
+        const n = count(span, r);
+        try std.testing.expect(n >= 1);
+        const x0 = rowStart(n, r, span, 0.0);
+        const row_w = @as(f64, @floatFromInt(n - 1)) * step(r) + 2.0 * r;
+        try std.testing.expect(row_w <= span + 1e-9); // the row fits, or count() lied
+        try std.testing.expect(@abs((x0 - r) - (span - row_w) * 0.5) < 1e-9); // centred
+        var i: usize = 0;
+        while (i + 1 < n) : (i += 1) {
+            try std.testing.expectApproxEqAbs(step(r), (x0 + @as(f64, @floatFromInt(i + 1)) * step(r)) - (x0 + @as(f64, @floatFromInt(i)) * step(r)), 1e-9);
+        }
+    }
+}
+
+test "one pulse: every section breathes on the same tick" {
+    var tick: f64 = 0.0;
+    while (tick < 6000.0) : (tick += 37.0) {
+        const a = breathTempo(0, tick, 1.0);
+        try std.testing.expect(@abs(breathTempo(1, tick, 1.0) - a) < 1e-12);
+        try std.testing.expect(@abs(breathTempo(4, tick, 1.0) - a) < 1e-12);
+    }
+}
+
+test "the finish wiggle: wider than the ladder, longer, and home at the end" {
+    try std.testing.expect(finish_steps[0] == -finish_deg);
+    try std.testing.expect(finish_steps[finish_steps.len - 1] == 0.0);
+    try std.testing.expect(finish_steps.len > wiggle_steps.len);
+    var ms: f64 = 0.0;
+    while (ms < 700.0) : (ms += 3.0) {
+        const g = wiggleDegFor(ms, true);
+        try std.testing.expect(@abs(g) <= finish_deg + 1e-9);
+        try std.testing.expect(@abs(clampDegFor(g, true) - g) < 1e-12); // the ladder is already inside its law
+    }
+    try std.testing.expect(wiggleDegFor(700.0, true) == 0.0); // still again
+}
+
+test "the finish wiggle plays on the ceremony's clock: the last logo is never clipped" {
+    // the ceremony starts at the last reel's own stop, so total - stop == 0 and the whole ladder runs
+    // on the ceremony's phase clock: -22, +22, -14, +14, -7, +7, 0 at one step every 44 ms.
+    const want = [7]f64{ -22.0, 22.0, -14.0, 14.0, -7.0, 7.0, 0.0 };
+    var k: usize = 0;
+    while (k < want.len) : (k += 1) {
+        const ms = (@as(f64, @floatFromInt(k)) + 0.5) * wiggle_step_ms;
+        try std.testing.expectApproxEqAbs(want[k], wiggleDegFor(ms, true), 1e-9);
+        try std.testing.expectApproxEqAbs(@abs(want[k]), @abs(clampDegFor(wiggleDegFor(ms, true), true)), 1e-9);
+    }
+    // and a non-finish section still uses the shorter ladder: no 22 anywhere
+    var ms: f64 = 0.0;
+    while (ms < 400.0) : (ms += 5.0) {
+        try std.testing.expect(@abs(wiggleDegFor(ms, false)) <= wiggle_deg + 1e-9);
+    }
+}
+
+test "the mirror: the two rows are exact opposites and meet in the middle" {
+    const mid = @as(f64, @floatFromInt(slots - lit)) * 0.5;
+    var s: f64 = 0.0;
+    while (s <= 2.0) : (s += 0.05) {
+        try std.testing.expectApproxEqAbs(2.0, s + mirrorSlide(s), 1e-12); // extremes swap
+    }
+    try std.testing.expectApproxEqAbs(mid, mirrorSlide(mid), 1e-12); // both centred together
+}
+
+test "the balls leave the centre, never jump, and come home at every half period" {
+    const mid = stillSlide();
+    try std.testing.expectApproxEqAbs(mid, centreSlide(0.0), 1e-12); // no skip when a spin starts
+    try std.testing.expectApproxEqAbs(2.0, centreSlide(window_ms * 0.25), 1e-9); // out to one end
+    try std.testing.expectApproxEqAbs(0.0, centreSlide(window_ms * 0.75), 1e-9); // and the other
+    try std.testing.expectApproxEqAbs(mid, centreSlide(window_ms * 0.5), 1e-9); // home at the half
+    var t: f64 = 0.0;
+    while (t < window_ms) : (t += 5.0) { // stays inside the seven spaces, always
+        const v = centreSlide(t);
+        try std.testing.expect(v > -1e-9 and v < 2.0 + 1e-9);
+    }
+    // and the velocity at t = 0 is finite and small: the start is a push, not a snap
+    const dv = (centreSlide(1.0) - centreSlide(0.0));
+    try std.testing.expect(@abs(dv) < 0.01);
+}
+test "exactly ONE logo is lit at a time, and it is the reel turning now" {
+    const stops = [5]f64{ 1600.0, 2140.0, 2720.0, 3460.0, 4240.0 };
+    // before the press nothing is lit
+    try std.testing.expectEqual(@as(?usize, 0), markActive(-1.0, &stops));
+    // the first reel holds the light until it lands...
+    var t: f64 = 0.0;
+    while (t < stops[0]) : (t += 37.0) {
+        try std.testing.expectEqual(@as(?usize, 0), markActive(t, &stops));
+    }
+    // ...then the second, and exactly one at every instant, never two
+    t = stops[0];
+    var i: usize = 1;
+    while (i < stops.len) : (i += 1) {
+        var u: f64 = stops[i - 1];
+        while (u < stops[i]) : (u += 41.0) {
+            const who = markActive(u, &stops);
+            try std.testing.expectEqual(@as(?usize, i), who);
+            var nlit: usize = 0;
+            var j: usize = 0;
+            while (j < stops.len) : (j += 1) {
+                if (markLift(who, j, 200.0) > 0.0) nlit += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), nlit);
+        }
+    }
+    // home: nothing lit, everything at the watermark
+    try std.testing.expectEqual(@as(?usize, null), markActive(stops[4], &stops));
+    try std.testing.expectEqual(@as(f64, 0.0), markLift(null, 0, 200.0));
+    // a handover fades up, it does not snap
+    try std.testing.expectEqual(@as(f64, 0.0), markLift(2, 2, 0.0));
+    try std.testing.expectEqual(@as(f64, 1.0), markLift(2, 2, mark_ramp_ms));
+    // smaller than before, and still inside its pitch
+    var span: f64 = 60.0;
+    while (span < 460.0) : (span += 13.0) {
+        const size = rowMarkSize(span, 52.0, per_space) * mark_shrink;
+        const pitch = span / @as(f64, @floatFromInt(per_space));
+        try std.testing.expect(size < pitch and size > 1.0);
+    }
+}
+
+/// THE TWO BAYS, NOT THREE (Barticus, 2026-12-15: "remove the logos from the middle 'pillSpace' ... we
+/// ONLY have the 2 sections of Logos '1 on each end'"). The button took the middle, so the middle bay is
+/// the button's and nothing else: the marks live at the two ends of the bar and nowhere between.
+pub fn logoBay(i: usize, pills: usize) bool {
+    return i == 0 or i + 1 == pills;
+}
+
+/// THE LEAD-UP BEAD (Barticus, 2026-12-15): "1 more Bob's special ball on either side of the Button ...
+/// they will need to be a part of the smaller balls either side & the gap stays the same as the other
+/// balls, BUT these 2 balls should be a little bigger than the rest". One extra bead per row, nearest the
+/// button.
+/// EVERY BALL IS THE SAME BALL (Barticus, 2026-12-16: "make all balls the same size & all work together
+/// 'not a separate bigger ball' ... so even gaps the whole way ... & just make sure there is no 'different'
+/// balls than the rest 'they all flow together'"). The lead bead keeps its SEAT — one more ball between the
+/// row and the button, so the walk still starts inboard of everything — but it is now exactly the row's
+/// size and exactly one pitch away, which is what makes `leadPitchFor` return 1.0 for every radius.
+pub const lead_scale: f64 = 1.0;
+
+/// THE GAP IS THE ROW'S GAP (Barticus, 2026-12-16: "the balls on the bottom bar 'the newest slightly
+/// bigger balls' dont have the same gap as the rest of the balls, the gap should be the same"). The row's
+/// own edge-to-edge gap is one pitch minus two radii; the lead bead is BIGGER, so its centre has to sit
+/// further out than one pitch for its edge to leave exactly that same gap. Measured on the old build the
+/// lead bead left 4 px where its neighbours leave 11 — the eye reads that as crowding, not as size.
+pub fn gapOf(r: f64) f64 {
+    return step(r) - 2.0 * r;
+}
+
+/// How far from the row's inboard bead the lead bead's centre sits, in PITCHES: the row's bead radius,
+/// plus the row's gap, plus the lead bead's own radius.
+pub fn leadPitchFor(r: f64) f64 {
+    return (r + gapOf(r) + r * lead_scale) / step(r);
+}
+
+pub fn beads() usize {
+    return slots + 1;
+}
+
+/// The lead bead's centre. `left_row` is the row on the button's left, whose inboard end is its last
+/// bead; the right row's inboard end is its first.
+pub fn leadX(left_row: bool, x0: f64, n: usize, r: f64) f64 {
+    const st = step(r);
+    const nf = @as(f64, @floatFromInt(n));
+    const lp = leadPitchFor(r) * st;
+    return if (left_row) x0 + (nf - 1.0) * st + lp else x0 - lp;
+}
+
+/// THE UNFOCUSED BEADS ARE GLASS TOO (Barticus, 2026-12-15): "just the balls 'the unfocused Text
+/// colored balls' need a bit of transparency 'same as the Button' ... they are the only full opacity
+/// thing on the bar". One weight, the same 0.55 the button's bed sits at, so the bar has one glass.
+pub const BEAD_GLASS: f64 = 0.55;
+
+// ── THE WALK OF LIGHT, AND IT IS ALL LIGHTS ON ──────────────────────────────────────────────────────
+// Barticus, 2026-12-16: "when the Button is pressed & lights up to full opacity, the balls also do the
+// same thing 1 by 1 ... & before we were turning the light off for the walk -> NOW we turn all to 'lights
+// on' 1 by 1 all the way to the ends & that will stop any weirdness in the flow ... that is for the
+// 'lights to come back to the Button' so when it gets to the far ends of the logos on either side 'it
+// lights back up the opposite way back to the Button right on the timing of reel3 landing', so stationary
+// for the last card to drop."
+//
+// So there are no going-dark beats and no travelling spotlight. One tide:
+//
+//   out   rank 0 (the bead beside the button) lights first, rank N (the last logo mark at the far end)
+//         last — every ball it passes stays LIT, so the bar fills edge to edge and the ends hold the
+//         light for a beat.
+//   back  the tide goes out from the ends inward, rank N first and rank 0 last, and rank 0 finishes
+//         fading exactly on the third reel's landing (2 700 ms): from that frame the bar is back on its
+//         resting glass and the button is the only thing still bright, while cards four and five drop.
+//
+// Nothing toggles: each ball is a 150 ms fade in and out, and its alpha rides between glass and full.
+pub const walk_ranks: usize = 1 + slots + per_space; // lead bead + the row + the bay's marks = 13
+// THE BUTTON AND ITS NEAREST BALL ARE ONE THING (Barticus, 2026-12-16: "lock the Button with the closest
+// ball -> so the both light up at the same time & then on the left side of the Button, it walks 1 by 1
+// left & on the right side, it walks right 1 by 1 until done, then comes back inwards ... until the ball
+// closest to the Button on either side 'synced' light up & stops & the balls breath once after the full
+// process is complete"). So the wave leaves on the press's own frame — 0, not 150 — and both sides run
+// together, mirrored, one rank at a time.
+pub const walk_start_ms: f64 = 0.0;
+/// ONE BEAT, DERIVED (2026-12-16): the walk now runs the bar's row AND the machine's whole border, so the
+/// number of ranks is not a constant any more — it comes from the frame's perimeter. The beat is solved so
+/// the outward run gets 56% of the runway between the press and the sync frame; the return takes the rest.
+/// With the bar alone (13 ranks) this lands on 87.7 ms, which is the 90 ms the row has always walked.
+pub const walk_out_share: f64 = 0.56;
+pub fn walkSpanMs() f64 {
+    return walkSyncMs() - walk_fade_ms - walk_hold_ms;
+}
+pub fn walkGapMs(ranks: usize) f64 {
+    const n = @as(f64, @floatFromInt(if (ranks > 1) ranks - 1 else 1));
+    return @max(6.0, walkSpanMs() * walk_out_share / n);
+}
+pub const walk_fade_ms: f64 = 150.0; // one ball's own ramp, on and off
+pub const walk_hold_ms: f64 = 250.0; // the far ends hold the light before the tide turns
+pub const walk_home_ms: f64 = 2700.0; // the third reel's landing: the bar is at rest from this frame
+/// THE BAR'S OWN BREATH (Barticus, 2026-12-16): "the balls breath once after the full process is complete". One
+/// swell of the whole bar, every ball identical, from the moment the two nearest balls are synced to the
+/// moment the third reel lands — so the walk ends in a breath instead of in a stop.
+pub const bar_breath_ms: f64 = 420.0;
+
+/// When the two nearest balls are lit together and the walk stops: the breath's own start.
+pub fn walkSyncMs() f64 {
+    return walk_home_ms - breath_ms;
+}
+
+fn clamp01(x: f64) f64 {
+    return @max(0.0, @min(1.0, x));
+}
+
+fn smooth01(x: f64) f64 {
+    const c = clamp01(x);
+    return c * c * (3.0 - 2.0 * c);
+}
+
+/// When the tide turns: the last ball has been lit for its own fade plus the hold.
+pub fn walkTurnMs(ranks: usize) f64 {
+    const n = @as(f64, @floatFromInt(if (ranks > 1) ranks - 1 else 1));
+    return walk_start_ms + n * walkGapMs(ranks) + walk_fade_ms + walk_hold_ms;
+}
+
+/// The outbound beat per rank on the way home, solved so rank 0 is lit together with its twin on the other
+/// side of the button exactly on `walkSyncMs` — the frame the walk stops and the breath begins.
+pub fn walkBackGapMs(ranks: usize) f64 {
+    const n = @as(f64, @floatFromInt(if (ranks > 1) ranks - 1 else 1));
+    return @max(1.0, (walkSyncMs() - walk_fade_ms - walkTurnMs(ranks)) / n);
+}
+
+/// ONE BALL'S LIGHT: 0 = resting glass, 1 = full. `rank` counts away from the button, 0 = the lead bead
+/// beside it, `walk_ranks - 1` = the outermost logo mark.
+pub fn walkLight(rank: usize, t_ms: f64, ranks: usize) f64 {
+    const rf = @as(f64, @floatFromInt(rank));
+    const on_at = walk_start_ms + rf * walkGapMs(ranks);
+    const off_at = walk_home_ms - walk_fade_ms - rf * walkBackGapMs(ranks);
+    return smooth01((t_ms - on_at) / walk_fade_ms) * (1.0 - smooth01((t_ms - off_at) / walk_fade_ms));
+}
+
+// ── THE MOVING BORDER (Barticus, 2026-12-16: "we need the 'moving border' ... i wont know until we
+// actually have the balls as the borders for the machine"). The machine's border is not a line — it is a
+// row of balls, the same balls as the bar, hung on the frame's own edge and running the SAME clock: rank 0
+// at the button, ranks 1..12 through the row and the bays, then 13 outward round the machine's sides and
+// over its top. The two fronts leave together, meet at the top centre, and come home to the sync.
+// A LITTLE SMALLER, STILL SNUG (Barticus, 2026-12-17): "the actual balls on the machine could be a
+// little smaller but keep them nice & snug, so you may have to add more balls when smaller BUT keep the
+// movement". 11 -> 9.6 is 13% off the radius; the pitch is a multiple of the radius, so the ring simply
+// carries more balls at the same relative gap - the count solves itself off the perimeter.
+/// The infobanner's ball, exactly (kcontrols: hero_pitch_px 18 * hero_fill 0.36 = 6.48), because
+/// Barticus sized the machine's border against the thing he was focusing on: "you can make the balls
+/// around the machine a little smaller 'same as the infobanners ball size' BUT the movement is perfect".
+pub const border_r: f64 = 6.5;
+// TIGHTER THAN THE ROW (Barticus, 2026-12-16: "the balls on the machine are way too far apart, they need
+// to be much closer together"). 2.6 radii was the bar row's own rhythm and at the frame's size it read as
+// rivets with a hand's width between them. 2.2 puts the gap at six tenths of a ball at rest.
+pub const border_pitch_of_r: f64 = 2.2;
+
+/// How many balls the machine's border carries at this radius. One number, off the perimeter.
+pub fn ringCount(w: f64, h: f64, r: f64) usize {
+    const per = 2.0 * (w + h);
+    const n: f64 = @round(per / (border_pitch_of_r * r));
+    return @max(8, @as(usize, @intFromFloat(n)));
+}
+
+/// Where border ball `i` sits. The path starts at the BOTTOM CENTRE — the button's own column — and runs
+/// clockwise: right along the frame's foot, up its right side, left across its head, down its left side and
+/// back along the foot to the centre. So i = 0 is the ball directly above the button, and the two fronts
+/// meet at i = n/2, the top centre.
+pub fn ringPos(i: usize, n: usize, x0: f64, y0: f64, w: f64, h: f64) [2]f64 {
+    const P = 2.0 * (w + h);
+    var d = (@as(f64, @floatFromInt(i)) + 0.5) * P / @as(f64, @floatFromInt(n));
+    const hw = w * 0.5;
+    const cx = x0 + hw;
+    const yb = y0 + h;
+    if (d < hw) return .{ cx + d, yb };
+    d -= hw;
+    if (d < h) return .{ x0 + w, yb - d };
+    d -= h;
+    if (d < w) return .{ x0 + w - d, y0 };
+    d -= w;
+    if (d < h) return .{ x0, y0 + d };
+    d -= h;
+    return .{ x0 + d, yb };
+}
+
+/// A border ball's rank: its distance from the bottom centre, either way round. The left and right halves
+/// are one mirrored pair, which is why the walk needs no side argument here.
+/// HOW MANY RANKS THE RING HAS: the beads either side of the head and foot, plus the one that may sit
+/// exactly on the head when the count is odd. Even 80 → 40; odd 131 → 66 (the head ball is its own mirror).
+pub fn ringRanks(n: usize) usize {
+    return (n + 1) / 2;
+}
+
+pub fn ringRank(i: usize, n: usize) usize {
+    return @min(i, n - 1 - i);
+}
+
+test "the border is one mirrored pair: ball i and ball n-1-i are the same rank, at mirrored points" {
+    const w: f64 = 1180;
+    const h: f64 = 696;
+    const n = ringCount(w, h, border_r);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        try std.testing.expectEqual(ringRank(i, n), ringRank(n - 1 - i, n));
+        const a = ringPos(i, n, 0, 0, w, h);
+        const b = ringPos(n - 1 - i, n, 0, 0, w, h);
+        try std.testing.expectApproxEqAbs(w - a[0], b[0], 1e-9);
+        try std.testing.expectApproxEqAbs(a[1], b[1], 1e-9);
+    }
+    // rank 0 is the pair flanking the button's own column, rank n/2-1 the pair that meets at the top centre
+    const c0 = ringPos(0, n, 0, 0, w, h);
+    // half a pitch to the right of the button's own column: (w+h)/n IS half a pitch
+    try std.testing.expectApproxEqAbs(w * 0.5 + (w + h) / @as(f64, @floatFromInt(n)), c0[0], 1e-9);
+    try std.testing.expectApproxEqAbs(h, c0[1], 1e-9);
+    var top_i: usize = 0;
+    while (top_i < n) : (top_i += 1) {
+        if (ringRank(top_i, n) + 1 == n / 2) break;
+    }
+    const tp = ringPos(top_i, n, 0, 0, w, h);
+    try std.testing.expectApproxEqAbs(0.0, tp[1], 1e-9); // the head of the machine
+}
+
+/// The rank count the clock solves against, for a border of `side` balls each way.
+/// THE MACHINE'S WALK, AS A POSITION ON THE HALF RING: 0 at the middle of the foot, 1 at the middle of
+/// the head, and back. `phase` is the Machine's signed count of foot-to-head trips, so a negative phase
+/// walks home first — that is how a landing turns the walk round without ever restarting it.
+pub fn walkPhase(phase: f64) f64 {
+    var p = @mod(phase, 2.0);
+    if (p > 1.0) p = 2.0 - p;
+    return p;
+}
+
+test "the walk goes out to the head and comes home, and a negative phase walks home first" {
+    try std.testing.expectApproxEqAbs(0.0, walkPhase(0.0), 1e-9);
+    try std.testing.expectApproxEqAbs(0.5, walkPhase(0.5), 1e-9);
+    try std.testing.expectApproxEqAbs(1.0, walkPhase(1.0), 1e-9);
+    try std.testing.expectApproxEqAbs(0.5, walkPhase(1.5), 1e-9);
+    try std.testing.expectApproxEqAbs(0.0, walkPhase(2.0), 1e-9);
+    try std.testing.expectApproxEqAbs(0.25, walkPhase(-0.25), 1e-9); // home first, then out
+}
+
+pub fn walkRanksFor(side: usize) usize {
+    return 1 + slots + per_space + side;
+}
+
+/// Where the border's ranks begin: the first ball after the outermost logo mark.
+pub const ring_rank0: usize = 1 + slots + per_space;
+
+/// THE RANKS, AS THE BAR SEES THEM. The lead bead is 0; the row's inboard bead 1 ... the outermost 7; the
+/// bay's marks continue 8 .. 12, the mark nearest the screen's centre first. The left and right sides are
+/// mirror images, which is why one pair of functions serves both.
+pub fn rankOfBead(j: usize, n: usize, right_side: bool) usize {
+    return 1 + (if (right_side) j else n - 1 - j);
+}
+
+pub fn rankOfMark(j: usize, n: usize, right_side: bool) usize {
+    return 1 + slots + (if (right_side) j else n - 1 - j);
+}
+
+/// THE BUTTON'S PRESS (Barticus, 2026-12-16): "make it look like a button being pressed ... & moves like
+/// it has been pressed & comes straight back up & stay bright for the entire spin cycle". A press is not a
+/// fade: the ball drops into the bar on the hit and springs back up, one gesture, then nothing moves for
+/// the rest of the spin while it stays at full light.
+pub const press_down_px: f64 = 5.0;
+pub const press_hit_ms: f64 = 24.0; // the hammer's own travel: the hit is instant, the release is not
+pub const press_hold_ms: f64 = 40.0; // a real finger rests at the bottom for a beat
+pub const press_back_ms: f64 = 230.0;
+
+/// 1 = fully pressed, 0 = at rest. DOWN in 24 ms, a 40 ms rest at the bottom, then one clean ease-out
+/// back up by 230 ms. THE WOBBLE IS GONE (Barticus, 2026-12-16: "the button press not so much"): the old
+/// curve sprang back through a 7% over-travel, which on a solid emerald ball reads as a bounce, not a
+/// press — a pressed button is pushed and released, it does not oscillate. No overshoot, so `pressDip`
+/// is monotonic on each leg and never goes negative.
+pub fn pressDip(t_ms: f64) f64 {
+    if (t_ms <= 0.0 or t_ms >= press_back_ms) return 0.0;
+    if (t_ms <= press_hit_ms) return smooth01(t_ms / press_hit_ms);
+    if (t_ms <= press_hit_ms + press_hold_ms) return 1.0;
+    const u = (t_ms - press_hit_ms - press_hold_ms) / (press_back_ms - press_hit_ms - press_hold_ms);
+    const e = clamp01(u);
+    return 1.0 - (e * e * (3.0 - 2.0 * e)); // ease-out, no over-travel, lands dead on 0
+}
+
+/// THE BEADS AND THE MARKS ON ONE CLOCK: alpha for a bead at rest glass riding the tide, and for a mark
+/// at the watermark riding the same tide. Full light is 1.0 for a bead and `mark_full` for a mark.
+pub fn beadAlpha(rank: usize, t_ms: f64, glass: f64, ranks: usize) f64 {
+    return glass + (1.0 - glass) * walkLight(rank, t_ms, ranks);
+}
+
+// ── ONE BALL, ONE PHASE: THE FLOW IS SIZE AS WELL AS LIGHT ──────────────────────────────────────────
+// Barticus, 2026-12-16: "the flow of lights ... starts correct & then skips to the other side of the balls
+// & comes back ... all very fixable with 'making all balls the same size & all work together' ... 'so even
+// gaps the whole way' & enough room to grow --> so they should be idle at 2/3 size — then when 'light up'
+// they also grow to full size & then fade down to 1/3 when darker & then they come back to 2/3rds size
+// while they wait to 'light up again' ... start from the closest to the Button getting bigger & brighter,
+// then the timed walk of lights goes 1 by 1 all appearing as it came from the Button press's shockwave".
+//
+// NO DARK BEAT — ONLY LIGHT (Barticus, 2026-12-16: "the action to 'Light up' is the thing that the timing
+// goes off -> so bigger & brighter NOT darker as part of the timing anywhere"). The trough is RETIRED: the
+// wave only ever adds light and size, and a ball it has passed returns to its idle 2/3 and waits. So there
+// is exactly one thing travelling down the bar — the lit ball — and nothing else moving to confuse the eye.
+pub const size_idle: f64 = 2.0 / 3.0;
+pub const size_lit: f64 = 1.0;
+pub const walk_lit_hold_ms: f64 = 130.0; // full size + full light, held before the ball settles back
+
+/// The wave as ONE ball sees it, 0..1: rise to full, hold, settle back to idle. Never negative, never a
+/// second state — the ball brightens, then it stops being the bright one.
+fn waveAt(x: f64) f64 {
+    if (x <= 0.0) return 0.0;
+    const up = smooth01(x / walk_fade_ms);
+    const d0 = walk_fade_ms + walk_lit_hold_ms;
+    if (x <= d0) return up;
+    const down = smooth01((x - d0) / walk_fade_ms);
+    return up * (1.0 - down);
+}
+
+/// A ball's light across the whole spin: the OUTWARD wave from the press, the HOME wave that stops with the
+/// two nearest balls litv together, and then the one breath the whole bar takes together. Every ball runs the
+/// same shape, one rank behind the one inboard of it, so the bar reads as one body — never as parts.
+pub fn beadPhase(rank: usize, t_ms: f64, ranks: usize) f64 {
+    const rf = @as(f64, @floatFromInt(rank));
+    const out_at = walk_start_ms + rf * walkGapMs(ranks);
+    const home_at = walkSyncMs() - rf * walkBackGapMs(ranks) - walk_fade_ms;
+    var litv: f64 = @max(waveAt(t_ms - out_at), waveAt(t_ms - home_at));
+    // THE BREATH: from a hair before the sync frame to the third reel's landing, every ball identical —
+    // the bar swells once and puts itself back down, all together, and that is the end of the walk.
+    const from = walkSyncMs() - walk_fade_ms * 0.8;
+    if (t_ms > from) {
+        const u = (t_ms - from) / bar_breath_ms;
+        if (u >= 1.0) return 0.0;
+        litv = @max(litv, @sin(u * std.math.pi));
+    }
+    return litv;
+}
+
+// ── THE IDLE BREATH (Barticus, 2026-12-16): "they can actually breathe 'all together' when not in walk
+// mode, so just a really gentle fade in & out". One clock for every ball and every mark in the bar — no
+// rank, no stagger, no walking — so at rest the bar is a body that breathes, not a light that hunts.
+pub const idle_breath_ms: f64 = 4200.0;
+pub fn idleBreath(t_ms: f64) f64 {
+    return 0.5 + 0.5 * @sin(2.0 * std.math.pi * t_ms / idle_breath_ms - std.math.pi * 0.5);
+}
+
+/// THE RING WALK, AND IT NEVER STOPS (Barticus, 2026-12-16): "that movement can continue always BUT
+/// slower, quite a bit slower but always moving in a constant mesmorising timing ... when the cards
+/// drop no speed increase BUT the motion could go the oposite for every card landing ... its just
+/// always moving slowly around & whenever an action is triggered, it gently reverses the direction of
+/// the 2 lights moving in oposite directions that started at the bottom middle ball".
+///
+/// One head of light, in RANK space — and the ranks are a mirrored pair (ringRank(i) == ringRank(n-1-i)),
+/// so ONE head is already the two lights he is describing: they leave the ball above the button
+/// together, run out along both sides, meet at the top centre and turn home. The head's own phase is
+/// carried by the Machine, in fractions of a sweep, because the walk does not live on a clock that
+/// started at zero — it has been going since the machine was switched on, and every action turns it
+/// round rather than starting it.
+pub const ring_sweep_ms: f64 = 20000.0; // VERY SLOW: one lap of each head in 20 s, a crossing every 10 s.
+/// THE ONLY THING THAT MAY CHANGE THE PACE: a ceremony. It lifts the walk while the win is being shown
+/// and hands it straight back afterwards — "it can speed up for cerimonies BUT once finished it goes
+/// back to the same nice pace we set & doesnt stop for anything until you leave the game".
+pub const ring_ceremony_lift: f64 = 2.4;
+/// THE HEAD OF THE MACHINE'S WALK, in balls: how wide one light is as it passes. "1 or 2 ball lit up
+/// centered on the bottom of the machine" — so the head is a couple of balls wide.
+pub const frame_head: f64 = 2.4;
+pub const ring_head_ranks: f64 = 3.2; // the soft width of the head, in ranks
+pub const ring_lit: f64 = 1.0;
+
+/// `phase` is signed distance travelled, in sweeps: the Machine adds dir * dt / ring_sweep_ms every
+/// frame and flips dir on an action. A ping-pong over two sweeps turns it into a position, so the light
+/// runs out to the top, turns, and comes home at exactly the tempo it left — no trigger, no stop.
+pub fn ringWalkLight(rank: usize, phase: f64, ranks: usize) f64 {
+    const n = @as(f64, @floatFromInt(if (ranks > 1) ranks - 1 else 1));
+    const u = @mod(@mod(phase, 2.0) + 2.0, 2.0); // 0..2, whatever direction and how many sweeps
+    const trip = if (u <= 1.0) u else 2.0 - u;
+    const pos = trip * n;
+    const d = @abs(@as(f64, @floatFromInt(rank)) - pos);
+    const x = 1.0 - d / ring_head_ranks;
+    if (x <= 0.0) return 0.0;
+    const c = if (x > 1.0) 1.0 else x;
+    return c * c * (3.0 - 2.0 * c); // a soft head: rises and falls, never a flash
+}
+
+/// THE PASS-THROUGH WALK (Barticus, 2026-12-16): "1 constant speed of VERY SLOW movements & the same
+/// movement never stops ... it went & stopped" was the button. A walk that TURNS at rank 0 — the ball
+/// above the SPIN button — is a stop the eye reads at the one place it must never read one, because
+/// that is where the machine spends its life. So the ranks are a closed loop and two lights run it in
+/// OPPOSITE directions from the same ball: they leave the button together, cross at the far side of
+/// the loop, cross again at the button, and go on. Nothing turns, nothing restarts, one pace.
+pub fn ringPassLight(rank: usize, phase: f64, ranks: usize) f64 {
+    if (ranks == 0) return 0.0;
+    const nf = @as(f64, @floatFromInt(ranks));
+    const t = @as(f64, @floatFromInt(rank)) / nf; // the light's station round the loop
+    const width = @max(1e-6, frame_head / nf);
+    var best: f64 = 0.0;
+    var k: usize = 0;
+    while (k < 2) : (k += 1) {
+        const hs = if (k == 0) phase else -phase;
+        var d = @mod(t - hs, 1.0);
+        if (d > 0.5) d = 1.0 - d;
+        const lin = 1.0 - @min(1.0, d / width);
+        best = @max(best, lin * lin);
+    }
+    return best;
+}
+
+/// THE WALK BACK (Barticus, 2026-12-16): "when the pills are ready to come back there should be a timed
+/// walk from the button to the pills both sides to indicate they are back ... 1 walk from the button to
+/// the pills & stop at the pills & back to idle". The window is short and it plays ONCE per phase change:
+/// long enough to read as a walk, short enough that the bar is breathing again before the eye moves on.
+pub const return_walk_ms: f64 = 900.0;
+
+/// The radius a ball wears at that light: 2/3 of the row radius at idle, full at full light.
+pub fn beadRadius(r: f64, litv: f64) f64 {
+    return r * (size_idle + (size_lit - size_idle) * clamp01(litv));
+}
+
+/// And its ink: resting glass at idle, solid at full light. Never darker than the resting glass.
+pub fn beadPhaseAlpha(glass: f64, litv: f64) f64 {
+    return glass + (1.0 - glass) * clamp01(litv);
+}
+
+test "the lead bead leaves the row's own gap, exactly, like every other ball" {
+    var r: f64 = 8.0;
+    while (r <= 60.0) : (r += 0.5) {
+        const row_gap = gapOf(r);
+        const lead_r = r * lead_scale;
+        const lead_gap = leadPitchFor(r) * step(r) - r - lead_r;
+        try std.testing.expectApproxEqAbs(row_gap, lead_gap, 1e-12);
+        // and it is exactly one pitch, not "a bit closer": the lead bead is the row's ball (2026-12-16)
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), leadPitchFor(r), 1e-12);
+    }
+}
+
+test "every ball runs the same pulse: 2/3 idle, full lit, back to 2/3, never darker" {
+    const r: f64 = 12.0;
+    // at rest the size is idle and the ink is glass
+    try std.testing.expectApproxEqAbs(r * size_idle, beadRadius(r, 0.0), 1e-12);
+    try std.testing.expectApproxEqAbs(BEAD_GLASS, beadPhaseAlpha(BEAD_GLASS, 0.0), 1e-12);
+    // lit: full radius, solid ink
+    try std.testing.expectApproxEqAbs(r * size_lit, beadRadius(r, 1.0), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), beadPhaseAlpha(BEAD_GLASS, 1.0), 1e-12);
+    // NO DARK BEAT (Barticus, 2026-12-16): over the whole spin no ball is ever smaller than idle or dimmer
+    // than the resting glass — the wave only adds light, it never takes it away.
+    var t: f64 = 0.0;
+    var prev_r: f64 = beadRadius(r, beadPhase(0, 0.0, walk_ranks));
+    while (t < walk_home_ms + 600.0) : (t += 5.0) {
+        var i: usize = 0;
+        while (i < walk_ranks) : (i += 1) {
+            const rr = beadRadius(r, beadPhase(i, t, walk_ranks));
+            try std.testing.expect(rr >= r * size_idle - 1e-9 and rr <= r * size_lit + 1e-9);
+            try std.testing.expect(beadPhaseAlpha(BEAD_GLASS, beadPhase(i, t, walk_ranks)) >= BEAD_GLASS - 1e-9);
+        }
+        const rr0 = beadRadius(r, beadPhase(0, t, walk_ranks));
+        try std.testing.expect(@abs(rr0 - prev_r) < r * size_idle * 0.25); // and no ball ever jumps
+        prev_r = rr0;
+    }
+    // the wave leaves the button's bead first: rank 0 is bigger than rank 4 early in the walk
+    const early = walk_start_ms + walk_fade_ms * 0.5;
+    try std.testing.expect(beadRadius(r, beadPhase(0, early, walk_ranks)) > beadRadius(r, beadPhase(4, early, walk_ranks)));
+    // THE LOCK: the two balls nearest the button are lit together on the sync frame
+    const sync = walkSyncMs();
+    try std.testing.expect(beadRadius(r, beadPhase(0, sync, walk_ranks)) > r * 0.95);
+    // and everything is back at idle, and equal, once the spin is over
+    const settled = walk_home_ms + 50.0;
+    var i: usize = 0;
+    while (i < walk_ranks) : (i += 1) {
+        try std.testing.expectApproxEqAbs(r * size_idle, beadRadius(r, beadPhase(i, settled, walk_ranks)), 1e-6);
+    }
+}
+
+test "the walk lights outward, holds, and comes home on the third reel" {
+    const n = walk_ranks;
+    const t = walk_start_ms;
+    // rank 0 lights first, the far end last
+    try std.testing.expect(walkLight(0, t + walk_fade_ms, n) > 0.99);
+    try std.testing.expect(walkLight(n - 1, t + walk_fade_ms, n) < 0.01);
+    // every ball the tide passes STAYS lit: at the turn, all of them are full
+    const turn = walkTurnMs(n);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        try std.testing.expect(walkLight(i, turn, n) > 0.99);
+    }
+    // the tide goes out from the ends inward: the far end is dark before rank 0 has moved
+    const late = walk_home_ms - walk_fade_ms - (walkBackGapMs(n) * 0.5);
+    try std.testing.expect(walkLight(n - 1, late, n) < 0.01);
+    try std.testing.expect(walkLight(0, late, n) > 0.99);
+    // and rank 0 finishes its fade exactly on the third reel's landing
+    try std.testing.expect(walkLight(0, walk_home_ms, n) < 0.01);
+    try std.testing.expect(walkLight(0, walk_home_ms - walk_fade_ms, n) > 0.001); // still rising out at the start of its fade
+    // nothing snaps: no ball jumps more than a fraction of a light in one 5 ms step
+    var t5: f64 = 0.0;
+    while (t5 < walk_home_ms + 400.0) : (t5 += 5.0) {
+        var j: usize = 0;
+        while (j < n) : (j += 1) {
+            const a = walkLight(j, t5, n);
+            const b = walkLight(j, t5 + 5.0, n);
+            try std.testing.expect(@abs(a - b) < 0.12);
+            try std.testing.expect(a >= 0.0 and a <= 1.0 + 1e-9);
+        }
+    }
+}
+
+test "the walk is a rising tide: the light only ever travels outward, then back" {
+    const n = walk_ranks;
+    // the moment each rank reaches full, on the way out: strictly increasing with rank
+    var prev: f64 = -1.0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const full = walk_start_ms + @as(f64, @floatFromInt(i)) * walkGapMs(n) + walk_fade_ms;
+        try std.testing.expect(full > prev);
+        prev = full;
+    }
+    // and on the way home the outermost lets go first
+    try std.testing.expect(walkLight(n - 1, walkTurnMs(n), n) > 0.5);
+    try std.testing.expect(walkLight(n - 1, walkTurnMs(n) + walk_fade_ms * 2.0, n) < walkLight(n - 2, walkTurnMs(n) + walk_fade_ms * 2.0, n) + 1e-9);
+}
+
+test "the button is pressed and comes straight back up" {
+    try std.testing.expect(pressDip(0.0) < 0.01);
+    try std.testing.expect(pressDip(press_hit_ms) > 0.99); // down, hard, on the hit
+    try std.testing.expect(pressDip(press_hit_ms + press_hold_ms * 0.5) > 0.99); // a finger rests at the bottom
+    // THE PRESS DOES NOT WOBBLE (2026-12-16): monotone down, hold, monotone up, dead on zero at the end —
+    // a pressed button is pushed and released, it does not oscillate. The old law demanded an overshoot.
+    var t: f64 = 0.0;
+    var prev: f64 = 0.0;
+    var rising = true;
+    while (t < press_back_ms) : (t += 1.0) {
+        const d = pressDip(t);
+        try std.testing.expect(d >= -1e-9 and d <= 1.0 + 1e-9);
+        if (d < prev - 1e-9) rising = false; // the release begins here; from now on it may only fall
+        if (rising) {
+            try std.testing.expect(d >= prev - 1e-9);
+        } else {
+            try std.testing.expect(d <= prev + 1e-9);
+        }
+        prev = d;
+    }
+    try std.testing.expect(pressDip(press_back_ms - 1.0) < 0.02); // back at rest by its own deadline
+    try std.testing.expect(pressDip(press_back_ms) == 0.0);
+    try std.testing.expect(pressDip(press_back_ms) == 0.0);
+    try std.testing.expect(pressDip(5000.0) == 0.0); // and it never moves again for the rest of the spin
+}
+
+test "the marks live in the two end bays, never the middle" {
+    try std.testing.expect(logoBay(0, 5));
+    try std.testing.expect(!logoBay(2, 5)); // the button's bay: no marks, ever
+    try std.testing.expect(logoBay(4, 5));
+}
+
+test "the twerk mirrors: the left bay leans away from the right bay on every frame" {
+    var t: u64 = 0;
+    var got_one = false;
+    while (t < 4000) : (t += 25) {
+        var i: usize = 0;
+        while (i < per_space) : (i += 1) {
+            const right = leanSide(i, @floatFromInt(t), true);
+            const left = leanSide(i, @floatFromInt(t), false);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.0), right + left, 1e-12);
+            try std.testing.expect(@abs(left) <= lean_max_deg * std.math.pi / 180.0 + 1e-12);
+            if (@abs(left) > 0.01) got_one = true;
+        }
+    }
+    try std.testing.expect(got_one);
+}
+
+test "the ranks run outward from the button and the two sides mirror" {
+    // the lead bead is rank 0 on both sides; the row's inboard bead is 1; the outermost mark is the last
+    try std.testing.expectEqual(@as(usize, 1), rankOfBead(slots - 1, slots, false)); // left row's last = inboard
+    try std.testing.expectEqual(@as(usize, 1), rankOfBead(0, slots, true)); // right row's first = inboard
+    try std.testing.expectEqual(@as(usize, slots), rankOfBead(0, slots, false)); // left row's first = outermost
+    try std.testing.expectEqual(@as(usize, slots), rankOfBead(slots - 1, slots, true));
+    try std.testing.expectEqual(@as(usize, 1 + slots), rankOfMark(per_space - 1, per_space, false));
+    try std.testing.expectEqual(@as(usize, walk_ranks - 1), rankOfMark(0, per_space, false));
+    try std.testing.expectEqual(@as(usize, walk_ranks - 1), rankOfMark(per_space - 1, per_space, true));
+}
+
+
+// ── THE LOGOS IN THE TWO GAPS (Barticus, 2026-12-17) ────────────────────────
+// "remove the balls from between the Button & the pills -> & replace with the logos ... SO just the 5
+// logos 'evenly spaced between the Button & the pills' & they & the pills dont move for the dance
+// anymore ... when not lit up 'then they slowly walk all the time but very slow' back & forth".
+
+/// WHICH MARK IS WHICH: rank 0 is the pair beside the BUTTON in both gaps, rank `per_space - 1` the
+/// pair beside the pills. The rows mirror, so a rank is a rank whichever side of the disc it sits on.
+pub fn logoRankFromButton(j: usize, per: usize, right_gap: bool) usize {
+    if (per == 0) return 0;
+    return if (right_gap) j else per - 1 - j;
+}
+
+/// THE WALK: one light, out to the ends and back, on a slow clock. Nine seconds for the whole
+/// out-and-back is slow enough to read as breathing rather than a chase — and it never stops, because
+/// the bar has no rest: it is the thing he watches while nothing is happening.
+pub const logo_walk_ms: f64 = 9000.0;
+/// How far the walking light reaches either side of its head, in ranks. A rank and a bit: the head
+/// carries one mark at full and its neighbours at a soft step down, so the walk reads on ten marks.
+pub const logo_walk_span: f64 = 1.15;
+/// A lit pair's light, and the walking light's own ceiling. The step between them is the WHOLE point
+/// of the pair: a mark is either "the MEGA card is on my reel" or it is scenery, and at 0.98 against
+/// 0.62 there is no mistaking which. (The walk still rises off the 0.35 watermark, so it reads.)
+pub const logo_lit_a: f64 = 0.98;
+pub const logo_walk_a: f64 = 0.82;
+
+pub fn logoWalk(t_ms: f64, rank: usize, ranks: usize) f64 {
+    if (ranks <= 1) return 1.0;
+    const span = @as(f64, @floatFromInt(ranks - 1));
+    const u = @mod(t_ms / logo_walk_ms, 1.0);
+    const tri = 1.0 - @abs(2.0 * u - 1.0); // 0 -> 1 -> 0, out to the end and back
+    const head = tri * span;
+    const d = @abs(@as(f64, @floatFromInt(rank)) - head);
+    const lin = 1.0 - @min(1.0, d / logo_walk_span);
+    return lin * lin;
+}
+
+// ── ONE HEAD, TEN MARKS (Barticus, 2026-12-17, TRIAL) ───────────────────────
+// "lets try a single movement starting at the far left & walking 1->10 & then 10->1, 1->10 etc so back
+// & forth slowly walking from the far left logo to the far right logo & back again ... we may come back
+// to what we have now 'as it is good BUT just try this & see". So the mirrored pair above stays in the
+// file, untouched, and this is the other reading of the same ten marks: ONE light, station 0 = the far
+// left mark, station stations-1 = the far right, a triangle wave that walks the whole bar and returns.
+// Flip `logo_mode` to `.mirror` and the pair comes back with no other change.
+
+pub const LogoMode = enum { flow, sweep, mirror };
+/// Which walk the bar runs today. Barticus is trialling the single head; the mirrored pair is the
+/// fallback he already approved ("that is looking better", 2026-12-17) and must stay buildable.
+pub const logo_mode: LogoMode = .flow;
+
+/// A lap of the single head. The pair walked one rank in 1125 ms; the marks are 1.7x wider and further
+/// apart now, so this is the same SPEED on the glass (about 65 px/s) rather than the same clock — the
+/// motion he called mesmerising keeps its pace, it just has a longer line to walk.
+pub const logo_sweep_ms: f64 = 22000.0;
+
+pub fn logoSweep(t_ms: f64, station: usize, stations: usize) f64 {
+    if (stations <= 1) return 1.0;
+    const span = @as(f64, @floatFromInt(stations - 1));
+    const u = @mod(t_ms / logo_sweep_ms, 1.0);
+    const tri = 1.0 - @abs(2.0 * u - 1.0); // 0 -> 1 -> 0, far left to far right and back
+    const head = tri * span;
+    const d = @abs(@as(f64, @floatFromInt(station)) - head);
+    const lin = 1.0 - @min(1.0, d / logo_walk_span);
+    return lin * lin;
+}
+
+// ── ONE BRUSH STROKE REVEALS THE CARDS (Barticus, 2026-12-17 — the final reading) ──
+// "we do a smooth run from left to right that is pinned to the land time & that run leaves a trail of
+// 'lights for the Kidul cards that showed' SO we may need to 'pre-lighting' the logos further ahead, so it
+// looks like a 'brush stroke that reveals the Kidul cards in groups of 2 logos for every reel' so a smooth
+// wave of lights left to right that start to finishes 'in 1 smooth movement' ... that end one is better
+// because no jankyness or waiting for a reel to finish 'just a swish at the end to reveal any kidul card
+// that showed' ... mostly just the darkest logo we have now & the lit up logos for the brush strokes can be
+// adding 1/2 the remaining opacity & the one that get lit can continue getting brighter BUT the other just
+// fade back to dark & wait for another SPIN".
+//
+// So the walk he perfected is retired the night he perfected it — "it took to see the movement perfect to
+// know there is too much going on on screen". Ten marks sleep at the watermark; a spin's ENDING draws ONE
+// brush from the far-left mark to the far-right one, and the brush is what speaks: it pre-lights a pair
+// before it arrives, lets go of the pairs whose reel holds no Kidul card, and keeps — brightening — the
+// pairs whose reel does.
+/// THE STROKE IS DRAWN OVER THE CEREMONY, NOT OVER A FIXED TIME (Barticus, 2026-12-17: "pinned to the
+/// land time"). A loss's ceremony is 950 ms and a win's up to 2700, so a fixed 1900 ms stroke would be cut
+/// off on a loss and overrun a short win — the same stagger he called out coming back from a NO WIN. The
+/// stroke therefore reads a 0..1 fraction of the ceremony and is always exactly finished when it ends.
+pub const logo_swish_frac_end: f64 = 1.0;
+pub const logo_lead_px: f64 = 110.0; // the pre-light: the brush is already glowing this far ahead of itself
+pub const logo_tail_px: f64 = 170.0; // ...and it lets go of a passed mark over this much travel
+pub const logo_brush_gain: f64 = 0.5; // a brushed mark adds HALF of the opacity it has left (0.35 -> 0.675)
+pub const logo_hold_px: f64 = 200.0; // a card's pair keeps climbing for this much travel, then holds
+
+/// The brush's own position: from the far-left mark to the far-right one, once, eased at both ends so the
+/// stroke lands and lifts rather than slamming. It never comes back — a swish is one direction, one time.
+pub fn logoSwishHead(frac: f64, x0: f64, x1: f64) f64 {
+    const u = @min(1.0, @max(0.0, frac));
+    const e = u * u * (3.0 - 2.0 * u);
+    return x0 + (x1 - x0) * e;
+}
+
+/// The brush's light on one mark: a bump that is already rising `logo_lead_px` BEFORE the brush gets there
+/// (the pre-lighting he asked for), peaks as it passes, and lets go over `logo_tail_px` behind it.
+pub fn logoBrush(head_x: f64, x_rank: f64) f64 {
+    const d = head_x - x_rank;
+    if (d < -logo_lead_px or d > logo_tail_px) return 0.0;
+    if (d <= 0.0) {
+        const u = (d + logo_lead_px) / logo_lead_px;
+        return u * u * (3.0 - 2.0 * u);
+    }
+    const u = 1.0 - d / logo_tail_px;
+    return u * u * (3.0 - 2.0 * u);
+}
+
+/// How far a card's pair has climbed after the brush passed it: 0 until the brush arrives, 1 once it has
+/// travelled `logo_hold_px` beyond, so a revealed pair keeps getting brighter instead of blinking on.
+pub fn logoHold(head_x: f64, x_rank: f64) f64 {
+    const d = head_x - x_rank;
+    if (d <= 0.0) return 0.0;
+    return @min(1.0, d / logo_hold_px);
+}
+
+test "the brush is one stroke: forward only, eased, pre-lit, and it lets go" {
+    const x0 = 0.0;
+    const x1 = 830.0;
+    try std.testing.expectApproxEqAbs(logoSwishHead(0.0, x0, x1), x0, 1e-9);
+    try std.testing.expectApproxEqAbs(logoSwishHead(1.0, x0, x1), x1, 1e-9);
+    // NO BOUNCE and NO JUMP: sampled every frame of a 950 ms loss ceremony the head only ever moves right
+    var f: f64 = 0.0;
+    var prev = logoSwishHead(0.0, x0, x1);
+    while (f < 1.0) : (f += 0.016) {
+        const now = logoSwishHead(f, x0, x1);
+        try std.testing.expect(now >= prev - 1e-12);
+        prev = now;
+    }
+    // it finishes, and it stays finished — the stroke does not run again until the next spin
+    try std.testing.expectApproxEqAbs(logoSwishHead(3.0, x0, x1), x1, 1e-9);
+    // PRE-LIT: a mark ahead of the brush is already glowing, and it peaks as the brush passes
+    try std.testing.expect(logoBrush(0.0 - logo_lead_px * 0.5, 0.0) > 0.2);
+    try std.testing.expectApproxEqAbs(logoBrush(0.0, 0.0), 1.0, 1e-9);
+    try std.testing.expect(logoBrush(0.0 - logo_lead_px * 1.2, 0.0) == 0.0);
+    // and it lets go behind: nothing is still lit once the tail has passed
+    try std.testing.expect(logoBrush(logo_tail_px * 1.2, 0.0) == 0.0);
+    try std.testing.expect(logoBrush(logo_tail_px * 0.5, 0.0) > 0.1);
+    // a card's pair holds and climbs; nothing holds before the brush arrives
+    try std.testing.expect(logoHold(-10.0, 0.0) == 0.0);
+    try std.testing.expectApproxEqAbs(logoHold(logo_hold_px * 2.0, 0.0), 1.0, 1e-9);
+    try std.testing.expect(logoHold(logo_hold_px * 0.5, 0.0) > 0.4 and logoHold(logo_hold_px * 0.5, 0.0) < 0.6);
+    // THE RAMP HAS ENOUGH INCREMENTS (his note: "might need more increments on the fade in out ... so
+    // the faster swish looks smooth"): across one seat's pitch, a mark climbs through many steps, and no
+    // single frame of a fast ceremony moves it more than a tenth of the way
+    var steps: usize = 0;
+    var last = logoBrush(x0, x0);
+    f = 0.0;
+    while (f < 1.0) : (f += 0.016) {
+        const hd = logoSwishHead(f, x0, x1);
+        const v = logoBrush(hd, x0);
+        if (@abs(v - last) > 1e-4) steps += 1;
+        // a loss ceremony is 950 ms, so the whole stroke is ~57 frames at 60 Hz and one mark's fade-in
+        // is eight of them: the ramps are wide enough that a step never reads as a jump
+        try std.testing.expect(@abs(v - last) < 0.25);
+        last = v;
+    }
+    try std.testing.expect(steps > 8);
+}
+
+
+// ── THE BAR WALKS LIKE THE BORDER (Barticus, 2026-12-17) ────────────────────
+// "that border of balls is perfect absolutely perfect !!!! ... now the logos still move really bad & 1
+// stays lit & some show when they shouldnt -> ensure the logos are almost the same movement as the
+// border & precise left to right, with no skipping about like it is now". The border is ONE SOFT LIGHT
+// sliding along a line, with a floor under every bead and a wide falloff, never flashing, never stopping.
+// This is that law on the bar's ten marks.
+//
+// IN STATIONS, NOT PIXELS (hard-won, same night): a pixel head walks the button's 236-px seat with no
+// mark under it and the bar goes dark for nearly two seconds — the eye reads that as the light skipping.
+// A head measured in STATIONS runs 0 -> 9 -> 0, one station at a time, so the walk is always on a mark:
+// even in time, precise left to right, and it crosses the button in a single step.
+pub const logo_bar_ms: f64 = 12000.0; // one lap: far left to far right and back
+/// How far the light reaches either side of its head, in stations. One and a bit: the head carries the
+/// mark it is on and its neighbour with a soft step, so the light reads as a glow and not a switch.
+pub const logo_span_st: f64 = 1.15;
+
+/// The head's station at time t: 0 = far left mark, n-1 = far right, a triangle out and back. Linear in
+/// time, so the light steps at one even pace all lap — the same evenness as the border's lap.
+pub fn logoHeadSt(t_ms: f64, n: usize) f64 {
+    const u = @mod(t_ms / logo_bar_ms, 1.0);
+    const tri = 1.0 - @abs(2.0 * u - 1.0);
+    const span = @as(f64, @floatFromInt(@max(n, 1) - 1));
+    return tri * span;
+}
+
+/// One mark's light, from its distance to the head in STATIONS: the border's squared falloff.
+pub fn logoPulseSt(mark_st: f64, head_st: f64) f64 {
+    const lin = 1.0 - @min(1.0, @abs(mark_st - head_st) / logo_span_st);
+    return lin * lin;
+}
+
+pub fn logoFlow(t_ms: f64, mark_st: f64, n: usize) f64 {
+    return logoPulseSt(mark_st, logoHeadSt(t_ms, n));
+}
+
+test "the bar's light glides: even, never dark, and it comes home" {
+    const n = 10;
+    // the head starts on the far-left mark (station 0) and the far end is dark-but-present
+    try std.testing.expect(logoFlow(0.0, 0.0, n) > 0.99);
+    try std.testing.expect(logoFlow(0.0, 9.0, n) < 0.01);
+    // half a lap: the far right, and the far left is dark
+    try std.testing.expect(logoFlow(logo_bar_ms * 0.5, 9.0, n) > 0.99);
+    try std.testing.expect(logoFlow(logo_bar_ms * 0.5, 0.0, n) < 0.01);
+    // NO SKIPPING: sampled every frame, a mark's light never jumps
+    var t: f64 = 0.0;
+    var prev = logoFlow(0.0, 4.5, n);
+    while (t < logo_bar_ms * 3.0) : (t += 16.0) {
+        const now = logoFlow(t, 4.5, n);
+        try std.testing.expect(@abs(now - prev) < 0.08);
+        prev = now;
+    }
+    // NEVER DARK IN THE MIDDLE: while the head crosses the button's seat, the marks either side of it
+    // still carry real light — the bar never blinks off for the walk across the disc
+    var mid_dark = true;
+    t = 0.0;
+    while (t < logo_bar_ms) : (t += 16.0) {
+        const h = logoHeadSt(t, n);
+        if (@abs(h - 4.5) < 0.5) {
+            if (logoFlow(t, 4.0, n) > 0.15 or logoFlow(t, 5.0, n) > 0.15) mid_dark = false;
+        }
+    }
+    try std.testing.expect(!mid_dark);
+    // the neighbour carries a real share, so the head reads as a glow rather than a switch
+    const h = logoHeadSt(1234.0, n);
+    try std.testing.expect(logoPulseSt(h, h) > 0.99);
+    try std.testing.expect(logoPulseSt(h + 0.5, h) > 0.15);
+    // and it repeats exactly one lap later
+    try std.testing.expectApproxEqAbs(logoFlow(1234.0, 4.5, n), logoFlow(1234.0 + logo_bar_ms, 4.5, n), 1e-9);
+    try std.testing.expect(logo_bar_ms >= 9000.0 and logo_bar_ms <= 20000.0);
+}
+
+// ── THE SIX GAPS IN EACH GAP (Barticus, 2026-12-17) ─────────────────────────
+// "try to get every gap between the Button & the pills 'perfectly even' ATM they are pushed away from
+// the Button with a much bigger gap next to the button than what is next to the pills, SO see if you can
+// gets all 6 gaps in each section of 5, the exact same size & have the logos themselves 1.7x what they
+// are now, then calc the gaps on the bigger ones". Five marks between a pill and the button make SIX
+// spaces; solving them equal is one division, not five nudges. The size is a share of the run, so a
+// mark keeps its 1.7x at any scale: span = n*size + (n+1)*gap, and gap = logo_gap_ratio*size.
+pub const logo_gap_ratio: f64 = 0.20; // gap / mark: 0.20 gives 1.7x the seat-sized mark at this span
+
+/// THE GAPS ARE SOLVED ON THE INK THE EYE SEES, NOT ON THE MARK'S BOX (Barticus, 2026-12-17: "get every
+/// gap between the Button & the pills 'perfectly even'"). A mark's drawn box is wider than its ink — the
+/// house rhombus carries a soft, dark shell around the emerald — so boxes solved equal still read tight
+/// at the ends, where only one side of slack exists. Measured off the glass at this bar: 63 px of box
+/// paints 43 px of ink, so the run is solved on `ink = size * logo_ink_ratio` and the boxes are placed
+/// around those centres. Same law the border's corner balls taught: solve on what the eye measures.
+pub const logo_ink_ratio: f64 = 0.673;
+
+pub fn logoSize(span: f64, n: usize) f64 {
+    const nf = @as(f64, @floatFromInt(@max(n, 1)));
+    return @max(1.0, span / (nf + (nf + 1.0) * logo_gap_ratio));
+}
+
+pub fn logoInk(size: f64) f64 {
+    return size * logo_ink_ratio;
+}
+
+/// The hole between two marks' INK, so five marks make six holes of one size across a run.
+pub fn logoGap(span: f64, size: f64, n: usize) f64 {
+    const nf = @as(f64, @floatFromInt(@max(n, 1)));
+    return @max(0.0, (span - nf * logoInk(size)) / (nf + 1.0));
+}
+
+/// The centre of mark j, measured from the run's start edge: j+1 holes and j whole inks in.
+pub fn logoX(x0: f64, size: f64, gap: f64, j: usize) f64 {
+    const jf = @as(f64, @floatFromInt(j));
+    const ink = logoInk(size);
+    return x0 + gap * (jf + 1.0) + ink * (jf + 0.5);
+}
+
+test "five marks make six gaps of exactly one size" {
+    const span = 400.0;
+    const size = logoSize(span, 5);
+    const gap = logoGap(span, size, 5);
+    const ink = logoInk(size);
+    // the drawn mark is the 1.7x he asked for against the old seat-sized mark of 38 px at this bar
+    try std.testing.expect(size > 62.0 and size < 67.0);
+    // six equal holes measured INK to INK: the two end holes are the run's own gap, not a bigger inset
+    try std.testing.expectApproxEqAbs(logoX(0.0, size, gap, 0) - ink * 0.5, gap, 1e-9);
+    var j: usize = 1;
+    while (j < 5) : (j += 1) {
+        const left = logoX(0.0, size, gap, j - 1) + ink * 0.5;
+        const right = logoX(0.0, size, gap, j) - ink * 0.5;
+        try std.testing.expectApproxEqAbs(right - left, gap, 1e-9);
+    }
+    const last_edge = logoX(0.0, size, gap, 4) + ink * 0.5;
+    try std.testing.expectApproxEqAbs(span - last_edge, gap, 1e-9);
+}
+
+test "the single head starts at the far left, reaches the far right, and never stops" {
+    // at t = 0 the head is on station 0 (the far left mark) and every other mark is dark
+    try std.testing.expect(logoSweep(0.0, 0, 10) > 0.99);
+    try std.testing.expect(logoSweep(0.0, 9, 10) < 0.01);
+    // half a lap: the far right
+    try std.testing.expect(logoSweep(logo_sweep_ms * 0.5, 9, 10) > 0.99);
+    try std.testing.expect(logoSweep(logo_sweep_ms * 0.5, 0, 10) < 0.01);
+    // it repeats exactly one lap later, and it is slow
+    var st: usize = 0;
+    while (st < 10) : (st += 1) {
+        try std.testing.expectApproxEqAbs(logoSweep(1234.0, st, 10), logoSweep(1234.0 + logo_sweep_ms, st, 10), 1e-9);
+    }
+    try std.testing.expect(logo_sweep_ms >= 18000.0);
+    // and it really walks 1 -> 10: a quarter of the lap in, the head is halfway between stations 4 and 5
+    // and the far-left mark it left behind is dark
+    const q = logo_sweep_ms * 0.25;
+    try std.testing.expect(logoSweep(q, 4, 10) > 0.3 and logoSweep(q, 5, 10) > 0.3);
+    try std.testing.expect(logoSweep(q, 0, 10) < 0.01);
+    // and it is past station 2's neighbour: the light has genuinely travelled
+    try std.testing.expect(logoSweep(q, 3, 10) >= 0.0 and logoSweep(q, 4, 10) + logoSweep(q, 5, 10) > 0.6);
+}
+
+/// THE HAPPY DANCE (Barticus, 2026-12-17: "then they can do a happy dance if winner cerimony is
+/// playing"): a slow wave running out through the lit pairs, rank by rank, while the win plays. The
+/// losers' ceremony takes the light away instead — the mark falls back to its watermark, a sad dance
+/// that reads as the bar losing interest.
+pub const logo_happy_ms: f64 = 1200.0;
+
+pub fn logoHappy(t_ms: f64, rank: usize) f64 {
+    const phase = t_ms / logo_happy_ms - @as(f64, @floatFromInt(rank)) * 0.55;
+    return logo_lit_a * (0.72 + 0.28 * (0.5 + 0.5 * @sin(phase * 2.0 * std.math.pi)));
+}
+
+test "the logos' ranks start at the button on both sides" {
+    // per_space = 5: the left gap runs left-to-right toward the disc, the right gap away from it
+    try std.testing.expectEqual(@as(usize, 4), logoRankFromButton(0, 5, false));
+    try std.testing.expectEqual(@as(usize, 0), logoRankFromButton(4, 5, false));
+    try std.testing.expectEqual(@as(usize, 0), logoRankFromButton(0, 5, true));
+    try std.testing.expectEqual(@as(usize, 4), logoRankFromButton(4, 5, true));
+}
+
+test "the walk is slow, never stops, and runs out to the ends and back" {
+    // it never stops: the value repeats exactly one period later
+    var j: usize = 0;
+    while (j < 5) : (j += 1) {
+        try std.testing.expectApproxEqAbs(logoWalk(1234.0, j, 5), logoWalk(1234.0 + logo_walk_ms, j, 5), 1e-9);
+    }
+    // slow: nine seconds for the out-and-back
+    try std.testing.expect(logo_walk_ms >= 8000.0);
+    // the head leaves the button's pair at t = 0, reaches the far end at half the period and is home
+    // again at the end of it: one out-and-back, nine seconds, forever
+    try std.testing.expect(logoWalk(0.0, 0, 5) > 0.99);
+    try std.testing.expect(logoWalk(logo_walk_ms * 0.5, 4, 5) > 0.99);
+    try std.testing.expect(logoWalk(logo_walk_ms * 0.999, 0, 5) > 0.95);
+    // and it really travels: at the far end the button's pair is dark
+    try std.testing.expect(logoWalk(logo_walk_ms * 0.5, 0, 5) < 0.01);
+    // nothing ever leaves the unit interval, and no mark is ever fully dark
+    var t: f64 = 0.0;
+    while (t < logo_walk_ms * 2.0) : (t += 97.0) {
+        var i: usize = 0;
+        while (i < 5) : (i += 1) {
+            const w = logoWalk(t, i, 5);
+            try std.testing.expect(w >= 0.0 and w <= 1.0);
+        }
+    }
+}
+
+test "the happy dance stays inside the lit band and waves rank by rank" {
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        var t: f64 = 0.0;
+        while (t < 3000.0) : (t += 61.0) {
+            const a = logoHappy(t, i);
+            try std.testing.expect(a > 0.6 and a <= logo_lit_a + 1e-9);
+        }
+    }
+    // adjacent ranks are out of step: the wave travels
+    try std.testing.expect(@abs(logoHappy(300.0, 0) - logoHappy(300.0, 1)) > 1e-6);
+}

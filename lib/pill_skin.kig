@@ -1,0 +1,1106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! THE PILL PACKETS — one palette for every pills bar in the house.
+//!
+//! Law: docs/law/theme-linkage.md (CUT 2026-12-08, Barticus present).
+//! FOUR INKS: RECUT 2026-12-08 (second ruling, same session).
+//!
+//! Barticus, on the first four-ink boot: "the unfocused text is not good ...
+//! copying the goldish/brown 'sandy' colour we have used since the start looks
+//! WAY better as the unfocused text ... keeping the text colours separate with an
+//! 'unfocused & focused text' actually makes the colours of the borders pop more
+//! and not look too overpowering".
+//!
+//! So the chrome owns FOUR numbers, not two, and a bar reads them as TWO PAIRS:
+//!
+//!   BORDERS   unfocused_color  the bar's own frame, and idle chrome — SOLID
+//!             focused_color    the focused pill's one hairline — SOLID
+//!   TYPE      unfocused_text   every pill's idle word — sandy, house-warm
+//!             focused_text     the focused pill's word — soft white
+//!
+//! NO GRADIENT ON A BORDER. His words: "no gradient on the emerald green for the
+//! borders, just the darker 'unfocused color' for the borders of the Bars ... you
+//! can add a gradient to the focused pill if you like BUT the border should be a
+//! solid color". So the bar's frame and the focused pill's hairline are FLAT, and
+//! the only ramp left is the focused pill's own CANDY fill — dark to medium, under
+//! the one hairline that says which pill has the focus.
+//!
+//! A PACKET CHOOSES SHAPE AND WEIGHT, NEVER A HUE. `.five` keeps its per-pill
+//! tone fill; `.house` is one translucent black per pill with a single moving
+//! hairline. Both read the SAME four inks.
+//!
+//! THE LOGOS DO NOT READ THIS FILE. Our signatures wear `core/house_gradient.zig`
+//! (the logo ramp), which is permanent and separate — theme-linkage.md §5.
+//!
+//! THE FOUR COME FROM A LATER SETTINGS APP. This reader is the file-side contract
+//! it will write to: `unfocused_color`, `focused_color`, `unfocused_text`,
+//! `focused_text` (the old `border` / `border_focused` keys still read, because
+//! themes in the field carry them).
+const std = @import("std");
+const c = @import("dm").c;
+
+/// Byte-identical copies of this module live in kidul-browser and kmedia.
+/// A copy is legal only while it carries this pin and the same bytes.
+pub const PACKET_PIN = "theme-linkage-20261221-sandy-borders-green-glass";
+
+/// THE TWO SKINS, NAMED FOR THEIR PACK STRING. `five` is the per-slot palette that
+/// came first; `house` is the packet on the glass. THE WORD "HACKER" IS GONE FROM
+/// THIS HOUSE (Barticus 2026-12-09: "in our 'hacker theme' we should call it
+/// 'houseTheme' as the word hacker might scare Granny … so change the name before
+/// Granny sees any of it to house theme"). It never named a behaviour — the packet
+/// is the house's own outline-and-one-lit-word, in the house's own colours — and a
+/// theme name a grandmother flinches at is a name that failed its only job.
+pub const Skin = enum { five, house };
+
+/// THE PACKET ON THE GLASS TODAY. His word: "we should do this for all pills".
+pub const NOW: Skin = .house;
+
+/// The house packet's fill: ONE slightly transparent black behind every pill
+/// (and inside the bar), so the wallpaper/allocation shows through and the
+/// hairlines are what the eye reads.
+pub const HOUSE_FILL_ALPHA: f64 = 0.62;
+
+/// THE HOUSE GLOW — ONLY THIS PACKET HAS IT (Barticus 2026-12-09): "because we have
+/// only color the borders, we should use the same color 'house-emerald' & whatever
+/// the set house color gets changed to by the user … have that same color glow
+/// around the edges on all focused pills 'like we do for the cells' but only on
+/// this theme as its an attempt to Grannyize … so ALL the other themes dont need
+/// it, but this house theme has a glow of the same color around ONLY the focused
+/// pills on each bar".
+///
+/// It is the SAME INK AS THE HAIRLINE, never a second token: one lit edge with a
+/// halo of its own light. `five` answers no glow, because that packet already
+/// fills its pills and a halo under a filled pill is a second, softer border.
+/// THE HALO'S LADDER — and it has to be READ, not merely drawn. The first cut
+/// (.16/.09/.045) was painted on every surface and Barticus still reported "I
+/// didn't see ANY glow around the focused pills": at 16% over a #0a0a0b bed the
+/// emerald is a two-value tint, which the eye files as "the bed is slightly not
+/// black". A halo is a claim that the pill is LIT, so the near step carries the
+/// reading and the far steps only soften its edge: 0.34 / 0.20 / 0.10.
+pub const GLOW_STEPS: [3]struct { out: f64, w: f64, a: f64 } = .{
+    .{ .out = 2.0, .w = 2.5, .a = 0.34 },
+    .{ .out = 5.0, .w = 3.5, .a = 0.20 },
+    .{ .out = 9.0, .w = 5.0, .a = 0.10 },
+};
+
+/// The focused hairline weight — "1-2px whisper thin". There is no idle weight
+/// any more: an unfocused pill paints NO stroke (theme-linkage.md §4).
+pub const HOUSE_FOCUS_W: f64 = 1.6;
+
+/// The bar's own frame weight — the solid unfocused colour.
+pub const BAR_FRAME_W: f64 = 1.5;
+
+/// The focused pill's CANDY: how far out of the unfocused colour the gradient's
+/// two stops sit (0 = unfocused, 1 = focused) and how loud it is. "slight gradient
+/// of dark/medium emerald greens" — it must read as a warm fill under the
+/// hairline, never as a lit second pill.
+pub const CANDY_TOP: f64 = 0.22;
+pub const CANDY_BOTTOM: f64 = 0.62;
+pub const CANDY_ALPHA: f64 = 0.42;
+
+/// A flat wash for a surface that wants the focused colour's presence without a
+/// ramp (the focused end-pill of a hybrid bar).
+pub const CANDY_FLAT_ALPHA: f64 = 0.30;
+
+/// TRANSPARENCY — his word, 2026-12-08: "transparent for us for now & an option
+/// to make all transparent". The theme key `transparent` takes `off`, `bars` or
+/// `all`:
+///   off   — every fill paints as it always has
+///   bars  — THE HOUSE DEFAULT NOW: the bar's own bed and the pills' fills go to
+///           zero, so the wallpaper reads straight through and only the frames,
+///           the hairline and the words survive
+///   all   — `bars` AND the flat plates (the library slab, the browser's card,
+///           the tray's ground) go to zero as well
+/// A frame is never touched: transparency hides FILL, never chrome. The paired
+/// key names are `transparent` and `transparent_all` (the settings app writes
+/// the first; the second is the shortcut his sentence asked for).
+pub const Transparent = enum {
+    off,
+    bars,
+    all,
+
+    pub fn fillsGone(self: Transparent) bool {
+        return self != .off;
+    }
+    pub fn platesGone(self: Transparent) bool {
+        return self == .all;
+    }
+};
+
+/// What the house ships today: transparent bars, opaque plates, one key away
+/// from everything.
+pub const NOW_TRANSPARENT: Transparent = .bars;
+
+pub const Rgb = struct { r: u8, g: u8, b: u8 };
+
+/// THE FOUR INKS — the whole palette of every bar in the house.
+pub const Inks = struct {
+    /// THE UNFOCUSED COLOUR: bar frames, idle chrome, the small graphics that
+    /// belong to the chrome (the beacon, the moon).
+    idle: Rgb = DEFAULT_BORDER_IDLE,
+    /// THE FOCUSED COLOUR: the focused pill's hairline when no glass is asked for.
+    focus: Rgb = DEFAULT_BORDER_FOCUS,
+    /// THE UNFOCUSED TEXT: every idle word.
+    text_idle: Rgb = DEFAULT_TEXT_IDLE,
+    /// THE FOCUSED TEXT: the focused word.
+    text_focus: Rgb = DEFAULT_TEXT_FOCUS,
+};
+
+pub const Ramp = struct {
+    /// The unfocused colour, exactly (no lift — a border and a 2 px graphic want
+    /// the same ink the person picked).
+    deep: Rgb,
+    /// The middle of the two chrome colours.
+    mid: Rgb,
+    /// The focused colour, exactly.
+    top: Rgb,
+    text_idle: Rgb,
+    text_focus: Rgb,
+
+    pub fn barTop(self: Ramp) Rgb {
+        return mix(self.mid, self.top, BAR_SPREAD);
+    }
+    pub fn barDeep(self: Ramp) Rgb {
+        return mix(self.mid, self.deep, BAR_SPREAD);
+    }
+
+    /// The focused pill's hairline: the focused colour, SOLID.
+    pub fn focusBorder(self: Ramp, alpha: f64) [4]f64 {
+        return toF64(self.top, alpha);
+    }
+    /// The bar's frame: the unfocused colour, SOLID.
+    pub fn barBorder(self: Ramp, alpha: f64) [4]f64 {
+        return toF64(self.deep, alpha);
+    }
+    /// A chrome GRAPHIC (a beacon hairline, the weather moon): the unfocused
+    /// colour exactly. This is the ink Barticus pointed at — "the beacon & moon
+    /// look great in the colour you have them now".
+    pub fn idleInk(self: Ramp, alpha: f64) [4]f64 {
+        return toF64(self.deep, alpha);
+    }
+    /// An object that wants the pair's middle.
+    pub fn midInk(self: Ramp, alpha: f64) [4]f64 {
+        return toF64(self.mid, alpha);
+    }
+    /// Every idle word: THE UNFOCUSED TEXT, at full strength (it is dull by HUE
+    /// now, not by transparency — that is what "sandy vs white" bought us).
+    pub fn idleTypeInk(self: Ramp) [4]f64 {
+        return toF64(self.text_idle, 1.0);
+    }
+    /// A word that has DROPPED (a bar kept on the glass as a position, a peek):
+    /// the same sandy ink, composited quieter. Same ink, never a second grey.
+    pub fn idleTypeDimInk(self: Ramp) [4]f64 {
+        return toF64(self.text_idle, UNFOCUSED_INK_ALPHA);
+    }
+    /// The focused word: soft white.
+    pub fn focusTypeInk(self: Ramp) [4]f64 {
+        return toF64(self.text_focus, 1.0);
+    }
+};
+
+/// How far out from the MIDDLE the `.five` packet's bar stops sit. 0.60 is the
+/// compression he asked for on 2026-12-08 (morning). The `.house` packet does
+/// not ramp a border at all any more — §BORDERS above.
+pub const BAR_SPREAD: f64 = 0.60;
+
+/// A word that dropped keeps the same sandy ink at this alpha, so it cannot take
+/// the eye off the focused word: "maybe add transparency".
+pub const UNFOCUSED_INK_ALPHA: f64 = 0.62;
+
+fn ch(v: u8) f64 {
+    return @as(f64, @floatFromInt(v)) / 255.0;
+}
+
+pub fn toF64(col: Rgb, alpha: f64) [4]f64 {
+    return .{ ch(col.r), ch(col.g), ch(col.b), alpha };
+}
+
+fn mix(a: Rgb, b: Rgb, t: f64) Rgb {
+    const f = struct {
+        fn one(x: u8, y: u8, u: f64) u8 {
+            const xf: f64 = @floatFromInt(x);
+            const yf: f64 = @floatFromInt(y);
+            return @intFromFloat(@round(xf + (yf - xf) * u));
+        }
+    }.one;
+    return .{ .r = f(a.r, b.r, t), .g = f(a.g, b.g, t), .b = f(a.b, b.b, t) };
+}
+
+/// THE DERIVATION — everything the chrome paints comes from here.
+pub fn ramp(set: Inks) Ramp {
+    return .{
+        .deep = set.idle,
+        .mid = mix(set.idle, set.focus, 0.5),
+        .top = set.focus,
+        .text_idle = set.text_idle,
+        .text_focus = set.text_focus,
+    };
+}
+
+fn rgbOf(col: anytype) Rgb {
+    return .{ .r = col.r, .g = col.g, .b = col.b };
+}
+
+/// The same ramp, straight off a Style. `Style` is passed as `anytype` so the
+/// vendored copies in the apps (which do not share the compositor's Style type)
+/// can pass their own struct. A Style that carries the two TEXT inks uses them;
+/// one that does not falls back to the house defaults, never to a second green.
+pub fn styleInks(style_: anytype) Inks {
+    var inx: Inks = .{
+        .idle = rgbOf(style_.color_border),
+        .focus = rgbOf(style_.color_border_focused),
+    };
+    if (@hasField(@TypeOf(style_), "text_unfocused")) inx.text_idle = rgbOf(style_.text_unfocused);
+    if (@hasField(@TypeOf(style_), "text_focused")) inx.text_focus = rgbOf(style_.text_focused);
+    return inx;
+}
+
+pub fn styleRamp(style_: anytype) Ramp {
+    return ramp(styleInks(style_));
+}
+
+// ── FIVE INKS FOR THE FIVE PILLS ───────────────────────────────────────────
+// Barticus 2026-12-08: "some will want your last colour palette, SO 5 colours for
+// the max 5 pills we have". A bar holds at most five pills, so the palette is five
+// inks — one per slot. Slots 3..5 are lifted straight out of ktty's own default
+// palette (src/terminal/color.zig) so the terminal and the chrome share a family;
+// slots 1..2 are the house's two emeralds.
+pub const PILL_COUNT = 5;
+
+pub const PILL_INKS: [PILL_COUNT]Rgb = .{
+    .{ .r = 0x01, .g = 0x73, .b = 0x43 }, // 1  the house focused emerald (one pill = today)
+    .{ .r = 0x02, .g = 0x51, .b = 0x32 }, // 2  the house deep emerald
+    .{ .r = 0x8A, .g = 0xBE, .b = 0xB7 }, // 3  ktty cyan
+    .{ .r = 0xB2, .g = 0x94, .b = 0xBB }, // 4  ktty magenta
+    .{ .r = 0xF0, .g = 0xC6, .b = 0x74 }, // 5  ktty yellow
+};
+
+/// The five slot inks — now simply the pack's pill inks (the ONE truth: preset plus
+/// the `pillN_color` overrides). Read once per process; a theme change lands on the
+/// next app start.
+pub fn pillInks() [PILL_COUNT]Rgb {
+    return pack().pills;
+}
+
+/// The focused pill wears ITS OWN slot ink: `slot` is the pill's position, clamped
+/// to the palette, so five pills read as five inks and a single-pill bar is still
+/// the house emerald. Kept as the name the first cut's callers use; it now answers
+/// the PACK (§THE PILLS PACK), which is the one truth.
+pub fn slotRamp(set: Inks, slot: usize) Ramp {
+    return packRamp(set, slot);
+}
+
+// ── THE PILLS PACK ─────────────────────────────────────────────────────────
+// Barticus, 2026-12-09 (the boot after the five-ink cut):
+//   "ALL should change together with the focused & unfocused colors … the pillsBars
+//    MUST all change together & ATM that will mean that all pills should be the same
+//    color as the pillsBars … we will need a 'pillsPack' … 'houseColorPillsPack' is
+//    just all 1 color BUT there will be all other pills packs [which] contain multiple
+//    colors: 1 color chosen for ALL pillsBars to follow & 5 colors for the pills".
+//   "the pills CAN HAVE a full transparent background BUT the 'PILLSBARS MUST HAVE A
+//    SOLID BACKGROUND' or 93% or more opacity so that whatever is on the pills can be
+//    seen" — and the two backgrounds are knobs ("some people like a white/light
+//    coloured background").
+//
+// ONE pack, EIGHT keys in theme.toml, read from the SAME file by every process:
+//
+//   pillsbar_color     ONE ink for every pills bar: its frame and the focused hairline
+//   pill1..pill5_color one ink per SLOT (the focused pill's hairline + candy)
+//   pillsbar_bg        the bar's own BED            (default #0a0a0b)
+//   pillsbar_bg_alpha  how solid that bed is        (default 0.93 — house depth law)
+//   pills_bg           the pills' own bed           (default: transparent)
+//   pills_bg_alpha     (default 0.0 — a pill is a hole in the bar, not a plate)
+//   pills_fill         the FOCUSED pill's fill shape: `flat` | `slot` | `none`
+//   pills_fill_alpha   the FOCUSED pill's fill weight (house default PILL_FILL_FLAT 0.30)
+//
+// `pills_pack = "house" | "five"` picks a PRESET; any explicit key above overrides.
+// house   = one ink five times: bar and all five pills are the focused colour, and the
+//           focused pill wears a FLAT WASH of that same ink on its inside at
+//           PILL_FILL_FLAT (0.30) — his accidental magic, pinned 2026-12-09: "it has a
+//           very transparent background on the focused pill & it looks damn good … so
+//           we should do that to ALL the focused pills in the houseTheme". The hairline,
+//           the wash and the lit word are the indicator; nothing outside the pill moves.
+// five    = the five house/ktty slot inks (PILL_INKS) with the focused ink on the bar,
+//           and each pill FILLED with its own slot ink, as a CANDY RAMP.
+// THE FILE IS THE SINGLE SOURCE OF TRUTH: no app carries a private palette, and a
+// surface that paints a pill bar without calling this module is a straggler.
+pub const DEFAULT_BAR_BG = Rgb{ .r = 0x0A, .g = 0x0A, .b = 0x0B }; // #0a0a0b — the house black
+pub const DEFAULT_BAR_BG_ALPHA: f64 = 0.93; // a bar you can NOT see through
+pub const DEFAULT_PILL_BG_ALPHA: f64 = 0.0; // a pill you can
+
+/// Five copies of one ink — the house pack's whole palette.
+pub const ONE_INK: [PILL_COUNT]Rgb = .{ DEFAULT_FOCUS, DEFAULT_FOCUS, DEFAULT_FOCUS, DEFAULT_FOCUS, DEFAULT_FOCUS };
+
+pub const Pack = struct {
+    bar: Rgb = DEFAULT_FOCUS,
+    pills: [PILL_COUNT]Rgb = ONE_INK,
+    bar_bg: Rgb = DEFAULT_BAR_BG,
+    bar_bg_alpha: f64 = DEFAULT_BAR_BG_ALPHA,
+    pill_bg: Rgb = DEFAULT_BAR_BG,
+    pill_bg_alpha: f64 = DEFAULT_PILL_BG_ALPHA,
+    /// THE FOCUSED PILL'S OWN FILL. The house pack fills it FLAT at
+    /// PILL_FILL_FLAT (Barticus 2026-12-09, second ruling of the day — see
+    /// PILL_FILL_FLAT): the outline-only pill was the morning's answer and the
+    /// faint wash is the evening's, measured off the one surface that had it.
+    /// A pack that colours its pills (five) keeps the slot-ink CANDY RAMP.
+    pill_fill_alpha: f64 = PILL_FILL_FLAT,
+    /// WHICH SHAPE THAT FILL TAKES: `true` = one flat wash of the focused ink (the
+    /// look he pinned on the browser's search button), `false` = the vertical
+    /// candy ramp the five pack has always used.
+    pill_fill_flat: bool = true,
+    /// THE FOCUSED PILL IS GREEN GLASS (theme-linkage.md §12, 2026-12-21). `true`
+    /// means the focused pill is the kpokes MATERIAL, not a wash: the glass paints
+    /// its own body, tint, rim and band, so the halo, the hairline and the fill
+    /// below are all skipped. It is a material, not an ink — it never takes the
+    /// person's border colour.
+    pill_glass: bool = false,
+    /// HOUSE ONLY: the focused pill wears a halo of its own ink. `five` answers
+    /// false — see GLOW_STEPS.
+    glow: bool = true,
+};
+
+/// The house pack's answer: no fill at all behind a pill. KEPT because a theme in
+/// the field may still ask for it by name (`pills_fill = "none"`), never the default.
+pub const PILL_FILL_NONE: f64 = 0.0;
+
+/// THE HOUSE PACK'S FILL — and it is Barticus's own accident, measured
+/// (2026-12-09): the browser peek's search button had worn a flat wash of the
+/// focused ink since it was ported, and on the boot where every other pill was an
+/// outline he saw the one lit pill with "a very transparent background … it looks
+/// damn good". He guessed 25%; the constant was CANDY_FLAT_ALPHA 0.30, so 0.30 it
+/// stays — no new number invented for a look that already exists on the glass.
+/// THE RULE IS THE SURFACE'S, NOT THE PACK'S: every focused pill wears it, inside
+/// its own hairline only (never a second border), it is the SAME ink the hairline
+/// is about to be stroked with, so it moves with the border colour wherever the
+/// theme goes.
+pub const PILL_FILL_FLAT: f64 = 0.30;
+
+/// The five pack's answer: the slot ink's candy, the same weight the packet has
+/// always used under the hairline.
+pub const PILL_FILL_SLOT: f64 = CANDY_ALPHA;
+
+var cached_pack: ?Pack = null;
+
+/// The pack in force. Read once per process off the SAME file and chain as the four
+/// inks; the bars are built out of `pair()`'s focused colour first, so a theme that
+/// only sets focused_color moves every bar and every pill together.
+pub fn pack() Pack {
+    if (cached_pack) |p| return p;
+    const out = loadPack();
+    cached_pack = out;
+    return out;
+}
+
+pub fn loadPack() Pack {
+    const inx = pair();
+    var out = Pack{ .bar = inx.focus, .pills = ONE_INK };
+    for (&out.pills) |*pl| pl.* = inx.focus;
+    out.bar_bg = DEFAULT_BAR_BG;
+    out.pill_bg = DEFAULT_BAR_BG;
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.span(home_c);
+        var path_buf: [512]u8 = undefined;
+        const p1 = std.fmt.bufPrint(&path_buf, "{s}/.config/kidulwm/theme.toml", .{home}) catch "";
+        if (p1.len > 0 and scanPack(p1, &out)) return out;
+    }
+    _ = scanPack("/etc/kidulwm/theme.toml", &out);
+    return out;
+}
+
+/// Every pills bar's FRAME and focused hairline ink, at an alpha.
+pub fn barInk(alpha: f64) [4]f64 {
+    return toF64(pack().bar, alpha);
+}
+
+/// One pill's SLOT ink, at an alpha.
+pub fn pillInk(slot: usize, alpha: f64) [4]f64 {
+    return toF64(pack().pills[@min(slot, PILL_COUNT - 1)], alpha);
+}
+
+/// The ramp a pills bar paints through: the frame is the pack's BAR INK, the focused
+/// pill is its SLOT ink, and the TEXT pair comes from the four inks untouched. A
+/// one-colour pack makes the two ends equal, which is exactly the house bar.
+pub fn packRamp(set: Inks, slot: usize) Ramp {
+    var s = set;
+    s.idle = pack().bar;
+    s.focus = pack().pills[@min(slot, PILL_COUNT - 1)];
+    return ramp(s);
+}
+
+/// The bar bed's alpha: the key, unless `transparent = all` (the one key that hides
+/// everything). A bar's bed is NEVER zero by default — a pills bar with no bed is a
+/// bar Granny cannot see, which is what the 2026-12-09 boot reported.
+pub fn barBedAlpha() f64 {
+    if (transparency() == .all) return 0.0;
+    return pack().bar_bg_alpha;
+}
+
+/// The pills' own bed alpha — 0 by default, so a pill is a hole in the bar.
+pub fn pillBedAlpha() f64 {
+    if (transparency() == .all) return 0.0;
+    return pack().pill_bg_alpha;
+}
+
+/// THE FOCUSED PILL'S FILL ALPHA. Every pill-filling surface multiplies its wash by
+/// this; a pack that wants coloured pills (`five`) sets `pills_fill_alpha`, a theme
+/// that wants bare outlines sets 0, and `transparent = "all"` still zeroes it.
+pub fn pillFillAlpha() f64 {
+    if (transparency() == .all) return 0.0;
+    return pack().pill_fill_alpha;
+}
+
+/// POUR THE FOCUSED PILL'S FILL INTO THE CURRENT PATH — one call for every painter.
+/// Sets the source (flat wash of `self`'s focused ink, or the candy ramp if the pack
+/// asks for one) and answers whether the caller should now `cairo_fill_preserve`.
+/// THE POINT OF THE FUNCTION IS THAT NO SURFACE DECIDES: the look is the pack's, so a
+/// new pill bar cannot arrive with a fill of its own taste — which is exactly how the
+/// browser's search button kept a wash while five other bars dropped theirs.
+pub fn pillFillInto(cr: *c.cairo_t, self: Ramp, y0: f64, y1: f64) bool {
+    const a = pillFillAlpha();
+    if (a <= 0.0) return false;
+    if (pack().pill_fill_flat) candyFlatInto(cr, self, a) else candySourceInto(cr, self, y0, y1, a);
+    return true;
+}
+
+// ── THE FOCUSED PILL IS GREEN GLASS (LAW: theme-linkage.md §12) ─────────────
+// Barticus, 2026-12-21: the house-wide version of the ruling the browser took the
+// night before — "back to the old faithfull BUT with the new glasslook green
+// pills". The focused pill wears the KPOKES MATERIAL, the same one kidulgames'
+// `kcontrols.glassBody` paints on the corner balls and the browser's GlassPill
+// cites. It is a MATERIAL, not an ink (like the logo ramp, §5): the glass's green
+// is permanent, so a person's border colour can never turn the glass pink.
+//
+// Numbers, from kcontrols.glassBody:
+//   body  linear y -> y+h   0.34,0.36,0.38 @0.62 | 0.13,0.14,0.15 @0.60 | 0.02,0.02,0.03 @0.80
+//   tint  #2D7A5B at 0.52          rim  #008850 at 0.92, 2.4 DEVICE px
+//   band  white at 0.10, inset 0.07 of the height, 0.36 tall, clipped to the shape
+// ORDER IS BODY -> TINT -> RIM -> clip/band. `cairo_clip` CONSUMES the path, so a
+// rim stroked after the band ships nothing and reports nothing.
+pub const GLASS_TINT = [3]f64{ 0.176, 0.478, 0.357 }; // #2D7A5B, the pair's emerald
+pub const GLASS_TINT_A: f64 = 0.52;
+pub const GLASS_RIM = [4]f64{ 0.0, 0.533, 0.314, 0.92 }; // #008850, THE ONE BORDER
+pub const GLASS_RIM_W: f64 = 2.4; // device px — 1.6 reads as nothing from the couch
+
+/// Does this pack paint the focused pill as glass?
+pub fn pillGlassOn() bool {
+    return pack().pill_glass;
+}
+
+/// Paint the glass INTO the caller's own path (a chamfered bar builds its own
+/// shape). Consumes the path. `y`/`h` are the pill's box: the body gradient and
+/// the specular band are measured off them.
+pub fn glassIntoPath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64) void {
+    // 1. the body — lit top, mid, near-black foot
+    const g = c.cairo_pattern_create_linear(0.0, y, 0.0, y + h);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.00, 0.34, 0.36, 0.38, 0.62);
+    c.cairo_pattern_add_color_stop_rgba(g, 0.42, 0.13, 0.14, 0.15, 0.60);
+    c.cairo_pattern_add_color_stop_rgba(g, 1.00, 0.02, 0.02, 0.03, 0.80);
+    _ = c.cairo_set_source(cr, g);
+    c.cairo_fill_preserve(cr);
+    c.cairo_pattern_destroy(g);
+
+    // 2. the colour laid back over it — this is what keeps the glass ours, not grey
+    c.cairo_set_source_rgba(cr, GLASS_TINT[0], GLASS_TINT[1], GLASS_TINT[2], GLASS_TINT_A);
+    c.cairo_fill_preserve(cr);
+
+    // 3. THE RIM, before the band's clip
+    c.cairo_set_source_rgba(cr, GLASS_RIM[0], GLASS_RIM[1], GLASS_RIM[2], GLASS_RIM[3]);
+    c.cairo_set_line_width(cr, GLASS_RIM_W);
+    c.cairo_stroke_preserve(cr);
+
+    // 4. the specular band, clipped to the shape and inset clear of the rim
+    c.cairo_save(cr);
+    c.cairo_clip(cr);
+    const bw = w * 0.86;
+    const bh = h * 0.36;
+    const br = h * 0.18;
+    const bxx = x + (w - bw) * 0.5;
+    const byy = y + h * 0.07;
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, bxx + bw - br, byy + br, br, -std.math.pi / 2.0, 0);
+    c.cairo_arc(cr, bxx + bw - br, byy + bh - br, br, 0, std.math.pi / 2.0);
+    c.cairo_arc(cr, bxx + br, byy + bh - br, br, std.math.pi / 2.0, std.math.pi);
+    c.cairo_arc(cr, bxx + br, byy + br, br, std.math.pi, -std.math.pi / 2.0);
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.10);
+    c.cairo_fill(cr);
+    c.cairo_restore(cr);
+}
+
+/// Paint the focused pill as the house glass: a STADIUM at (x,y,w,h). Use
+/// `glassIntoPath` instead when the bar's pill is chamfered (the solid family).
+pub fn glassFocus(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64) void {
+    const r = h * 0.5;
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, x + w - r, y + r, r, -std.math.pi / 2.0, 0);
+    c.cairo_arc(cr, x + w - r, y + h - r, r, 0, std.math.pi / 2.0);
+    c.cairo_arc(cr, x + r, y + h - r, r, std.math.pi / 2.0, std.math.pi);
+    c.cairo_arc(cr, x + r, y + r, r, std.math.pi, -std.math.pi / 2.0);
+    c.cairo_close_path(cr);
+    glassIntoPath(cr, x, y, w, h);
+}
+
+/// Paint the bed of a pills bar (the caller owns the path).
+pub fn barBedSource(cr: *c.cairo_t) void {
+    const bg = pack().bar_bg;
+    c.cairo_set_source_rgba(cr, ch(bg.r), ch(bg.g), ch(bg.b), barBedAlpha());
+}
+
+/// Paint one pill's bed (the caller owns the path; `pillBedAlpha() == 0` draws air).
+pub fn pillBedSource(cr: *c.cairo_t) void {
+    const bg = pack().pill_bg;
+    c.cairo_set_source_rgba(cr, ch(bg.r), ch(bg.g), ch(bg.b), pillBedAlpha());
+}
+
+/// DOES THIS PACKET GLOW? House yes, five no.
+pub fn focusGlowOn() bool {
+    return pack().glow;
+}
+
+/// A stadium path — the pill's own shape, which is a rounded rect whose radius is
+/// half its height. Kept here so the glow traces the pill and not a second,
+/// slightly-different outline (a halo 1 px off its own border reads as a smear).
+fn stadiumPath(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64) void {
+    const r = @min(h * 0.5, w * 0.5);
+    const pi = std.math.pi;
+    c.cairo_new_path(cr);
+    c.cairo_arc(cr, x + w - r, y + r, r, -pi / 2.0, 0.0);
+    c.cairo_arc(cr, x + w - r, y + h - r, r, 0.0, pi / 2.0);
+    c.cairo_arc(cr, x + r, y + h - r, r, pi / 2.0, pi);
+    c.cairo_arc(cr, x + r, y + r, r, pi, 3.0 * pi / 2.0);
+    c.cairo_close_path(cr);
+}
+
+/// THE HOUSE HALO around a focused pill (GLOW_STEPS). Drawn OUTSIDE the pill's own
+/// rect, in the caller's ink — the caller must pass the SAME ink it is about to
+/// stroke the hairline with, so the glow can never become a second colour. Call it
+/// BEFORE the hairline stroke: the crisp 1.6 px edge sits on top of its own light.
+pub fn focusGlow(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, ink: [4]f64) void {
+    if (!focusGlowOn()) return;
+    c.cairo_save(cr);
+    for (GLOW_STEPS) |s| {
+        stadiumPath(cr, x - s.out, y - s.out, w + 2.0 * s.out, h + 2.0 * s.out);
+        c.cairo_set_source_rgba(cr, ink[0], ink[1], ink[2], s.a);
+        c.cairo_set_line_width(cr, s.w);
+        c.cairo_stroke(cr);
+    }
+    c.cairo_restore(cr);
+}
+
+/// THE HALO STAYS INSIDE THE BAR IT LIGHTS. `focusGlow` draws OUTSIDE the pill, and the
+/// pill at the START of a track (Home's Ai door, the library's Movies) has only
+/// PILL_INSET px of bar to its left — so at a weight the eye can actually read, the
+/// halo spills past the bar's own frame and lands on the wallpaper. That reads as a
+/// smudge beside the bar, and it is not what "a light around the focused pill" meant:
+/// the bar is the lit object. Clip to the bar's stadium, draw the halo, restore.
+/// Callers that already hold a clip (the browser's searchbar) may use `focusGlow`.
+pub fn focusGlowInBar(
+    cr: *c.cairo_t,
+    bar_x: f64,
+    bar_y: f64,
+    bar_w: f64,
+    bar_h: f64,
+    px: f64,
+    py: f64,
+    pw: f64,
+    ph: f64,
+    ink: [4]f64,
+) void {
+    if (!focusGlowOn()) return;
+    c.cairo_save(cr);
+    stadiumPath(cr, bar_x, bar_y, bar_w, bar_h);
+    c.cairo_clip(cr);
+    focusGlow(cr, px, py, pw, ph, ink);
+    c.cairo_restore(cr);
+}
+
+fn scanPack(path: []const u8, out: *Pack) bool {
+    var path_z: [512]u8 = undefined;
+    if (path.len + 1 > path_z.len) return false;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const linux = std.os.linux;
+    const rc = linux.open(@ptrCast(&path_z), .{ .ACCMODE = .RDONLY }, 0);
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [32768]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (n == 0 or n > buf.len) return false;
+    const text = buf[0..n];
+    return parsePack(text, out);
+}
+
+fn parsePack(text: []const u8, out: *Pack) bool {
+    var any = false;
+    // THE PRESET FIRST, so explicit keys below can override it.
+    if (findValue(text, "pills_pack")) |name| {
+        if (std.mem.eql(u8, name, "five") or std.mem.eql(u8, name, "colourful") or std.mem.eql(u8, name, "colorful")) {
+            out.pills = PILL_INKS;
+            // A pack that colours its pills fills them (and fills them with the
+            // candy ramp, not a flat wash); the house pack fills flat and glows.
+            out.pill_fill_alpha = PILL_FILL_SLOT;
+            out.pill_fill_flat = false;
+            out.glow = false;
+            any = true;
+        } else if (std.mem.eql(u8, name, "house") or std.mem.eql(u8, name, "housetheme") or
+            std.mem.eql(u8, name, "house_theme") or std.mem.eql(u8, name, "house-theme") or
+            // LEGACY SPELLING, KEPT SO NO FILE IN THE FIELD BREAKS. It is never
+            // written and never shown; the name a person sees is HOUSE.
+            std.mem.eql(u8, name, "hacker"))
+        {
+            for (&out.pills) |*pl| pl.* = out.bar;
+            out.pill_fill_alpha = PILL_FILL_FLAT;
+            out.pill_fill_flat = true;
+            out.glow = true;
+            any = true;
+        }
+    }
+    if (findColor(text, "pillsbar_color")) |col| {
+        out.bar = col;
+        any = true;
+    }
+    var key_buf: [16]u8 = undefined;
+    for (0..PILL_COUNT) |i| {
+        const key = std.fmt.bufPrint(&key_buf, "pill{d}_color", .{i + 1}) catch continue;
+        if (findColor(text, key)) |col| {
+            out.pills[i] = col;
+            any = true;
+        }
+    }
+    var bg_given = false;
+    if (findColor(text, "pillsbar_bg")) |col| {
+        out.bar_bg = col;
+        out.pill_bg = col;
+        bg_given = true;
+        any = true;
+    }
+    if (findValue(text, "pillsbar_bg_alpha")) |v| {
+        if (std.fmt.parseFloat(f64, v)) |a| {
+            out.bar_bg_alpha = std.math.clamp(a, 0.0, 1.0);
+            any = true;
+        } else |_| {}
+    }
+    if (findValue(text, "pills_bg")) |v| {
+        if (std.mem.eql(u8, v, "transparent") or std.mem.eql(u8, v, "none")) {
+            out.pill_bg_alpha = 0.0;
+            any = true;
+        } else if (findColor(text, "pills_bg")) |col| {
+            out.pill_bg = col;
+            any = true;
+        }
+    }
+    if (findValue(text, "pills_bg_alpha")) |v| {
+        if (std.fmt.parseFloat(f64, v)) |a| {
+            out.pill_bg_alpha = std.math.clamp(a, 0.0, 1.0);
+            any = true;
+        } else |_| {}
+    }
+    // THE FOCUSED PILL'S FILL — the key a pack uses to say "my pills are coloured"
+    // (or "my pills are holes"). Explicit, so a theme can be one pack's hues and
+    // the other pack's fill without editing code.
+    if (findValue(text, "pills_fill")) |v| {
+        if (std.mem.eql(u8, v, "none") or std.mem.eql(u8, v, "clear") or std.mem.eql(u8, v, "transparent")) {
+            out.pill_fill_alpha = PILL_FILL_NONE;
+            any = true;
+        } else if (std.mem.eql(u8, v, "flat") or std.mem.eql(u8, v, "wash")) {
+            // THE HOUSE LOOK — one flat wash of the focused ink at PILL_FILL_FLAT.
+            out.pill_fill_alpha = PILL_FILL_FLAT;
+            out.pill_fill_flat = true;
+            any = true;
+        } else if (std.mem.eql(u8, v, "slot") or std.mem.eql(u8, v, "candy") or std.mem.eql(u8, v, "filled")) {
+            out.pill_fill_alpha = PILL_FILL_SLOT;
+            out.pill_fill_flat = false;
+            any = true;
+        } else if (std.mem.eql(u8, v, "glass") or std.mem.eql(u8, v, "kpokes")) {
+            // THE FOCUSED PILL IS GREEN GLASS (theme-linkage.md §12, 2026-12-21).
+            // The material paints its own body, tint, rim and band, so the wash is
+            // zero and the halo/hairline are skipped by every caller.
+            out.pill_glass = true;
+            out.pill_fill_alpha = PILL_FILL_NONE;
+            out.glow = false;
+            any = true;
+        }
+    }
+    if (findValue(text, "pills_fill_alpha")) |v| {
+        if (std.fmt.parseFloat(f64, v)) |a| {
+            out.pill_fill_alpha = std.math.clamp(a, 0.0, 1.0);
+            any = true;
+        } else |_| {}
+    }
+    // A bar bed named without a pill bed: the pills take the bar's bed colour.
+    if (bg_given) out.pill_bg = out.bar_bg;
+    return any;
+}
+
+/// Make a COMPRESSED ramp the cairo source: vertical between two logical y's.
+/// `.five` only now — the house packet's borders are solid (§BORDERS).
+pub fn barSourceInto(cr: *c.cairo_t, self: Ramp, y0: f64, y1: f64, alpha: f64, inverted: bool) void {
+    const bright = self.barTop();
+    const deep = self.barDeep();
+    const p = c.cairo_pattern_create_linear(0.0, y0, 0.0, y1);
+    if (inverted) {
+        c.cairo_pattern_add_color_stop_rgba(p, 0.0, ch(deep.r), ch(deep.g), ch(deep.b), alpha);
+        c.cairo_pattern_add_color_stop_rgba(p, 1.0, ch(bright.r), ch(bright.g), ch(bright.b), alpha);
+    } else {
+        c.cairo_pattern_add_color_stop_rgba(p, 0.0, ch(bright.r), ch(bright.g), ch(bright.b), alpha);
+        c.cairo_pattern_add_color_stop_rgba(p, 1.0, ch(deep.r), ch(deep.g), ch(deep.b), alpha);
+    }
+    _ = c.cairo_set_source(cr, p);
+    c.cairo_pattern_destroy(p);
+}
+
+/// THE FOCUSED PILL'S CANDY — the only ramp left in the packet. Dark at the head,
+/// medium at the foot, quiet enough to sit under a solid hairline.
+pub fn candySourceInto(cr: *c.cairo_t, self: Ramp, y0: f64, y1: f64, alpha: f64) void {
+    const head = mix(self.deep, self.top, CANDY_TOP);
+    const foot = mix(self.deep, self.top, CANDY_BOTTOM);
+    const p = c.cairo_pattern_create_linear(0.0, y0, 0.0, y1);
+    c.cairo_pattern_add_color_stop_rgba(p, 0.0, ch(head.r), ch(head.g), ch(head.b), alpha);
+    c.cairo_pattern_add_color_stop_rgba(p, 1.0, ch(foot.r), ch(foot.g), ch(foot.b), alpha);
+    _ = c.cairo_set_source(cr, p);
+    c.cairo_pattern_destroy(p);
+}
+
+/// A FLAT wash of the focused colour (a hybrid bar's active end-pill).
+pub fn candyFlatInto(cr: *c.cairo_t, self: Ramp, alpha: f64) void {
+    const mid = mix(self.deep, self.top, CANDY_BOTTOM);
+    c.cairo_set_source_rgba(cr, ch(mid.r), ch(mid.g), ch(mid.b), alpha);
+}
+
+// ── THE THEME FILE — one reader, vendored with the packet ────────────────────
+//
+// Every process reads the SAME file the compositor reads, in the same order. The
+// values are the four inks themselves, so no app needs a private palette to be
+// "aligned".
+//
+// THE UNFOCUSED COLOUR IS THE HOUSE'S DARK EMERALD and THE FOCUSED COLOUR its
+// medium stop — the two ends Barticus pointed at on the glass ("the beacon & moon
+// look great in the colour you have them now"). THE TEXT PAIR IS THE OLD BARS' OWN
+// WORDS: the sandy gold the house has used since the start, and the soft white the
+// big numbers wear. Four numbers; a person picks them; every bar follows.
+pub const DEFAULT_IDLE = Rgb{ .r = 0x02, .g = 0x51, .b = 0x32 }; // #025132 — dark emerald
+pub const DEFAULT_FOCUS = Rgb{ .r = 0x01, .g = 0x73, .b = 0x43 }; // #017343 — medium emerald
+
+/// THE SANDY PAIR — the borders the house wore before the emeralds, and THE
+/// DEFAULTS AGAIN since the 2026-12-21 ruling (theme-linkage.md §12): "back to
+/// the old faithfull BUT with the new glasslook green pills". No theme file, no
+/// green frame. The emeralds above stay, as the FIVE pack's slot inks.
+pub const DEFAULT_BORDER_IDLE = Rgb{ .r = 0x4d, .g = 0x4a, .b = 0x40 }; // #4d4a40 — sandy, idle
+pub const DEFAULT_BORDER_FOCUS = Rgb{ .r = 0x69, .g = 0x65, .b = 0x55 }; // #696555 — sandy, focused
+pub const DEFAULT_TEXT_IDLE = Rgb{ .r = 0x94, .g = 0x8e, .b = 0x7b }; // #948e7b — the sandy gold
+pub const DEFAULT_TEXT_FOCUS = Rgb{ .r = 0xE8, .g = 0xE6, .b = 0xDF }; // #E8E6DF — soft white
+
+/// Back-compat alias: the pair is now four inks, and this is the struct name the
+/// packet's first cut used.
+pub const Pair = Inks;
+
+fn hexNibble(ch_: u8) ?u8 {
+    return switch (ch_) {
+        '0'...'9' => ch_ - '0',
+        'a'...'f' => ch_ - 'a' + 10,
+        'A'...'F' => ch_ - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Find `key = "#rrggbb"` on a line of the TOML. Line-based on purpose: the apps
+/// cannot carry the toml dependency, and the file is ours.
+/// The raw value of `key = value` (quotes stripped). The transparency keys are
+/// strings, not colours, so they get their own reader on the same file shape.
+fn findValue(text: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const name = std.mem.trim(u8, line[0..eq], " \t");
+        if (!std.mem.eql(u8, name, key)) continue;
+        var rest = std.mem.trim(u8, line[eq + 1 ..], " \t\r");
+        // a trailing comment is not part of the value
+        if (std.mem.indexOfScalar(u8, rest, '#')) |hash| rest = std.mem.trim(u8, rest[0..hash], " \t");
+        rest = std.mem.trim(u8, rest, "\"");
+        return rest;
+    }
+    return null;
+}
+
+fn findColor(text: []const u8, key: []const u8) ?Rgb {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const name = std.mem.trim(u8, line[0..eq], " \t");
+        if (!std.mem.eql(u8, name, key)) continue;
+        const rest = std.mem.trim(u8, line[eq + 1 ..], " \t\r");
+        const hash = std.mem.indexOfScalar(u8, rest, '#') orelse return null;
+        if (rest.len < hash + 7) return null;
+        const hx = rest[hash + 1 .. hash + 7];
+        var out: [3]u8 = undefined;
+        for (0..3) |i| {
+            const hi = hexNibble(hx[i * 2]) orelse return null;
+            const lo = hexNibble(hx[i * 2 + 1]) orelse return null;
+            out[i] = hi * 16 + lo;
+        }
+        return .{ .r = out[0], .g = out[1], .b = out[2] };
+    }
+    return null;
+}
+
+fn scan(path: []const u8, inx: *Inks) bool {
+    // Raw syscalls: every process in the house compiles against AIg's std, where the
+    // fs.Dir API differs from upstream's; open/read/close exist in all of them.
+    var path_z: [512]u8 = undefined;
+    if (path.len + 1 > path_z.len) return false;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const linux = std.os.linux;
+    const rc = linux.open(@ptrCast(&path_z), .{ .ACCMODE = .RDONLY }, 0);
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [32768]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (n == 0 or n > buf.len) return false;
+    const text = buf[0..n];
+    var any = false;
+    // THE FOUR INKS. `unfocused_color` / `focused_color` are the names the settings
+    // app will write; `border` / `border_focused` are the keys in the field.
+    if (findColor(text, "unfocused_color")) |c_| {
+        inx.idle = c_;
+        any = true;
+    } else if (findColor(text, "border")) |c_| {
+        inx.idle = c_;
+        any = true;
+    }
+    if (findColor(text, "focused_color")) |c_| {
+        inx.focus = c_;
+        any = true;
+    } else if (findColor(text, "border_focused")) |c_| {
+        inx.focus = c_;
+        any = true;
+    }
+    if (findColor(text, "unfocused_text")) |c_| {
+        inx.text_idle = c_;
+        any = true;
+    }
+    if (findColor(text, "focused_text")) |c_| {
+        inx.text_focus = c_;
+        any = true;
+    }
+    return any;
+}
+
+/// The four inks from the theme file, or the house defaults. Same search chain as
+/// the compositor's `core/theme.zig`.
+pub fn loadInks() Inks {
+    var out = Inks{};
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.span(home_c);
+        var path_buf: [512]u8 = undefined;
+        const p1 = std.fmt.bufPrint(&path_buf, "{s}/.config/kidulwm/theme.toml", .{home}) catch "";
+        if (p1.len > 0 and scan(p1, &out)) return out;
+    }
+    _ = scan("/etc/kidulwm/theme.toml", &out);
+    return out;
+}
+
+var cached_inks: ?Inks = null;
+/// Read once per process. A theme change lands on the next app start — the same
+/// contract the apps already have for their own theme.
+pub fn pair() Inks {
+    if (cached_inks) |p| return p;
+    const p = loadInks();
+    cached_inks = p;
+    return p;
+}
+
+/// `inks()` is the name the law uses; `pair()` stays for the first cut's callers.
+pub fn inks() Inks {
+    return pair();
+}
+
+// ── THE REAL NAMES (theme-linkage.md, THE INFORMATION / CANDY SPLIT) ────────
+// `focusedColor` / `unfocusedColor` are, in real terms, fCandy / unFCandy: the
+// ornament — frame, hairline, wash, bed. `focusedText` / `unfocusedText` are the
+// only two inks a reader is meant to READ: words, numbers, icons, and every ball
+// and bar that carries a position.
+//
+// These four accessors are the vocabulary a NEW painter reaches for. The on-disk
+// keys keep their old spelling, because a theme file in the field must never
+// break — the rename is in real terms, in code and in the law, not on the disk.
+pub fn fCandy() [4]f64 {
+    return ramp(pair()).focusBorder(1.0);
+}
+pub fn unFCandy() [4]f64 {
+    return ramp(pair()).barBorder(1.0);
+}
+pub fn fText() [4]f64 {
+    return ramp(pair()).focusTypeInk();
+}
+pub fn unFText() [4]f64 {
+    return ramp(pair()).idleTypeInk();
+}
+
+// ── THE TRANSPARENCY KEY ────────────────────────────────────────────────────
+fn scanTransparent(text: []const u8, out: *Transparent) bool {
+    if (findValue(text, "transparent_all")) |v| {
+        if (isTrue(v)) {
+            out.* = .all;
+            return true;
+        }
+    }
+    const v = findValue(text, "transparent") orelse return false;
+    out.* = if (std.mem.eql(u8, v, "all")) .all else if (isTrue(v)) .bars else .off;
+    return true;
+}
+
+fn isTrue(v: []const u8) bool {
+    return std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1") or
+        std.mem.eql(u8, v, "on") or std.mem.eql(u8, v, "yes") or std.mem.eql(u8, v, "bars");
+}
+
+var cached_tr: ?Transparent = null;
+
+/// Read once per process, same contract as the inks.
+pub fn transparency() Transparent {
+    if (cached_tr) |t| return t;
+    var out: Transparent = NOW_TRANSPARENT;
+    var got = false;
+    if (std.c.getenv("HOME")) |home_c| {
+        const home = std.mem.span(home_c);
+        var path_buf: [512]u8 = undefined;
+        const p1 = std.fmt.bufPrint(&path_buf, "{s}/.config/kidulwm/theme.toml", .{home}) catch "";
+        if (p1.len > 0) got = scanTransparentFile(p1, &out);
+    }
+    if (!got) _ = scanTransparentFile("/etc/kidulwm/theme.toml", &out);
+    cached_tr = out;
+    return out;
+}
+
+fn scanTransparentFile(path: []const u8, out: *Transparent) bool {
+    var path_z: [512]u8 = undefined;
+    if (path.len + 1 > path_z.len) return false;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const linux = std.os.linux;
+    const rc = linux.open(@ptrCast(&path_z), .{ .ACCMODE = .RDONLY }, 0);
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [32768]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (n == 0 or n > buf.len) return false;
+    return scanTransparent(buf[0..n], out);
+}
+
+/// Multiply a CANDY fill by this. `all` hides everything; `bars`/`off` leave the
+/// candy alone. RECUT 2026-12-09: `bars` no longer zeroes a bar's bed or its candy —
+/// a bar with no bed is a bar nobody can see (his boot report), so the BEDS are their
+/// own keys (`pillsbar_bg_alpha`, `pills_bg_alpha`) and only `all` is a blanket.
+pub fn fillAlpha() f64 {
+    return if (transparency() == .all) 0.0 else 1.0;
+}
+
+/// Multiply a plate/slab wash by this. 0 only under `all`.
+pub fn plateAlpha() f64 {
+    return if (transparency().platesGone()) 0.0 else 1.0;
+}
+
+// ── THE ENFORCEMENT HARNESS ─────────────────────────────────────────────────
+//
+// FOUR CLAIMS, all arithmetic, no cairo context:
+//   1. a theme's four values come back out of `ramp`;
+//   2. the BORDERS are solid: the focused hairline is the focused colour EXACTLY
+//      (no lift, no compression) and the bar's frame the unfocused colour EXACTLY;
+//   3. the TYPE is the text pair and is NOT the border pair — the defect this cut
+//      exists for (green words beside green borders);
+//   4. pink in, pink out: nothing here can answer with the house emerald on a
+//      person's palette.
+pub fn themeLinkageTest() !void {
+    const pink = Inks{
+        .idle = .{ .r = 0x6A, .g = 0x1F, .b = 0x4A },
+        .focus = .{ .r = 0xE8, .g = 0x6A, .b = 0xA8 },
+        .text_idle = .{ .r = 0xC9, .g = 0xA8, .b = 0x6B },
+        .text_focus = .{ .r = 0xF2, .g = 0xEE, .b = 0xE6 },
+    };
+    const r = ramp(pink);
+    // 1 + 2: the borders are the pair, solid.
+    const fb = r.focusBorder(1.0);
+    if (fb[0] != ch(pink.focus.r) or fb[1] != ch(pink.focus.g) or fb[2] != ch(pink.focus.b)) return error.BorderIsNotSolid;
+    const bb = r.barBorder(1.0);
+    if (bb[0] != ch(pink.idle.r) or bb[1] != ch(pink.idle.g) or bb[2] != ch(pink.idle.b)) return error.BorderIsNotSolid;
+    // 3: the type is the TEXT pair, and it is not the border pair.
+    const it = r.idleTypeInk();
+    if (it[0] != ch(pink.text_idle.r)) return error.TypeIsNotTheTextPair;
+    const ft = r.focusTypeInk();
+    if (ft[0] != ch(pink.text_focus.r)) return error.TypeIsNotTheTextPair;
+    if (it[0] == fb[0] and it[1] == fb[1]) return error.TypeIsNotTheTextPair;
+    // 4: a pink theme cannot answer emerald.
+    const candy_ish = mix(r.deep, r.top, CANDY_BOTTOM);
+    if (!(candy_ish.r > candy_ish.g and candy_ish.b > candy_ish.g)) return error.ThemeNotLinked;
+    // 5: THE PACK (2026-12-09). Pure parse on synthetic files, so it holds in any HOME.
+    //    house = bar ink five times, a FLAT wash at PILL_FILL_FLAT, A GLOW;
+    //    five = five inks, a candy ramp, no glow; the bar bed is SOLID by default.
+    //    The old spelling still parses (a file in the field must never break) but
+    //    nothing writes it.
+    {
+        var p: Pack = .{};
+        const house_txt =
+            "pills_pack = \"house\"\n" ++
+            "pillsbar_color = \"#017343\"\n" ++
+            "pillsbar_bg = \"#0a0a0b\"\n" ++
+            "pillsbar_bg_alpha = 0.93\n";
+        if (!parsePack(house_txt, &p)) return error.PackNotRead;
+        if (p.bar.r != 0x01 or p.bar.g != 0x73) return error.PackBarInkDrifted;
+        for (p.pills) |pl| {
+            if (pl.r != p.bar.r or pl.g != p.bar.g or pl.b != p.bar.b) return error.HousePackIsNotOneColour;
+        }
+        if (p.bar_bg_alpha < 0.9) return error.BarBedIsInvisible;
+        if (p.pill_bg_alpha != 0.0) return error.PillIsNotAHole;
+        // THE FOCUS IS THE HAIRLINE, THE WASH, THE WORD AND ITS HALO. RECUT
+        // 2026-12-09 (second ruling of the day): the house pack now answers a FLAT
+        // wash of its own ink at PILL_FILL_FLAT and A glow — he saw one accidentally
+        // filled pill next to five outlines and ruled the wash in. The claim is the
+        // NUMBER and the SHAPE, so a pack that drifts to a candy ramp or to no fill
+        // at all goes red here rather than on the glass.
+        if (p.pill_fill_alpha != PILL_FILL_FLAT) return error.HousePillIsNotWashed;
+        if (!p.pill_fill_flat) return error.HouseWashIsNotFlat;
+        if (!p.glow) return error.HousePackHasNoGlow;
+        var legacy: Pack = .{};
+        if (!parsePack("pills_pack = \"hacker\"\n", &legacy)) return error.PackNotRead;
+        if (!legacy.glow or legacy.pill_fill_alpha != PILL_FILL_FLAT) return error.LegacyNameBrokeThePack;
+
+        var q: Pack = .{};
+        if (!parsePack("pills_pack = \"five\"\npillsbar_color = \"#017343\"\n", &q)) return error.PackNotRead;
+        if (q.pills[0].r == q.pills[2].r and q.pills[0].g == q.pills[2].g) return error.FivePackIsOneColour;
+        if (q.bar.r != 0x01 or q.bar.g != 0x73) return error.PackBarInkDrifted;
+        // A pack that colours its pills fills them with the CANDY RAMP — that is the
+        // whole difference, and it is the pack that does NOT glow.
+        if (q.pill_fill_alpha <= 0.0) return error.FivePillIsNotFilled;
+        if (q.pill_fill_flat) return error.FiveWashIsFlat;
+        if (q.glow) return error.FivePackGlows;
+        // ...AND A THEME MAY STILL ASK FOR BARE OUTLINES: `pills_fill = "none"` is a
+        // legal value in the field for ever, even though nothing ships it now.
+        var none_pack: Pack = .{};
+        _ = parsePack("pills_fill = \"none\"\n", &none_pack);
+        if (none_pack.pill_fill_alpha != PILL_FILL_NONE) return error.NoFillNotHonoured;
+
+        var t: Pack = .{};
+        _ = parsePack("pills_bg = \"transparent\"\npillsbar_bg = \"#f2f0ea\"\npillsbar_bg_alpha = 1.0\n", &t);
+        if (t.pill_bg_alpha != 0.0) return error.PillIsNotTransparent;
+        if (t.bar_bg.r != 0xf2 or t.bar_bg_alpha != 1.0) return error.BarBedNotLight;
+        // 6: THE GLASS (theme-linkage.md §12, 2026-12-21). `pills_fill = "glass"`
+        //    parses to the material, ZEROES the wash and answers NO glow: the glass's
+        //    own rim is the one border, and a halo under a filled pill was already
+        //    ruled out (§11c). Nobody may ship a glass pill that also wears a wash or
+        //    a halo — that is two borders on one edge.
+        var g: Pack = .{};
+        if (!parsePack("pills_fill = \"glass\"\n", &g)) return error.PackNotRead;
+        if (!g.pill_glass) return error.GlassKeyNotHonoured;
+        if (g.pill_fill_alpha != PILL_FILL_NONE) return error.GlassKeptAWash;
+        if (g.glow) return error.GlassGlows;
+        // A theme that only moves the focused colour moves the whole bar with it.
+        if (packRamp(pink, 0).deep.r != pack().bar.r) return error.BarNotThePack;
+    }
+}

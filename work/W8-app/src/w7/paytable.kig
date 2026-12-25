@@ -1,0 +1,236 @@
+//! THE REEF — paytable, exactly as MATHS.md §M4, plus the feature table (§M5/M6).
+//! Pays are WHOLE CREDITS PER WINNING WAY. Scatter pays on TOTAL BET.
+//! Pure data + pure helpers.
+
+const std = @import("std");
+const strips = @import("strips.kig");
+const Symbol = strips.Symbol;
+
+pub const BET: u32 = 1000; // credits per spin (M1/M4)
+
+/// One row: pay for a 3-, 4- and 5-of-a-kind. Only the longest run pays.
+pub const Row = struct {
+    three: u32,
+    four: u32,
+    five: u32,
+
+    pub fn at(self: Row, k: u8) u32 {
+        return switch (k) {
+            3 => self.three,
+            4 => self.four,
+            5 => self.five,
+            else => 0,
+        };
+    }
+};
+
+/// Line pays, indexed by @intFromEnum(Symbol). Wild has an all-zero row on
+/// purpose: it is deliberately absent from the paytable (M2), and this row is
+/// never read by the evaluator, which skips wild entirely. A test asserts the
+/// enumeration produces zero wild-as-itself wins.
+pub const line: [Symbol.line_count]Row = .{
+    .{ .three = 0, .four = 0, .five = 0 }, // wild  — no line pay exists
+    .{ .three = 1312, .four = 6560, .five = 7680 }, // whale
+    .{ .three = 1056, .four = 5248, .five = 10496 }, // shark
+    .{ .three = 784, .four = 3936, .five = 7872 }, // octopus
+    .{ .three = 656, .four = 2624, .five = 5904 }, // seahorse
+    .{ .three = 528, .four = 1968, .five = 4592 }, // starfish
+    .{ .three = 392, .four = 1312, .five = 3280 }, // shell
+    .{ .three = 264, .four = 784, .five = 1968 }, // ace
+    .{ .three = 264, .four = 656, .five = 1576 }, // king
+    .{ .three = 128, .four = 528, .five = 1312 }, // queen
+    .{ .three = 128, .four = 392, .five = 1048 }, // jack
+    .{ .three = 128, .four = 392, .five = 784 }, // ten
+};
+
+/// Scatter pays on the TOTAL BET, never per way (M3.6).
+pub const scatter: Row = .{ .three = 6680, .four = 26232, .five = 131176 };
+
+pub fn linePay(sym: Symbol, k: u8) u32 {
+    const i = @intFromEnum(sym);
+    if (i >= Symbol.line_count) return 0;
+    return line[i].at(k);
+}
+
+pub fn scatterPay(scatter_count: u8) u32 {
+    if (scatter_count < 3) return 0;
+    return scatter.at(if (scatter_count > 5) 5 else scatter_count);
+}
+
+// --- feature table (M5) ----------------------------------------------------
+
+/// Free games awarded per trigger size. 5 scatters is unreachable in v0
+/// (only four reels carry a scatter) but the table is complete for M6.3's cap.
+pub fn freeGames(scatter_count: u8) u8 {
+    return switch (scatter_count) {
+        0, 1, 2 => 0,
+        3 => 10,
+        4 => 15,
+        else => 20, // hard cap, A9 cl 4.22
+    };
+}
+
+pub const MAX_FREE_GAMES: u8 = 20;
+
+// --- THE CARD'S RUNNING TOTAL (FEATURES.md 10.3a, ruled by Barticus 2026-12-19) -----
+//
+// "the features show a 'X' amount on the winning cards as they grow" — so the feature has ONE
+// number. It starts at 1; a card standing for reel 2 adds 3, reel 3 adds 4, reel 4 adds 5; and it
+// stops at 15. The value painted on the card is the TOTAL, and it multiplies every game of the
+// feature. The old fixed ladder (2-3-4-5 then flat 5, each game's own win only) is RETIRED: it is
+// history, not a fallback, and nothing may read cardMultiplier because it no longer exists.
+
+pub const MULT_START: u32 = 1;
+pub const MULT_CAP: u32 = 15;
+
+/// THE CEILING AND THE CAP ARE TWO DIFFERENT PROMISES, and both are law (docs/law/GAMING-RULES-AU.md
+/// §8 and §8a, Barticus 2026-12-23):
+///   THE CEILING — what the machine can actually PAY, enumerated over all 3.2M grids and certified by
+///     W9. This is the number the GLASS states, because §8: "the top prize must be ATTAINABLE. A top
+///     prize nobody can win ... is an offence in its own right."
+///   THE CAP — what the machine may never EXCEED, ruled at 17,000X for the house's bank. It sits ABOVE
+///     the ceiling on purpose: a cap below a reachable win would truncate it, which is a lie in the
+///     other direction, and would make the ceiling no longer the ceiling.
+/// Printing the cap as the top prize breaks §8. Printing the retired 69-game ladder breaks honesty, and
+/// it is what the glass did until 2026-12-23 (4,380.6X drawn beside a machine that pays 14,049.368X).
+pub const TOP_PRIZE_CAP_X: u64 = 17_000;
+
+/// Credits at a 1,000 bet — the unit every pays table in this machine is written in. MEASURED, not
+/// derived: 48,536 trigger + 62,784 x 223. W9-max's certificate re-derives it from the strips and
+/// fails loudly if the strips move.
+pub const TOP_PRIZE_CEILING_CREDITS: u64 = 14_049_368;
+
+/// The BASE-GAME maximum: the best single grid over all 3.2M combinations. A different number from the
+/// top prize, and the info page prints both — under headers that say which is which (law §8).
+pub const BASE_TOP_PRIZE_CREDITS: u64 = 62_784;
+/// One card in 19 per seat per free game — the deal rate that holds the certificate's mean
+/// multiplier at +1.1% of what it was (the table is FEATURES 10.6.1).
+pub const CARD_ONE_IN: u64 = 19;
+pub const CARD_REELS = [3]u8{ 2, 3, 4 };
+const NSTATES: usize = 16; // totals 0..15, only 1..15 are ever occupied
+
+/// What a card standing for `reel` adds. A card has three possible seats, and the seat IS the
+/// number: reel 2 pays the least, reel 4 the most.
+pub fn cardAdd(reel: u8) u32 {
+    return switch (reel) {
+        2 => 3,
+        3 => 4,
+        4 => 5,
+        else => 0,
+    };
+}
+
+/// Deal one game's cards into a running total, in seat order, clamped at the cap.
+pub fn applyCards(mult_in: u32, dealt: [3]bool) u32 {
+    var m = mult_in;
+    for (CARD_REELS, dealt) |reel, d| {
+        if (d) m = @min(MULT_CAP, m + cardAdd(reel));
+    }
+    return m;
+}
+
+/// The running total after `games` free games when every one of them dealt all three cards. THE ONE
+/// PLACE that knows the card climb's ceiling: the sum below and the certificate's witness both read it
+/// from here, so the ceiling cannot be typed once in the paytable and once in a proof.
+pub fn ladderAt(games: u8) u32 {
+    var m: u32 = MULT_START;
+    var g: u8 = 0;
+    while (g < games) : (g += 1) m = applyCards(m, .{ true, true, true });
+    return m;
+}
+
+/// The largest sum of multipliers over `games` free games: every game deals all three cards, so
+/// the total reads 13 after the first game and 15 from the second on. This is what the published
+/// maximum payout is computed against (FEATURES 7.6), so it is DERIVED, never typed.
+pub fn ladderMaxSum(games: u8) u64 {
+    var sum: u64 = 0;
+    var g: u8 = 1;
+    while (g <= games) : (g += 1) sum += ladderAt(g);
+    return sum;
+}
+
+/// The mean multiplier applied per free game — EXACT, not sampled: a 15-state Markov chain over
+/// the running total, advanced one game at a time. The certificate is a fact, so its mean is
+/// computed rather than simulated. Replaces the retired ladder's 4.400 / 4.600.
+pub fn meanMultiplier(games: u8) f64 {
+    if (games == 0) return 0;
+    const p = 1.0 / @as(f64, @floatFromInt(CARD_ONE_IN));
+    var dist: [NSTATES]f64 = @splat(0);
+    dist[MULT_START] = 1.0;
+    var total: f64 = 0;
+    var g: u8 = 0;
+    while (g < games) : (g += 1) {
+        var next: [NSTATES]f64 = @splat(0);
+        var expect: f64 = 0;
+        for (0..NSTATES) |m| {
+            const w = dist[m];
+            if (w == 0) continue;
+            for (0..8) |mask| {
+                var prob: f64 = 1.0;
+                var dealt: [3]bool = undefined;
+                for (CARD_REELS, 0..) |_, i| {
+                    const bit = ((mask >> @intCast(i)) & 1) == 1;
+                    dealt[i] = bit;
+                    prob *= if (bit) p else (1.0 - p);
+                }
+                const to = applyCards(@intCast(m), dealt);
+                next[to] += w * prob;
+                expect += w * prob * @as(f64, @floatFromInt(to));
+            }
+        }
+        dist = next;
+        total += expect;
+    }
+    return total / @as(f64, @floatFromInt(games));
+}
+
+test "paytable matches MATHS.md M4" {
+    try std.testing.expectEqual(@as(u32, 1312), linePay(.whale, 3));
+    try std.testing.expectEqual(@as(u32, 7680), linePay(.whale, 5));
+    try std.testing.expectEqual(@as(u32, 10496), linePay(.shark, 5));
+    try std.testing.expectEqual(@as(u32, 131176), scatterPay(5));
+    // wild has no row that can pay
+    try std.testing.expectEqual(@as(u32, 0), linePay(.wild, 5));
+    try std.testing.expectEqual(@as(u32, 0), linePay(.scatter, 5));
+}
+
+test "scatter pays nothing below three and is capped at five" {
+    try std.testing.expectEqual(@as(u32, 0), scatterPay(2));
+    try std.testing.expectEqual(@as(u32, 6680), scatterPay(3));
+    try std.testing.expectEqual(@as(u32, 26232), scatterPay(4));
+    try std.testing.expectEqual(@as(u32, 131176), scatterPay(9));
+}
+
+test "feature trigger sizes map to 10/15/20 games" {
+    try std.testing.expectEqual(@as(u8, 10), freeGames(3));
+    try std.testing.expectEqual(@as(u8, 15), freeGames(4));
+    try std.testing.expectEqual(@as(u8, 20), freeGames(5));
+    try std.testing.expectEqual(@as(u8, 0), freeGames(2));
+}
+
+test "the card: adds by seat, clamps at 15, and its ceiling is derived" {
+    // the seat IS the number
+    try std.testing.expectEqual(@as(u32, 1), applyCards(1, .{ false, false, false }));
+    try std.testing.expectEqual(@as(u32, 4), applyCards(1, .{ true, false, false })); // X4, the first card
+    try std.testing.expectEqual(@as(u32, 5), applyCards(1, .{ false, true, false }));
+    try std.testing.expectEqual(@as(u32, 6), applyCards(1, .{ false, false, true }));
+    try std.testing.expectEqual(@as(u32, 9), applyCards(1, .{ true, false, true })); // 1+3+5
+    try std.testing.expectEqual(@as(u32, 13), applyCards(1, .{ true, true, true })); // 1+3+4+5
+    // it never passes the cap, and the cap holds under any order
+    try std.testing.expectEqual(@as(u32, 15), applyCards(13, .{ true, true, true }));
+    try std.testing.expectEqual(@as(u32, 15), applyCards(15, .{ true, true, true }));
+    // the ceiling sum: all three cards every game, 13 then fourteen 15s
+    try std.testing.expectEqual(@as(u64, 223), ladderMaxSum(15));
+    try std.testing.expectEqual(@as(u64, 13), ladderMaxSum(1));
+}
+
+test "the card's mean multiplier is computed, not sampled (FEATURES 10.6.1)" {
+    // the exact chain: 4.398 over 10 games, 5.796 over 15 — the figures the certificate's
+    // re-derivation is built on. One card in 19 per seat per free game.
+    // exact chain values (float64, 8 subsets per state); the RTP proof reproduces them
+    try std.testing.expectApproxEqAbs(@as(f64, 4.408359), meanMultiplier(10), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.801764), meanMultiplier(15), 1e-5);
+    // the mean climbs with the feature (the card only ever adds) and never leaves the cap
+    try std.testing.expect(meanMultiplier(15) > meanMultiplier(10));
+    try std.testing.expect(meanMultiplier(10) > 1.0 and meanMultiplier(20) < 15.0);
+}

@@ -1,0 +1,20 @@
+//! flow_dump.zig — prints what flow.tileSeat/bannerSeat/neighbourSeat say, so a study sheet is drawn
+//! from the LAW's numbers and not from a second copy of the arithmetic.
+const std = @import("std");
+const flow = @import("flow.kig");
+
+pub fn main() !void {
+    const band = flow.Rect{ .x = 260, .y = 300, .w = 1400, .h = 470 };
+    const t = flow.tileSeat(band);
+    const b = flow.bannerSeat(t);
+    std.debug.print("band {d:.1} {d:.1} {d:.1} {d:.1}\n", .{ band.x, band.y, band.w, band.h });
+    std.debug.print("tile {d:.1} {d:.1} {d:.1} {d:.1}\n", .{ t.x, t.y, t.w, t.h });
+    const cage = flow.frameRect(t);
+    std.debug.print("cage {d:.1} {d:.1} {d:.1} {d:.1}\n", .{ cage.x, cage.y, cage.w, cage.h });
+    std.debug.print("banner {d:.1} {d:.1} {d:.1} {d:.1}\n", .{ b.x, b.y, b.w, b.h });
+    var i: i32 = -2;
+    while (i <= 2) : (i += 1) {
+        const n = flow.neighbourSeat(t, i);
+        std.debug.print("tile{d} {d:.1} {d:.1} {d:.1} {d:.1} vis {d:.2}\n", .{ i, n.x, n.y, n.w, n.h, flow.visibleShare(band, n) });
+    }
+}

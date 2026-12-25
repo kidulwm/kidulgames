@@ -1,0 +1,294 @@
+//! THE COMPASS — docs/law/REMOTE.md §3, as data.
+//!
+//! ONE meaning table (context x key) and every device map derived from it. This module is the
+//! table: no cairo, no state, no keysym. A surface asks `resolve(context, key)` and obeys the verb;
+//! it never holds a second opinion about what a key means.
+//!
+//! Why a module and not a switch at each call site: the law's own history is four laws each holding
+//! a fragment of a key map, disagreeing. A table you can test the WHOLE of is the only shape that
+//! cannot drift, and REMOTE §8(c) demands the matrix be executed as a table-driven test.
+
+const std = @import("std");
+
+/// The states the machine can be in. A state not on this list does not ship (REMOTE §3).
+pub const Context = enum {
+    idle, // SPIN holding focus — focus lands here every time the bar arrives
+    spin, // the reels are turning
+    count, // the win counting up
+    feature, // free games / a feature running
+    info, // the INFO page is open on top
+    lpeek, // the left peek holds focus
+    rpeek, // the right peek holds focus
+    var_pill, // a pill that owns a variable holds focus: BET, RUNGS, SOUNDS, SPEED
+    pending, // a result that is not proven yet — no key may clear it
+    disc, // disconnected: the world has fallen over
+};
+
+pub const Key = enum { up, down, left, right, ok, back, info, mute, connect };
+
+pub const Verb = enum {
+    nothing, // a deliberate null, written down (G5)
+    move, // a cursor: along the bar, or through a pill's own values
+    cross, // leave for the neighbouring surface, in the direction of the key
+    act, // commit on focus
+    fast_forward, // A! — jump the count-up to its final number
+    toggle, // A⟳ — the focused thing opens or closes
+    retreat, // close this level (E✕)
+};
+
+// ── the table, exactly §3. Read it as the law prints it: rows are keys, columns are contexts. ─────
+
+const row_up = [10]Verb{
+    .nothing, // idle
+    .nothing, // spin — a deliberate null and honest: SPIN holds no variable
+    .nothing, // count
+    .nothing, // feature
+    .move, // info
+    .move, // lpeek
+    .move, // rpeek
+    .move, // var — walks the pill's own values, THE PILL KEEPS FOCUS
+    .nothing, // pending
+    .nothing, // disc
+};
+
+const row_left = [10]Verb{
+    .move, .nothing, .nothing, .nothing, .nothing, .nothing, .cross, .move, .nothing, .nothing,
+};
+
+const row_right = [10]Verb{
+    .move, .nothing, .nothing, .nothing, .nothing, .cross, .nothing, .move, .nothing, .nothing,
+};
+
+const row_ok = [10]Verb{
+    .act, // idle
+    .fast_forward, // spin
+    .fast_forward, // count — to the exact final number, and end the sound in the same press
+    .fast_forward, // feature
+    .nothing, // info
+    .act, // lpeek
+    .act, // rpeek
+    .act, // var — one step up the rung
+    .nothing, // pending — not one key on the pad clears an unproven win
+    .nothing, // disc
+};
+
+const row_back = [10]Verb{
+    .retreat, // idle
+    .nothing, // spin — you cannot cancel a spin
+    .nothing,
+    .nothing,
+    .retreat, // info
+    .cross, // lpeek
+    .cross, // rpeek
+    .nothing,
+    .nothing, // pending — you cannot walk away from a win
+    .nothing,
+};
+
+const row_info = [10]Verb{
+    .act, // idle
+    .nothing, // spin — refused, with the tell
+    .nothing,
+    .nothing,
+    .toggle, // info — the focused thing's details
+    .act, // lpeek — expands the glance into the reading
+    .act, // rpeek
+    .nothing,
+    .nothing,
+    .nothing,
+};
+
+const row_connect = [10]Verb{
+    .cross, // idle
+    .nothing,
+    .nothing,
+    .nothing,
+    .nothing,
+    .cross,
+    .cross,
+    .nothing,
+    .nothing,
+    .cross, // disc — the key pressed when the banner says NOT CONNECTED
+};
+
+fn row(key: Key) *const [10]Verb {
+    return switch (key) {
+        .up, .down => &row_up, // ↓ is the same column as ↑: both walk a pill's values
+        .left => &row_left,
+        .right => &row_right,
+        .ok => &row_ok,
+        .back => &row_back,
+        .info => &row_info,
+        .mute => &row_mute,
+        .connect => &row_connect,
+    };
+}
+
+// MUTE is A in every single cell of the system, with no exception (REMOTE §3, §8f).
+const row_mute = [10]Verb{ .act, .act, .act, .act, .act, .act, .act, .act, .act, .act };
+
+/// The one question a surface asks.
+pub fn resolve(ctx: Context, key: Key) Verb {
+    return row(key)[@intFromEnum(ctx)];
+}
+
+/// G9 — the context's name. These strings are the SAME ones brailled and spoken; one vocabulary.
+pub fn name(ctx: Context) []const u8 {
+    return switch (ctx) {
+        .idle => "READY",
+        .spin => "SPINNING",
+        .count => "WIN COUNTING",
+        .feature => "FEATURE",
+        .info => "INFORMATION",
+        .lpeek => "LEFT PANEL",
+        .rpeek => "RIGHT PANEL",
+        .var_pill => "SETTING",
+        .pending => "PENDING",
+        .disc => "NOT CONNECTED",
+    };
+}
+
+/// Whether the context earns a spoken announcement when it becomes current (G9).
+pub fn announce(ctx: Context) []const u8 {
+    return switch (ctx) {
+        .idle => "ready to spin",
+        .spin => "spinning",
+        .count => "counting the win",
+        .feature => "feature running",
+        .info => "information",
+        .lpeek => "left panel",
+        .rpeek => "right panel",
+        .var_pill => "setting",
+        .pending => "pending, not connected",
+        .disc => "not connected",
+    };
+}
+
+pub const contexts = [_]Context{ .idle, .spin, .count, .feature, .info, .lpeek, .rpeek, .var_pill, .pending, .disc };
+pub const keys = [_]Key{ .up, .down, .left, .right, .ok, .back, .info, .mute, .connect };
+
+// ── tests: the law's acceptances, executed (REMOTE §8) ───────────────────────────────────────────
+
+test "every cell of the matrix is defined and MUTE is act in all ten contexts (8f)" {
+    for (contexts) |ctx| {
+        try std.testing.expectEqual(Verb.act, resolve(ctx, .mute));
+        for (keys) |k| {
+            // resolve returns a member of Verb for every pair; the compiler proves exhaustiveness and
+            // this loop proves nobody left a context out of a row.
+            _ = resolve(ctx, k);
+        }
+    }
+}
+
+test "a cardinal never commits (G2, 8b)" {
+    for (contexts) |ctx| {
+        for ([_]Key{ .up, .down, .left, .right }) |k| {
+            const v = resolve(ctx, k);
+            try std.testing.expect(v == .nothing or v == .move or v == .cross);
+        }
+    }
+}
+
+test "the middle never moves (G3)" {
+    for (contexts) |ctx| {
+        try std.testing.expectEqual(false, resolve(ctx, .ok) == .move);
+        try std.testing.expectEqual(false, resolve(ctx, .ok) == .cross);
+    }
+}
+
+test "no key clears a pending win, in any context (8b, CORRECT-WEIGHT §2)" {
+    for (keys) |k| {
+        const v = resolve(.pending, k);
+        try std.testing.expect(v == .nothing or v == .act or v == .move);
+        // act on pending is MUTE only — mute is silence, never the authority
+        if (v == .act) try std.testing.expectEqual(Key.mute, k);
+    }
+    // and the two doors that would let a player walk away from money are shut
+    try std.testing.expectEqual(Verb.nothing, resolve(.pending, .back));
+    try std.testing.expectEqual(Verb.nothing, resolve(.pending, .ok));
+    try std.testing.expectEqual(Verb.nothing, resolve(.pending, .connect));
+    try std.testing.expectEqual(Verb.nothing, resolve(.pending, .info));
+}
+
+test "the documented nulls are nulls (G5)" {
+    // ↑/↓ on SPIN are the law's own story: the bet lives above the pill, so no key need fetch it
+    for ([_]Context{ .idle, .spin, .count, .feature, .pending, .disc }) |ctx| {
+        try std.testing.expectEqual(Verb.nothing, resolve(ctx, .up));
+        try std.testing.expectEqual(Verb.nothing, resolve(ctx, .down));
+    }
+    // a spin cannot be cancelled and a spin hides no panel
+    try std.testing.expectEqual(Verb.nothing, resolve(.spin, .back));
+    try std.testing.expectEqual(Verb.nothing, resolve(.spin, .info));
+    try std.testing.expectEqual(Verb.nothing, resolve(.spin, .connect));
+    try std.testing.expectEqual(Verb.nothing, resolve(.spin, .left));
+    try std.testing.expectEqual(Verb.nothing, resolve(.spin, .right));
+    // the far end of the ring is a hard stop, not a wrap
+    try std.testing.expectEqual(Verb.nothing, resolve(.lpeek, .left));
+}
+
+test "retreat is BACK's alone, and BACK leaves only from the base level (8e, G4)" {
+    for (contexts) |ctx| {
+        for (keys) |k| {
+            if (resolve(ctx, k) == .retreat) try std.testing.expectEqual(Key.back, k);
+        }
+    }
+    // BACK at the base level closes the machine; at INFO it closes the page; on a peek it goes home
+    try std.testing.expectEqual(Verb.retreat, resolve(.idle, .back));
+    try std.testing.expectEqual(Verb.retreat, resolve(.info, .back));
+    try std.testing.expectEqual(Verb.cross, resolve(.lpeek, .back));
+    try std.testing.expectEqual(Verb.cross, resolve(.rpeek, .back));
+}
+
+test "six keys are complete: no context is a dead end and no corner is required to move (G7)" {
+    for (contexts) |ctx| {
+        // TWO DOCUMENTED EXCEPTIONS, both the law's own, and both deliberate:
+        //   pending — held until the authority clears it; walking away from a win is refused (8b).
+        //   disc    — answers CONNECT and MUTE only, so a disconnected machine cannot be LEFT on six
+        //             keys. That last one is an open ruling for Barticus; the table stays as written
+        //             until he says BACK in disc retreats.
+        if (ctx == .pending or ctx == .disc) continue;
+        var reachable = false;
+        for ([_]Key{ .up, .down, .left, .right, .ok, .back }) |k| {
+            if (resolve(ctx, k) != .nothing) reachable = true;
+        }
+        try std.testing.expect(reachable);
+    }
+    // moving focus is cardinals' work alone; INFO and CONNECT never move a cursor
+    for (contexts) |ctx| {
+        try std.testing.expectEqual(false, resolve(ctx, .info) == .move);
+        try std.testing.expectEqual(false, resolve(ctx, .connect) == .move);
+    }
+}
+
+test "pending and disc are the two contexts six keys cannot leave, and the law says so" {
+    // pending: all six are nulls, and that is the cell that keeps the proof machinery honest.
+    for ([_]Key{ .up, .down, .left, .right, .ok, .back }) |k| {
+        try std.testing.expectEqual(Verb.nothing, resolve(.pending, k));
+    }
+    try std.testing.expectEqual(Verb.cross, resolve(.disc, .connect));
+    try std.testing.expectEqual(Verb.act, resolve(.disc, .mute));
+    try std.testing.expectEqual(Verb.nothing, resolve(.disc, .back));
+    try std.testing.expectEqual(Verb.nothing, resolve(.disc, .ok));
+    try std.testing.expectEqual(Verb.nothing, resolve(.disc, .up));
+}
+
+test "the compass is complete on the six keys for the machine's own travels" {
+    // the whole trip a person makes with a bare pad: walk the bar, walk a pill's values, spin,
+    // fast-forward, and leave — every step is a cardinal, the middle, or BACK.
+    try std.testing.expectEqual(Verb.move, resolve(.idle, .left));
+    try std.testing.expectEqual(Verb.move, resolve(.var_pill, .up));
+    try std.testing.expectEqual(Verb.move, resolve(.var_pill, .down));
+    try std.testing.expectEqual(Verb.move, resolve(.var_pill, .right));
+    try std.testing.expectEqual(Verb.fast_forward, resolve(.spin, .ok));
+    try std.testing.expectEqual(Verb.fast_forward, resolve(.count, .ok));
+}
+
+test "every context has one name and one announcement, and they never disagree (G9)" {
+    for (contexts) |ctx| {
+        try std.testing.expect(name(ctx).len > 0);
+        try std.testing.expect(announce(ctx).len > 0);
+        try std.testing.expect(name(ctx).ptr != announce(ctx).ptr); // two vocabularies never collapse into one
+    }
+    try std.testing.expectEqualStrings("READY", name(.idle));
+    try std.testing.expectEqualStrings("NOT CONNECTED", name(.disc));
+}

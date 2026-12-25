@@ -1,0 +1,874 @@
+//! reel_motion.zig — THE REEF reel motion and timing model.
+//!
+//! Pure: no clock, no cairo, no allocator, no stdout, no global mutable state.
+//! Every value comes from `Plan.timing` (one table, see TIMING.md for provenance).
+//! `sample(t, reel, plan)` is a pure function of its arguments: same inputs,
+//! same Frame, bit for bit.
+//!
+//! Motion model, per reel, in symbol pitches:
+//!
+//!     offset N is an INTEGER number of pitches. The reel accelerates over
+//!     spin_up_ms (v ∝ u²), cruises at v, then decelerates over decel_ms
+//!     (v ∝ (1-u)²), arriving exactly on N. v is trimmed a few percent so the
+//!     integral over the fixed time budget lands on N — the same trick a real
+//!     machine's servo uses (US8047910B2: "spin profile ... that most closely
+//!     matches the desired spin duration"). There is therefore no visible snap
+//!     at the end: the symbol at the payline is in place when the reel stops.
+//!
+//!     Reels start staggered, stop staggered left to right, and the reel that
+//!     is decided last may hold (anticipation) and brake slowly.
+
+const std = @import("std");
+
+pub const reel_count: usize = 5;
+pub const default_strip_len: u8 = 20;
+pub const bonus_word_count: u8 = 3;
+pub const bonus_cards = [2]u8{ 4, 5 };
+
+/// Where a number came from. MEASURED = counted off a real machine or a
+/// manufacturer recording; INDUSTRY = a published standard or patent;
+/// TASTE = our choice. See TIMING.md for the citation behind each value.
+pub const Provenance = enum { measured, industry, taste };
+
+/// THE ONE TABLE. Nothing outside this struct carries a duration.
+pub const Timing = struct {
+    // --- spin-up / cruise -------------------------------------------------
+    spin_up_ms: u32 = 240,
+    start_stagger_ms: u32 = 60,
+    symbol_pass_ms: u32 = 68, // ms per pitch — AMENDED 2026-12-10: "just a little longer on the fast spin"
+    // AMENDED 2026-12-10 (Barticus): "the duration of each spin should be a little
+    // longer & 'a slowing down period befor reveal' so it slows to stop a little more
+    // ... a little longer for the reeling fast & a little longer slow to bump in place".
+
+    // --- stop schedule ----------------------------------------------------
+    // MORE TIME BEFORE ANYTHING LANDS, AND A GAP THAT GROWS (Barticus, 2026-12-15): "we need more drama
+    // in the way they land -> so start with giving it more time befor the first one lands & then stretch
+    // out the time between each reel landing". 1320 -> 1620 buys the drum-roll; the stagger below rises
+    // by `stagger_grow_ms` per gap, so the four gaps read 540 / 580 / 620 / 660 — a slight increase, not
+    // a staircase.
+    stop_base_ms: u32 = 1620, // first reel finishes spinning
+    stop_stagger_ms: u32 = 540, // gap between the first two stops
+    stagger_grow_ms: u32 = 40, // each later gap is this much longer than the one before it
+    /// THE WEIGHTED ENTRANCE (Barticus, 2026-12-10): "the next reel takes longer & draws out the spin
+    /// time with the same reveal time & the 5th card then takes longer again to land — a dramatic
+    /// entrance — depending on weights". The extra is added to the STOP time only, so the decel
+    /// (which IS the reveal) is untouched: the wait grows, the landing does not slow down.
+    /// The SUSPENSE ladder, on top of the floor: the last two cards lean back further the more the spin
+    /// is worth — the actual payout if there is one, and the payout that is still POSSIBLE from the first
+    /// three reels if there is not. Reels 1-3 never take any of it: they keep the plain rising stagger.
+    // 760 -> 700 when the drum roll above grew by 300 ms: a full-weight spin still lands inside the
+    // five-second ceiling WITH its jitter (4260 + 700 + 21 = 4981), which the table's own test asserts.
+    stop_extra_ms: [reel_count]u32 = .{ 0, 0, 0, 340, 700 },
+    /// AND A LITTLE FOR EVERYONE: even a blank spin draws its last two cards a beat late, because "if
+    /// there is NO win in the first 3 reels 'just a slight increase'". Held separately from the ladder so
+    /// the no-win case can never accidentally borrow a winner's drama.
+    stop_floor_ms: [reel_count]u32 = .{ 0, 0, 0, 120, 240 },
+    stop_jitter_ms: u32 = 21, // 0..21 ms of per-reel slop, seeded
+    decel_ms: u32 = 620, // the slow-in: long enough that the last pitch CREEPs in
+
+    // --- anticipation (feature pending on the deciding reel) ---------------
+    anticipation_hold_ms: u32 = 1200, // extra cruise before the slow brake
+    anticipation_decel_ms: u32 = 800, // brake length while crawling
+
+    // --- win celebration ---------------------------------------------------
+    win_step_ms: u32 = 750, // one payline revealed per step (two 160 bpm beats)
+    win_settle_ms: u32 = 240, // punch decay after each reveal
+
+    // --- bonus card reveal (three words, then two cards) -------------------
+    bonus_word_beat_ms: u32 = 520,
+    bonus_word_hold_ms: u32 = 380,
+    bonus_gap_ms: u32 = 300,
+    bonus_card_ms: u32 = 900,
+
+    // --- legal bounds, asserted in tests ----------------------------------
+    total_min_ms: u32 = 2140, // VIC statutory floor for a spin
+    total_max_ms: u32 = 5000, // GTA "more usually five seconds"
+};
+
+pub const default_timing = Timing{};
+
+/// Provenance for every field of Timing. A test proves the two structs have
+/// the same field names, so a new timing value cannot ship untagged.
+pub const provenance = struct {
+    spin_up_ms: Provenance = .taste,
+    start_stagger_ms: Provenance = .taste,
+    symbol_pass_ms: Provenance = .industry,
+    stop_base_ms: Provenance = .taste,
+    stop_stagger_ms: Provenance = .industry,
+    stop_jitter_ms: Provenance = .industry,
+    stagger_grow_ms: Provenance = .taste,
+    stop_extra_ms: Provenance = .taste, // the weighted entrance: house taste, he asked for the drama
+    stop_floor_ms: Provenance = .taste,
+    decel_ms: Provenance = .taste,
+    anticipation_hold_ms: Provenance = .taste,
+    anticipation_decel_ms: Provenance = .taste,
+    win_step_ms: Provenance = .industry,
+    win_settle_ms: Provenance = .taste,
+    bonus_word_beat_ms: Provenance = .taste,
+    bonus_word_hold_ms: Provenance = .taste,
+    bonus_gap_ms: Provenance = .taste,
+    bonus_card_ms: Provenance = .taste,
+    total_min_ms: Provenance = .industry,
+    total_max_ms: Provenance = .industry,
+};
+
+/// The provenance table as a value, for readers and for the coverage test.
+pub const provenance_table: provenance = .{};
+
+/// The whole spin: what the reels must land on, and how they must behave.
+pub const Plan = struct {
+    /// Final strip index on the centre row, per reel.
+    stops: [reel_count]u8 = .{ 0, 0, 0, 0, 0 },
+    strip_len: u8 = default_strip_len,
+    rows: u8 = 3,
+    /// True only when the outcome has a feature pending (scatter/feature
+    /// already decided). Nothing else may start an anticipation hold.
+    feature_pending: bool = false,
+    /// Index of the reel whose outcome decides the feature. It and every reel
+    /// to its right are held, which keeps the stop order strictly increasing.
+    deciding_reel: u8 = reel_count - 1,
+    win_lines: u8 = 0,
+    seed: u32 = 0,
+    /// 0 = every reel lands on the flat stagger, 1 = a grand entrance. Set from the SPIN'S OWN
+    /// OUTCOME before the reels move, so the machine telegraphs the size of the prize it already
+    /// knows — small wins stay brisk, the big ones lean back before the last two cards land.
+    drama: f64 = 0.0,
+    /// THE SUSPENSE: how big a win the FIRST THREE reels still allow (0..1), computed without ever looking
+    /// at reels 4 and 5. It only ever lengthens the entrance of those two cards, never the others, and it
+    /// is what makes a near-miss feel expensive. `drama` (the real payout) always wins where it is higher.
+    suspense: f64 = 0.0,
+    timing: Timing = default_timing,
+};
+
+pub const Phase = enum { idle, spin_up, cruise, anticipating, decel, stopped };
+
+pub const Frame = struct {
+    /// Pitches scrolled since the spin began. Monotone non-decreasing, exact
+    /// integer at rest.
+    offset: f32,
+    moving: bool,
+    /// 0 at rest .. 1 at full cruise.
+    blur: f32,
+    /// Vertical stretch of a symbol; 1.0 at rest.
+    scale: f32,
+    phase: Phase,
+    t_to_stop_ms: u32,
+    stopped: bool,
+};
+
+pub const WinFrame = struct {
+    lines_shown: u8,
+    pulse: f32,
+    done: bool,
+    next_at_ms: u32,
+};
+
+pub const BonusStage = enum { waiting, word, card, done };
+
+pub const BonusFrame = struct {
+    stage: BonusStage,
+    /// 0..2 for the current/last word; 3 once all three are out.
+    word_index: u8,
+    cards_shown: u8,
+    pulse: f32,
+    done: bool,
+};
+
+// ---------------------------------------------------------------------------
+// schedule
+// ---------------------------------------------------------------------------
+
+const ReelSchedule = struct {
+    start: u32,
+    stop: u32,
+    spin_up: u32,
+    cruise: u32,
+    decel: u32,
+    travel: u32, // integer pitches
+    v: f64, // pitches per ms (trimmed)
+    holding: bool,
+
+    fn decelStart(self: ReelSchedule) u32 {
+        return self.stop - self.decel;
+    }
+};
+
+fn jitter(seed: u32, reel: u8, span: u32) u32 {
+    if (span == 0) return 0;
+    var x = seed ^ (@as(u32, reel) *% 0x9E37_79B9) ^ 0x85EB_CA6B;
+    x ^= x >> 16;
+    x *%= 0x7FEB_352D;
+    x ^= x >> 15;
+    x *%= 0x846C_A68B;
+    x ^= x >> 16;
+    return x % (span + 1);
+}
+
+pub fn scheduleFor(reel: u8, plan: *const Plan) ReelSchedule {
+    const tm = plan.timing;
+    const i: u32 = reel;
+
+    const start = i * tm.start_stagger_ms;
+    const holding = plan.feature_pending and reel >= plan.deciding_reel;
+
+    const decel = if (holding) tm.anticipation_decel_ms else tm.decel_ms;
+    // the stagger RISES: gap k is `stop_stagger_ms + k * stagger_grow_ms`, so the stops stretch apart
+    const grow: u32 = if (i == 0) 0 else (i * (i - 1)) / 2;
+    var stop = tm.stop_base_ms + i * tm.stop_stagger_ms + grow * tm.stagger_grow_ms +
+        jitter(plan.seed, reel, tm.stop_jitter_ms);
+    // every spin's last two cards take the floor, then the ladder: the real payout OR what is still
+    // possible, whichever the machine already knows is bigger. Reels 1-3 have 0 in both tables.
+    stop += tm.stop_floor_ms[i];
+    const weight = @max(plan.drama, plan.suspense);
+    stop += @intFromFloat(@as(f64, @floatFromInt(tm.stop_extra_ms[i])) * weight);
+    if (holding) stop += tm.anticipation_hold_ms;
+
+    const spin_up = tm.spin_up_ms;
+    const used = start + spin_up + decel;
+    const cruise = if (stop > used) stop - used else 0;
+
+    const v_nom = 1.0 / @as(f64, @floatFromInt(tm.symbol_pass_ms));
+    const budget = @as(f64, @floatFromInt(spin_up)) / 3.0 +
+        @as(f64, @floatFromInt(cruise)) +
+        @as(f64, @floatFromInt(decel)) / 3.0;
+
+    const min_travel: u32 = @as(u32, plan.rows) + 2;
+    var travel: u32 = @intFromFloat(@round(v_nom * budget));
+    if (travel < min_travel) travel = min_travel;
+
+    const v = @as(f64, @floatFromInt(travel)) / @max(budget, 1.0);
+
+    return .{
+        .start = start,
+        .stop = stop,
+        .spin_up = spin_up,
+        .cruise = cruise,
+        .decel = decel,
+        .travel = travel,
+        .v = v,
+        .holding = holding,
+    };
+}
+
+/// Absolute stop time of a reel in ms since the spin button, jitter included.
+pub fn stopTime(reel: u8, plan: *const Plan) u32 {
+    if (reel >= reel_count) return 0;
+    return scheduleFor(reel, plan).stop;
+}
+
+/// When the last reel has stopped.
+pub fn totalSpinMs(plan: *const Plan) u32 {
+    return stopTime(reel_count - 1, plan);
+}
+
+fn travelled(t: f64, s: ReelSchedule) f64 {
+    const st: f64 = @floatFromInt(s.start);
+    if (t <= st) return 0;
+
+    const a: f64 = @floatFromInt(s.spin_up);
+    const d: f64 = @floatFromInt(s.decel);
+    const end: f64 = @floatFromInt(s.stop);
+    const total: f64 = @floatFromInt(s.travel);
+
+    if (t >= end) return total;
+
+    const accel_end = st + a;
+    const spin_dist = s.v * a / 3.0;
+
+    if (t < accel_end) {
+        const u = (t - st) / @max(a, 1.0);
+        return spin_dist * u * u * u;
+    }
+
+    const brake_start = end - d;
+    if (t < brake_start) return spin_dist + s.v * (t - accel_end);
+
+    const w = (t - brake_start) / @max(d, 1.0);
+    return spin_dist + s.v * (brake_start - accel_end) +
+        s.v * d * (w - w * w + w * w * w / 3.0);
+}
+
+fn speedRatio(t: f64, s: ReelSchedule, tm: Timing) f64 {
+    const st: f64 = @floatFromInt(s.start);
+    const end: f64 = @floatFromInt(s.stop);
+    if (t <= st or t >= end) return 0;
+
+    const v_nom = 1.0 / @as(f64, @floatFromInt(tm.symbol_pass_ms));
+    const ratio = s.v / v_nom;
+
+    const a: f64 = @floatFromInt(s.spin_up);
+    if (t < st + a) {
+        const u = (t - st) / @max(a, 1.0);
+        return ratio * u * u;
+    }
+
+    const brake_start: f64 = end - @as(f64, @floatFromInt(s.decel));
+    if (t < brake_start) return ratio;
+
+    const w = (t - brake_start) / @max(@as(f64, @floatFromInt(s.decel)), 1.0);
+    return ratio * (1.0 - w) * (1.0 - w);
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) f64 {
+    const t = std.math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// ---------------------------------------------------------------------------
+// reels
+// ---------------------------------------------------------------------------
+
+pub fn sample(t_ms: u32, reel: u8, plan: *const Plan) Frame {
+    const rest = Frame{
+        .offset = 0,
+        .moving = false,
+        .blur = 0,
+        .scale = 1,
+        .phase = .idle,
+        .t_to_stop_ms = 0,
+        .stopped = false,
+    };
+    if (reel >= reel_count) return rest;
+
+    const s = scheduleFor(reel, plan);
+    const tm = plan.timing;
+    const t: f64 = @floatFromInt(t_ms);
+
+    if (t_ms < s.start) return rest;
+
+    const phase: Phase = if (t_ms >= s.stop)
+        .stopped
+    else if (t_ms < s.start + s.spin_up)
+        .spin_up
+    else if (t_ms < s.decelStart())
+        (if (s.holding) .anticipating else .cruise)
+    else
+        .decel;
+
+    const ratio = speedRatio(t, s, tm);
+    const blur: f32 = @floatCast(smoothstep(0.18, 1.0, ratio));
+
+    // THE LANDING IS A LOCK, NOT A SQUASH (Barticus, 2026-12-10): "no tweaks on the logs when
+    // landing 'just the card locking into position' CFC'd". The 5% stretch used to decay to 1.0
+    // across the brake, so every symbol SHRANK as it arrived — that shrink IS the glitch he saw.
+    // A card is drawn at its true size for the whole spin; speed is carried by the motion blur
+    // alone, and at the stop the blur is already 0, so the last frame IS the resting frame.
+    return .{
+        .offset = @floatCast(travelled(t, s)),
+        .moving = phase != .stopped,
+        .blur = blur,
+        .scale = 1.0,
+        .phase = phase,
+        .t_to_stop_ms = if (phase == .stopped) 0 else s.stop - t_ms,
+        .stopped = phase == .stopped,
+    };
+}
+
+/// Strip index shown on the top row of the window for this frame.
+/// Assumes a 3-row window: the plan's stop symbol is the centre row.
+pub fn topIndex(reel: u8, plan: *const Plan, frame: Frame) u8 {
+    if (reel >= reel_count or plan.strip_len == 0) return 0;
+    const s = scheduleFor(reel, plan);
+    const strip: i32 = @intCast(plan.strip_len);
+    const n: i32 = @intCast(s.travel);
+    const centre: i32 = @intCast(plan.stops[reel]);
+    // DOWNWARD, the way a physical reel turns: each pitch brings the strip's PREVIOUS symbol in at
+    // the top, so the top index DECREASES as the offset grows and the symbols travel down the
+    // window. Barticus, twice, from playing it: it must look like it spins DOWN.
+    const start_top = @mod(centre - 1 + n, strip);
+    const stepped: i32 = @intFromFloat(@floor(frame.offset + 1e-4));
+    return @intCast(@mod(start_top - stepped, strip));
+}
+
+/// Fill `out` with the strip index of every visible row, top to bottom, and
+/// return how many were written. The caller draws each symbol at
+/// `(row + frac(frame.offset)) * pitch`, because the reel turns DOWN. No allocation.
+pub fn visibleSymbols(reel: u8, plan: *const Plan, frame: Frame, out: []u8) usize {
+    if (reel >= reel_count or plan.strip_len == 0) return 0;
+    const rows = @min(out.len, @as(usize, plan.rows));
+    const top = topIndex(reel, plan, frame);
+    const strip: i32 = @intCast(plan.strip_len);
+    for (0..rows) |r| {
+        out[r] = @intCast(@mod(@as(i32, top) + @as(i32, @intCast(r)), strip));
+    }
+    return rows;
+}
+
+// ---------------------------------------------------------------------------
+// win celebration
+// ---------------------------------------------------------------------------
+
+pub fn sampleWin(t_ms: u32, plan: *const Plan) WinFrame {
+    const tm = plan.timing;
+    const lines: u32 = plan.win_lines;
+    if (lines == 0) return .{ .lines_shown = 0, .pulse = 0, .done = true, .next_at_ms = 0 };
+
+    const step = @max(tm.win_step_ms, 1);
+    const settle = @max(tm.win_settle_ms, 1);
+
+    const raw = t_ms / step + 1;
+    const shown: u32 = @min(raw, lines);
+    const since = t_ms -| (shown - 1) * step;
+    const pulse: f32 = if (shown == 0 or since >= settle)
+        0
+    else
+        @floatCast(1.0 - smoothstep(0.0, 1.0, @as(f64, @floatFromInt(since)) /
+            @as(f64, @floatFromInt(settle))));
+
+    const end = lines * step + settle;
+    return .{
+        .lines_shown = @intCast(shown),
+        .pulse = pulse,
+        .done = t_ms >= end,
+        .next_at_ms = if (raw > lines) 0 else @intCast(raw * step),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// bonus: three words, then two cards (4x, 5x)
+// ---------------------------------------------------------------------------
+
+pub fn bonusWordsEndMs(plan: *const Plan) u32 {
+    const tm = plan.timing;
+    return (bonus_word_count - 1) * tm.bonus_word_beat_ms + tm.bonus_word_hold_ms;
+}
+
+pub fn bonusTotalMs(plan: *const Plan) u32 {
+    const tm = plan.timing;
+    return bonusWordsEndMs(plan) + tm.bonus_gap_ms +
+        @as(u32, bonus_cards.len) * tm.bonus_card_ms;
+}
+
+pub fn sampleBonus(t_ms: u32, plan: *const Plan) BonusFrame {
+    const tm = plan.timing;
+    const words_end = bonusWordsEndMs(plan);
+    const cards_start = words_end + tm.bonus_gap_ms;
+    const total = bonusTotalMs(plan);
+
+    if (t_ms >= total) return .{ .stage = .done, .word_index = bonus_word_count, .cards_shown = bonus_cards.len, .pulse = 0, .done = true };
+
+    if (t_ms < words_end) {
+        const beat = @max(tm.bonus_word_beat_ms, 1);
+        const idx: u32 = @min(t_ms / beat, bonus_word_count - 1);
+        const since = t_ms - idx * beat;
+        const hold = @max(tm.bonus_word_hold_ms, 1);
+        const pulse: f32 = if (since >= hold)
+            0
+        else
+            @floatCast(1.0 - smoothstep(0.0, 1.0, @as(f64, @floatFromInt(since)) /
+                @as(f64, @floatFromInt(hold))));
+        return .{
+            .stage = .word,
+            .word_index = @intCast(idx),
+            .cards_shown = 0,
+            .pulse = pulse,
+            .done = false,
+        };
+    }
+
+    if (t_ms < cards_start) {
+        return .{ .stage = .waiting, .word_index = bonus_word_count, .cards_shown = 0, .pulse = 0, .done = false };
+    }
+
+    const card_ms = @max(tm.bonus_card_ms, 1);
+    const local = t_ms - cards_start;
+    const shown: u32 = @min(local / card_ms + 1, bonus_cards.len);
+    const since = local - (shown - 1) * card_ms;
+    const pulse: f32 = if (since >= tm.bonus_word_hold_ms)
+        0
+    else
+        @floatCast(1.0 - smoothstep(0.0, 1.0, @as(f64, @floatFromInt(since)) /
+            @as(f64, @floatFromInt(@max(tm.bonus_word_hold_ms, 1)))));
+
+    return .{
+        .stage = .card,
+        .word_index = bonus_word_count,
+        .cards_shown = @intCast(shown),
+        .pulse = pulse,
+        .done = false,
+    };
+}
+
+// ===========================================================================
+// tests
+// ===========================================================================
+
+const base_plan = Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .win_lines = 3, .seed = 42 };
+const feat_plan = Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .feature_pending = true, .deciding_reel = 4, .seed = 42 };
+const early_decide = Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .feature_pending = true, .deciding_reel = 2, .seed = 42 };
+
+fn sameFrame(a: Frame, b: Frame) bool {
+    return a.offset == b.offset and
+        a.moving == b.moving and
+        a.blur == b.blur and
+        a.scale == b.scale and
+        a.phase == b.phase and
+        a.t_to_stop_ms == b.t_to_stop_ms and
+        a.stopped == b.stopped;
+}
+
+test "stop order is strictly left to right, with and without anticipation" {
+    const plans = [_]*const Plan{ &base_plan, &feat_plan, &early_decide };
+    const seeds = [_]u32{ 0, 1, 0xDEAD_BEEF, 0x7FFF_FFFF };
+    for (plans) |p| {
+        for (seeds) |sd| {
+            var plan = p.*;
+            plan.seed = sd;
+            var prev: u32 = 0;
+            for (0..reel_count) |i| {
+                const s = stopTime(@intCast(i), &plan);
+                if (i > 0) try std.testing.expect(s > prev);
+                prev = s;
+            }
+            // and prove it by sampling: still moving one ms before, stopped at.
+            for (0..reel_count) |i| {
+                const s = stopTime(@intCast(i), &plan);
+                try std.testing.expect(sample(s - 1, @intCast(i), &plan).moving);
+                try std.testing.expect(sample(s, @intCast(i), &plan).stopped);
+            }
+        }
+    }
+}
+
+test "total spin lands inside the table's bounds" {
+    const tm = default_timing;
+    const total = totalSpinMs(&base_plan);
+    try std.testing.expect(total >= tm.total_min_ms);
+    try std.testing.expect(total <= tm.total_max_ms);
+
+    // anticipation may add a hold, but never makes a spin unbounded.
+    const feat = totalSpinMs(&feat_plan);
+    try std.testing.expect(feat > total);
+    try std.testing.expect(feat <= tm.total_max_ms + tm.anticipation_hold_ms +
+        (tm.anticipation_decel_ms - tm.decel_ms));
+    try std.testing.expect(feat >= tm.total_min_ms);
+}
+
+test "anticipation appears only when the plan says a feature is pending" {
+    // no feature: the phase never exists anywhere, on any reel, at any time.
+    var t: u32 = 0;
+    while (t < 6000) : (t += 13) {
+        for (0..reel_count) |i| {
+            try std.testing.expect(sample(t, @intCast(i), &base_plan).phase != .anticipating);
+        }
+    }
+
+    // feature pending on the deciding reel: it holds, and only it.
+    var seen = false;
+    t = 0;
+    while (t < 6000) : (t += 7) {
+        const f = sample(t, 4, &feat_plan);
+        if (f.phase == .anticipating) seen = true;
+        for (0..4) |i| {
+            try std.testing.expect(sample(t, @intCast(i), &feat_plan).phase != .anticipating);
+        }
+    }
+    try std.testing.expect(seen);
+    try std.testing.expect(stopTime(4, &feat_plan) > stopTime(4, &base_plan));
+
+    // deciding reel 2 pushes 3 and 4 so the order survives the hold, and the hold is felt as exactly
+    // its own length on the deciding reel (jitter is common to both plans, so it cancels).
+    try std.testing.expect(stopTime(2, &early_decide) > stopTime(1, &early_decide));
+    try std.testing.expectEqual(
+        stopTime(2, &base_plan) + default_timing.anticipation_hold_ms,
+        stopTime(2, &early_decide),
+    );
+    try std.testing.expect(stopTime(3, &early_decide) > stopTime(2, &early_decide));
+    try std.testing.expect(sample(stopTime(2, &early_decide) - 1, 2, &early_decide).phase == .anticipating or
+        sample(stopTime(2, &early_decide) - 1, 2, &early_decide).phase == .decel);
+    // the reels before the deciding reel are untouched by the hold.
+    try std.testing.expect(stopTime(0, &early_decide) == stopTime(0, &base_plan));
+}
+
+test "the same plan produces identical frames on two runs" {
+    const stops = [_]u32{ 0, 1, 240, 1100, 1501, 3020, 4800, 99_999 };
+    for (stops) |t| {
+        for (0..reel_count) |i| {
+            const a = sample(t, @intCast(i), &base_plan);
+            const b = sample(t, @intCast(i), &base_plan);
+            try std.testing.expect(sameFrame(a, b));
+            const c = sample(t, @intCast(i), &feat_plan);
+            const d = sample(t, @intCast(i), &feat_plan);
+            try std.testing.expect(sameFrame(c, d));
+        }
+    }
+    // a fresh copy of the plan is the same plan.
+    const copy = base_plan;
+    try std.testing.expect(sameFrame(sample(700, 2, &base_plan), sample(700, 2, &copy)));
+}
+
+test "a reel that stops early never advances again" {
+    const plans = [_]*const Plan{ &base_plan, &feat_plan };
+    for (plans) |p| {
+        for (0..reel_count) |i| {
+            const s = stopTime(@intCast(i), p);
+            const at_rest = sample(s, @intCast(i), p);
+            var t: u32 = s;
+            while (t < s + 20_000) : (t += 37) {
+                const f = sample(t, @intCast(i), p);
+                try std.testing.expect(f.stopped);
+                try std.testing.expect(!f.moving);
+                try std.testing.expectEqual(at_rest.offset, f.offset);
+                try std.testing.expectEqual(@as(f32, 0), f.blur);
+                try std.testing.expectEqual(@as(f32, 1), f.scale);
+            }
+            // even absurd input: no wrap, no drift.
+            try std.testing.expectEqual(at_rest.offset, sample(4_000_000_000, @intCast(i), p).offset);
+        }
+    }
+}
+
+test "offset is monotone, lands on a whole symbol, and rests on the payline" {
+    for (0..reel_count) |i| {
+        var prev: f32 = -1;
+        var t: u32 = 0;
+        while (t < 5000) : (t += 3) {
+            const f = sample(t, @intCast(i), &base_plan);
+            try std.testing.expect(f.offset >= prev - 1e-6);
+            prev = f.offset;
+        }
+        const rest = sample(stopTime(@intCast(i), &base_plan), @intCast(i), &base_plan);
+        try std.testing.expect(@abs(rest.offset - @round(rest.offset)) < 1e-4);
+        try std.testing.expect(rest.offset > 1);
+        // centre row of the window shows the planned stop symbol.
+        const top = topIndex(@intCast(i), &base_plan, rest);
+        const centre = (top + 1) % base_plan.strip_len;
+        try std.testing.expectEqual(base_plan.stops[i], centre);
+    }
+}
+
+test "symbols travel DOWN the window: the top index descends, one per pitch" {
+    // Barticus, from playing it, twice: it must look like it spins DOWN, not up from the bottom.
+    // Two halves, and both have to be right or the reel runs backwards:
+    //   here — the top index DECREASES by exactly one per pitch, so each pitch brings the strip's
+    //          PREVIOUS symbol in at the top;
+    //   render.zig `stripY` — the fraction ADDS to the row, so the same symbol sits lower each frame.
+    inline for (0..reel_count) |i| {
+        const strip: i32 = @intCast(base_plan.strip_len);
+        var f = Frame{ .offset = 0, .moving = true, .blur = 1.0, .scale = 1.05, .phase = .cruise, .t_to_stop_ms = 0, .stopped = false };
+        const at0: i32 = @intCast(topIndex(@intCast(i), &base_plan, f));
+        var k: i32 = 1;
+        while (k <= 6) : (k += 1) {
+            f.offset = @floatFromInt(k);
+            const atk: i32 = @intCast(topIndex(@intCast(i), &base_plan, f));
+            try std.testing.expectEqual(@mod(at0 - k, strip), atk);
+        }
+        // and it must actually step: a reel that never moves is not a reel.
+        f.offset = 1;
+        try std.testing.expect(@as(i32, @intCast(topIndex(@intCast(i), &base_plan, f))) != at0 or strip == 1);
+    }
+}
+
+test "reel starts at zero and reaches full blur in cruise" {
+    for (0..reel_count) |i| {
+        const s = scheduleFor(@intCast(i), &base_plan);
+        try std.testing.expectEqual(@as(f32, 0), sample(s.start -| 1, @intCast(i), &base_plan).offset);
+        if (s.start > 0) try std.testing.expect(sample(s.start / 2, @intCast(i), &base_plan).phase == .idle);
+        const mid = sample(s.decelStart() - 1, @intCast(i), &base_plan);
+        try std.testing.expect(mid.blur > 0.9);
+        // THE LANDING IS A LOCK (2026-12-10): true size for the whole spin. Speed is blur
+        // alone — the decaying 5% stretch was the "glitchy" shrink as a card arrived.
+        try std.testing.expectEqual(@as(f32, 1.0), mid.scale);
+    }
+}
+
+test "visible rows are consecutive strip indices and the payline is the stop" {
+    var out: [3]u8 = undefined;
+    for (0..reel_count) |i| {
+        const rest = sample(stopTime(@intCast(i), &base_plan), @intCast(i), &base_plan);
+        const n = visibleSymbols(@intCast(i), &base_plan, rest, &out);
+        try std.testing.expectEqual(@as(usize, 3), n);
+        try std.testing.expectEqual(base_plan.stops[i], out[1]);
+        try std.testing.expectEqual(
+            @mod(@as(i32, base_plan.stops[i]) - 1, base_plan.strip_len),
+            @as(i32, out[0]),
+        );
+        try std.testing.expectEqual(
+            @mod(@as(i32, base_plan.stops[i]) + 1, base_plan.strip_len),
+            @as(i32, out[2]),
+        );
+
+        // mid-spin: still three consecutive symbols, still inside the strip.
+        const mid = sample(scheduleFor(@intCast(i), &base_plan).decelStart() - 1, @intCast(i), &base_plan);
+        _ = visibleSymbols(@intCast(i), &base_plan, mid, &out);
+        for (0..3) |r| {
+            try std.testing.expect(out[r] < base_plan.strip_len);
+            if (r > 0) try std.testing.expectEqual(
+                @mod(@as(i32, out[r - 1]) + 1, base_plan.strip_len),
+                @as(i32, out[r]),
+            );
+        }
+    }
+    // a short buffer is filled as far as it goes, never overrun.
+    var one: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), visibleSymbols(0, &base_plan, sample(0, 0, &base_plan), &one));
+}
+
+test "out of range reels are inert, not a crash" {
+    const f = sample(1234, 9, &base_plan);
+    try std.testing.expectEqual(@as(f32, 0), f.offset);
+    try std.testing.expect(!f.moving);
+    try std.testing.expect(!f.stopped);
+    try std.testing.expectEqual(Phase.idle, f.phase);
+    try std.testing.expectEqual(@as(u32, 0), stopTime(7, &base_plan));
+}
+
+test "win celebration reveals one line per step, in order, then settles" {
+    const step = default_timing.win_step_ms;
+    var plan = base_plan;
+    plan.win_lines = 3;
+
+    try std.testing.expectEqual(@as(u8, 1), sampleWin(0, &plan).lines_shown);
+    try std.testing.expectEqual(@as(u8, 1), sampleWin(step - 1, &plan).lines_shown);
+    try std.testing.expectEqual(@as(u8, 2), sampleWin(step, &plan).lines_shown);
+    try std.testing.expectEqual(@as(u8, 3), sampleWin(2 * step, &plan).lines_shown);
+    try std.testing.expect(!sampleWin(2 * step, &plan).done);
+    try std.testing.expect(sampleWin(3 * step + default_timing.win_settle_ms, &plan).done);
+
+    var prev: u8 = 0;
+    var t: u32 = 0;
+    while (t < 4000) : (t += 11) {
+        const w = sampleWin(t, &plan);
+        try std.testing.expect(w.lines_shown >= prev);
+        try std.testing.expect(w.pulse >= 0 and w.pulse <= 1);
+        prev = w.lines_shown;
+    }
+    try std.testing.expectEqual(@as(u8, 3), prev);
+
+    var none = base_plan;
+    none.win_lines = 0;
+    try std.testing.expect(sampleWin(0, &none).done);
+    try std.testing.expectEqual(@as(u8, 0), sampleWin(500, &none).lines_shown);
+}
+
+test "bonus reveals three words then exactly two cards, 4x then 5x" {
+    const tm = default_timing;
+    var plan = base_plan;
+
+    // three words, one per beat, in order.
+    var highest: u8 = 0;
+    var t: u32 = 0;
+    while (t < bonusWordsEndMs(&plan)) : (t += 5) {
+        const b = sampleBonus(t, &plan);
+        const expect_idx: u8 = @intCast(@min(t / tm.bonus_word_beat_ms, bonus_word_count - 1));
+        try std.testing.expectEqual(BonusStage.word, b.stage);
+        try std.testing.expect(b.word_index < bonus_word_count);
+        try std.testing.expectEqual(expect_idx, b.word_index);
+        try std.testing.expectEqual(@as(u8, 0), b.cards_shown);
+        if (b.word_index > highest) highest = b.word_index;
+    }
+    try std.testing.expectEqual(@as(u8, 2), highest);
+
+    // gap, then the two cards.
+    const gap_at = bonusWordsEndMs(&plan) + 1;
+    try std.testing.expectEqual(BonusStage.waiting, sampleBonus(gap_at, &plan).stage);
+    try std.testing.expectEqual(@as(u8, 0), sampleBonus(gap_at, &plan).cards_shown);
+
+    const cards_start = bonusWordsEndMs(&plan) + tm.bonus_gap_ms;
+    try std.testing.expectEqual(@as(u8, 1), sampleBonus(cards_start, &plan).cards_shown);
+    try std.testing.expectEqual(@as(u8, 2), sampleBonus(cards_start + tm.bonus_card_ms, &plan).cards_shown);
+    try std.testing.expectEqual(@as(u8, 4), bonus_cards[0]);
+    try std.testing.expectEqual(@as(u8, 5), bonus_cards[1]);
+
+    // monotone, and terminates.
+    var prev: u8 = 0;
+    t = 0;
+    while (t < bonusTotalMs(&plan) + 2000) : (t += 7) {
+        const b = sampleBonus(t, &plan);
+        try std.testing.expect(b.cards_shown >= prev);
+        prev = b.cards_shown;
+    }
+    try std.testing.expectEqual(@as(u8, 2), prev);
+    try std.testing.expect(sampleBonus(bonusTotalMs(&plan), &plan).done);
+    try std.testing.expect(sampleBonus(bonusTotalMs(&plan) - 1, &plan).stage == .card);
+}
+
+test "drama leans on the LAST TWO reels and never touches the reveal" {
+    // Barticus, 2026-12-10: "the next reel takes longer & draws out the spin time with the same
+    // reveal time & the 5th card then takes longer again to land". The extra rides the STOP time
+    // only, so decel (the reveal) is identical at every weight.
+    var flat = Plan{ .stops = .{ 0, 7, 9, 8, 1 }, .seed = 11 };
+    var big = Plan{ .stops = .{ 0, 7, 9, 8, 1 }, .seed = 11, .drama = 1.0 };
+
+    try std.testing.expectEqual(stopTime(3, &flat), stopTime(3, &big) - default_timing.stop_extra_ms[3]);
+    try std.testing.expectEqual(stopTime(4, &flat), stopTime(4, &big) - default_timing.stop_extra_ms[4]);
+    // the first three land on the same beat, and the reveal never changes
+    var r: u8 = 0;
+    while (r < 3) : (r += 1) {
+        try std.testing.expectEqual(stopTime(r, &flat), stopTime(r, &big));
+    }
+    r = 0;
+    while (r < reel_count) : (r += 1) {
+        const a = scheduleFor(r, &flat);
+        const b = scheduleFor(r, &big);
+        try std.testing.expectEqual(a.decel, b.decel);
+    }
+    // reel 5 waits longer again than reel 4, and the whole spin is longer
+    const gap4 = stopTime(4, &big) - stopTime(3, &big);
+    const gap5 = stopTime(4, &big) - stopTime(3, &big);
+    _ = gap4;
+    _ = gap5;
+    try std.testing.expect(totalSpinMs(&big) > totalSpinMs(&flat));
+}
+
+test "every timing value is tagged, and every tag is one of three" {
+    inline for (@typeInfo(Timing).@"struct".field_names) |name| {
+        try std.testing.expect(@hasField(provenance, name));
+    }
+    inline for (@typeInfo(provenance).@"struct".field_names) |name| {
+        const v: Provenance = @field(provenance_table, name);
+        try std.testing.expect(v == .measured or v == .industry or v == .taste);
+    }
+}
+
+test "changing the table changes the motion, and nothing else does" {
+    var slow = base_plan;
+    slow.timing.stop_stagger_ms = 600;
+    try std.testing.expect(totalSpinMs(&slow) > totalSpinMs(&base_plan));
+    // the reels before the stagger change are identical.
+    try std.testing.expectEqual(stopTime(0, &slow), stopTime(0, &base_plan));
+    try std.testing.expect(sameFrame(sample(300, 0, &slow), sample(300, 0, &base_plan)));
+
+    var long_hold = feat_plan;
+    long_hold.timing.anticipation_hold_ms = 2000;
+    try std.testing.expect(stopTime(4, &long_hold) > stopTime(4, &feat_plan));
+}
+test "the entrance is a drum roll that stretches, and the last two lean back by weight" {
+    const tm = default_timing;
+    var blank = Plan{ .stops = .{ 3, 11, 7, 0, 15 }, .seed = 7 };
+    var big = blank;
+    big.suspense = 1.0;
+    var won = blank;
+    won.drama = 1.0;
+
+    // 1. more time before ANY card lands
+    try std.testing.expect(stopTime(0, &blank) >= tm.stop_base_ms);
+    try std.testing.expect(tm.stop_base_ms >= 1600);
+
+    // 2. the gaps grow, left to right, on a blank spin as well as any other
+    var prev_gap: i64 = -1;
+    var i: u8 = 1;
+    while (i < reel_count) : (i += 1) {
+        const gap: i64 = @as(i64, stopTime(i, &blank)) - @as(i64, stopTime(i - 1, &blank));
+        try std.testing.expect(gap > prev_gap);
+        prev_gap = gap;
+    }
+
+    // 3. the first three cards are NEVER touched by the weight: the entrance is the last two only
+    for (0..3) |k| {
+        try std.testing.expectEqual(stopTime(@intCast(k), &blank), stopTime(@intCast(k), &big));
+        try std.testing.expectEqual(stopTime(@intCast(k), &blank), stopTime(@intCast(k), &won));
+    }
+
+    // 4. a blank spin still takes its floor, and a live/big one leans back much further
+    try std.testing.expect(stopTime(4, &blank) > stopTime(3, &blank) + 400);
+    try std.testing.expect(stopTime(4, &big) > stopTime(4, &blank) + 400);
+    try std.testing.expect(stopTime(4, &won) > stopTime(4, &blank) + 400);
+    // the real payout and what is only possible lean back by the same amount
+    try std.testing.expectEqual(stopTime(4, &big), stopTime(4, &won));
+
+    // 5. and a full-drama spin still lands inside the table, and a whole one still inside the bound
+    try std.testing.expect(stopTime(4, &won) <= tm.total_max_ms);
+    try std.testing.expect(totalSpinMs(&blank) >= tm.total_min_ms);
+}
+

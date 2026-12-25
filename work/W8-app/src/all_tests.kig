@@ -1,0 +1,81 @@
+//! Test root. Importing a file in a test build pulls in that file's tests, so
+//! this one binary runs the vendored W5 layout (30), W2 motion (13), the W7
+//! maths/wallet suite and everything W8 added — the whole stack, together.
+
+const std = @import("std");
+const loop = @import("loop.kig");
+
+test {
+    _ = @import("sealclass.kig"); // which identity may sign what
+    _ = @import("vendor/layout.kig"); // pulls reel_motion.zig
+    _ = @import("w7/strips.kig");
+    _ = @import("w7/paytable.kig");
+    _ = @import("w7/evaluator.kig");
+    _ = @import("w7/feature.kig");
+    _ = @import("w7/wallet.kig");
+    _ = @import("w7/rng.kig");
+    _ = @import("paylines.kig"); // the fifteen links: one table, two readers
+    _ = @import("input.kig");
+    _ = @import("loop.kig");
+    _ = @import("flow.kig"); // the walk and the single key owner (docs/law/FLOW.md)
+    _ = @import("cfc.kig"); // the game CFC: per-app truth point, and its offTrue offset
+    _ = @import("type.kig"); // the one table of type sizes (docs/law/TYPE-METRICS.md)
+    _ = @import("kcontrols.kig"); // the bar painter's own tests (the seventh ruling's line inks)
+    _ = @import("shelf.kig"); // what is on a shelf, in what order (docs/law/SHELF.md)
+    _ = @import("titles.kig"); // WHOSE title is this — the per-item art retrieval and its wrong-item guards
+    _ = @import("balls.kig"); // the bar-wide sweep and the mark it becomes
+    _ = @import("cardface.kig"); // the deck's faces: five ranks, five silhouettes
+    _ = @import("render.kig");
+    _ = @import("scores.kig"); // the rails' three records: the moon window, the 24-hour window, the file
+}
+
+test "HONESTY GATE: the shown top prize is the 3.2M-combination maximum" {
+    const proof = @import("w7/proof.kig");
+    const rep = proof.enumerate();
+    try std.testing.expectEqual(loop.attainable_max_credits, rep.max_win);
+    try std.testing.expect(rep.max_win < 243 * 7680); // the paytable ceiling is unreachable
+    try std.testing.expectApproxEqAbs(@as(f64, 62.784), @as(f64, @floatFromInt(rep.max_win)) / 1000.0, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 90.6205), rep.totalRtp() * 100, 0.001);
+}
+
+test "FINDING: the feature's ceiling is 14,049.4x, derived from two enumerated facts" {
+    // (a) the richest grid that carries four scatters, and (b) the card's total at its ceiling
+    // over the 15 free games a 4-scatter trigger awards. Both derived here, never typed in.
+    // RE-DERIVED 2026-12-19: the card's running total replaced the fixed ladder, so the same
+    // witness spins pay 223 instead of 69 over the feature (FEATURES 10.3a).
+    const strips = @import("w7/strips.kig");
+    const evaluator = @import("w7/evaluator.kig");
+    var best4: u64 = 0;
+    var s: [5]u8 = .{ 0, 0, 0, 0, 0 };
+    while (s[0] < 20) : (s[0] += 1) {
+        s[1] = 0;
+        while (s[1] < 20) : (s[1] += 1) {
+            s[2] = 0;
+            while (s[2] < 20) : (s[2] += 1) {
+                s[3] = 0;
+                while (s[3] < 20) : (s[3] += 1) {
+                    s[4] = 0;
+                    while (s[4] < 20) : (s[4] += 1) {
+                        const ev = evaluator.evaluate(strips.gridFromStops(s));
+                        if (ev.scatter_count == 4 and ev.total > best4) best4 = ev.total;
+                    }
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 48_536), best4);
+    // the card's total for 15 games at its ceiling: every game deals all three cards
+    const paytable = @import("w7/paytable.kig");
+    const sum = paytable.ladderMaxSum(15);
+    try std.testing.expectEqual(loop.feature_ladder_sum_15, sum);
+    try std.testing.expectEqual(@as(u64, 223), sum);
+    try std.testing.expectEqual(loop.feature_max_credits, best4 + loop.attainable_max_credits * sum);
+    try std.testing.expectApproxEqAbs(@as(f64, 14049.368), @as(f64, @floatFromInt(loop.feature_max_credits)) / 1000.0, 1e-9);
+}
+
+// W20-KGAMES: the free side's calendar and ceiling.
+pub const allowance = @import("allowance.kig");
+
+test {
+    _ = allowance; // pull the free side's tests into the same run
+}

@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// c.zig — one indirection, exactly as kmedia/KidulWM shape it, so `dm.zig`
+// (also vendored byte-identical) can say `@import("c").c`.
+pub const c = @import("c_bindings");

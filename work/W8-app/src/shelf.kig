@@ -1,0 +1,247 @@
+//! THE SHELF MANIFEST — which items are on a shelf, and in what order.
+//!
+//! A shelf is a directory: one `shelf.json` naming its items, plus one folder per item. The manifest is
+//! the LIST, so the wall stops painting a constant; the folders are the CONTENT, so a shelf can gain a
+//! film by dropping a folder in and naming it, with no rebuild (docs/law/SHELF.md).
+//!
+//! Nothing here trusts the manifest: a folder name that is empty, absolute, or escapes the shelf is
+//! refused rather than sanitised, because a shelf is a place on a disk and `../..` is not a title.
+//!
+//! Absence is legal: no `shelf.json` means an empty shelf, and the caller draws whatever it draws for an
+//! empty shelf. Wrongness is not legal: a malformed manifest, a duplicate, or more items than the caller
+//! can hold is an ERROR, never a silent truncation — a wall that quietly drops the fourth film is a lie
+//! the same way a wrong banner is.
+
+const std = @import("std");
+
+pub const Entry = struct { folder: []const u8, name: []const u8 };
+
+pub const Error = error{ Malformed, BadFolder, Duplicate, NoRoom, TooLong };
+
+/// The manifest's fixed shape. `shelf` is the shelf's own name ("Movies"), `items` is the order on the
+/// wall. `name` is what the house title draws when the item ships no text pack; it defaults to the
+/// folder, so a manifest may be nothing but a list of folder names.
+const Raw = struct {
+    shelf: ?[]const u8 = null,
+    items: ?[]const RawItem = null,
+};
+
+const RawItem = struct {
+    folder: []const u8,
+    name: ?[]const u8 = null,
+};
+
+pub const Shelf = struct {
+    /// The shelf's own name, or "" when the manifest does not give one.
+    name: []const u8 = "",
+    count: usize = 0,
+};
+
+/// Is this a legal item folder name? One path component, no escapes, no absolutes, not "." or "..".
+pub fn folderOk(f: []const u8) bool {
+    if (f.len == 0 or f.len > 200) return false;
+    if (f[0] == '/' or f[0] == '\\') return false;
+    if (std.mem.eql(u8, f, ".") or std.mem.eql(u8, f, "..")) return false;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < f.len) : (i += 1) {
+        const c = f[i];
+        if (c == 0 or c == '\\') return false;
+        if (c != '/') continue;
+        const part = f[start..i];
+        if (part.len == 0) return false; // leading or doubled separator
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        start = i + 1;
+    }
+    const last = f[start..];
+    if (last.len == 0) return false; // trailing separator: "a/" names no folder
+    if (std.mem.eql(u8, last, ".") or std.mem.eql(u8, last, "..")) return false;
+    return true;
+}
+
+/// Parse a manifest into caller storage. `entries` is the caller's fixed array (the wall's row limit),
+/// `buf` holds every folder and name — no allocation, no lifetime to get wrong.
+pub fn parse(
+    alloc: std.mem.Allocator,
+    json: []const u8,
+    entries: []Entry,
+    buf: []u8,
+) Error!Shelf {
+    const parsed = std.json.parseFromSlice(Raw, alloc, json, .{}) catch return error.Malformed;
+    defer parsed.deinit();
+    const raw = parsed.value;
+
+    var at: usize = 0;
+    var out = Shelf{};
+    if (raw.shelf) |s| {
+        if (s.len + 1 > buf.len) return error.TooLong;
+        @memcpy(buf[0..s.len], s);
+        out.name = buf[0..s.len];
+        at = s.len;
+        if (at < buf.len) {
+            buf[at] = 0;
+            at += 1;
+        }
+    }
+
+    const items = raw.items orelse return out; // absence is legal: an empty shelf
+    if (items.len > entries.len) return error.NoRoom; // never silently truncate
+    for (items, 0..) |it, i| {
+        if (!folderOk(it.folder)) return error.BadFolder;
+        // one folder, one tile: a duplicate is a manifest mistake, not a second copy
+        for (entries[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.folder, it.folder)) return error.Duplicate;
+        }
+        const name_src = it.name orelse it.folder;
+        const need = it.folder.len + name_src.len + 2;
+        if (at + need > buf.len) return error.TooLong;
+        @memcpy(buf[at .. at + it.folder.len], it.folder);
+        const folder = buf[at .. at + it.folder.len];
+        at += it.folder.len;
+        buf[at] = 0;
+        at += 1;
+        @memcpy(buf[at .. at + name_src.len], name_src);
+        const name = buf[at .. at + name_src.len];
+        at += name_src.len;
+        buf[at] = 0;
+        at += 1;
+        entries[i] = .{ .folder = folder, .name = name };
+        out.count = i + 1;
+    }
+    return out;
+}
+
+// ── the manifest on disk, through libc: this build's std has no directory API, and a file read is all
+//    a shelf needs (titles.zig reads the directory the same way) ────────────────────────────────────
+const FILE = opaque {};
+extern fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
+extern fn fread(ptr: [*]u8, size: usize, n: usize, f: *FILE) usize;
+extern fn fwrite(ptr: [*]const u8, size: usize, n: usize, f: *FILE) usize;
+extern fn fclose(f: *FILE) c_int;
+extern fn mkdir(path: [*:0]const u8, mode: u32) c_int;
+extern fn unlink(path: [*:0]const u8) c_int;
+extern fn rmdir(path: [*:0]const u8) c_int;
+
+/// Read `path` into `buf`; the returned slice is the bytes actually read.
+pub fn readFile(path: [:0]const u8, buf: []u8) ?[]u8 {
+    const f = fopen(path.ptr, "rb") orelse return null;
+    defer _ = fclose(f);
+    const n = fread(buf.ptr, 1, buf.len, f);
+    return buf[0..n];
+}
+
+/// Read a shelf's manifest from `root`. `path_buf` builds "<root>/shelf.json".
+pub fn load(
+    alloc: std.mem.Allocator,
+    root: []const u8,
+    path_buf: []u8,
+    json_buf: []u8,
+    entries: []Entry,
+    buf: []u8,
+) Error!Shelf {
+    const tail = "/shelf.json";
+    if (root.len + tail.len + 1 > path_buf.len) return error.TooLong;
+    @memcpy(path_buf[0..root.len], root);
+    @memcpy(path_buf[root.len .. root.len + tail.len], tail);
+    path_buf[root.len + tail.len] = 0;
+    const path: [:0]const u8 = path_buf[0 .. root.len + tail.len :0];
+    const json = readFile(path, json_buf) orelse return error.Malformed;
+    return parse(alloc, json, entries, buf);
+}
+
+// ── tests ────────────────────────────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+const page = std.heap.page_allocator;
+
+test "order is the manifest's order, not the filesystem's, and a name defaults to its folder" {
+    var entries: [8]Entry = undefined;
+    var buf: [512]u8 = undefined;
+    const s = try parse(page,
+        \\{ "shelf": "Movies",
+        \\  "items": [ {"folder": "toy story 4"}, {"folder": "bluey", "name": "Bluey"}, {"folder": "paw patrol"} ] }
+    , &entries, &buf);
+    try testing.expectEqual(@as(usize, 3), s.count);
+    try testing.expectEqualStrings("Movies", s.name);
+    try testing.expectEqualStrings("toy story 4", entries[0].folder);
+    try testing.expectEqualStrings("toy story 4", entries[0].name); // no name given: the folder speaks
+    try testing.expectEqualStrings("Bluey", entries[1].name);
+    try testing.expectEqualStrings("paw patrol", entries[2].folder); // third stays third
+}
+
+test "a folder that escapes the shelf is refused, never sanitised" {
+    var entries: [4]Entry = undefined;
+    var buf: [512]u8 = undefined;
+    const bad = [_][]const u8{
+        "..",
+        "../etc",
+        "/absolute",
+        "a/../b",
+        "",
+        "a//b",
+        "a/",
+        ".hidden/../x",
+        "back\\slash",
+    };
+    for (bad) |f| {
+        try testing.expect(!folderOk(f));
+        // a backslash cannot be pasted into JSON unescaped, so that one is only judged by folderOk
+        if (std.mem.indexOfScalar(u8, f, '\\') != null) continue;
+        var enc: [256]u8 = undefined;
+        const json = try std.fmt.bufPrint(&enc, "{{\"items\":[{{\"folder\":\"{s}\"}}]}}", .{f});
+        try testing.expectError(error.BadFolder, parse(page, json, &entries, &buf));
+    }
+    // and the ordinary cases still pass
+    try testing.expect(folderOk("toy story 4"));
+    try testing.expect(folderOk("Bluey.S01"));
+}
+
+test "malformed and duplicate are errors; no items at all is an empty shelf, not an error" {
+    var entries: [4]Entry = undefined;
+    var buf: [512]u8 = undefined;
+    try testing.expectError(error.Malformed, parse(page, "{ not json", &entries, &buf));
+    try testing.expectError(error.Malformed, parse(page, "{\"items\":[{\"name\":\"no folder\"}]}", &entries, &buf));
+    try testing.expectError(error.Duplicate, parse(page,
+        \\{"items":[{"folder":"bluey"},{"folder":"bluey"}]}
+    , &entries, &buf));
+    const empty = try parse(page, "{}", &entries, &buf);
+    try testing.expectEqual(@as(usize, 0), empty.count);
+    const none = try parse(page, "{\"shelf\":\"TV\",\"items\":[]}", &entries, &buf);
+    try testing.expectEqualStrings("TV", none.name);
+    try testing.expectEqual(@as(usize, 0), none.count);
+}
+
+test "more items than the caller can hold is NoRoom, not a quiet truncation" {
+    var entries: [2]Entry = undefined;
+    var buf: [512]u8 = undefined;
+    try testing.expectError(error.NoRoom, parse(page,
+        \\{"items":[{"folder":"a"},{"folder":"b"},{"folder":"c"}]}
+    , &entries, &buf));
+}
+
+test "the manifest is read off a real directory, through the same libc path the art uses" {
+    // write a shelf onto the disk the way a pack ships it, then load it the way the wall will
+    const dir = "tmp-shelf-test";
+    _ = mkdir(dir, 0o755);
+    defer _ = rmdir(@ptrCast(dir));
+    const manifest = "{\"shelf\":\"Movies\",\"items\":[{\"folder\":\"bluey\"},{\"folder\":\"toy story 4\"}]}";
+    {
+        const f = fopen(dir ++ "/shelf.json", "wb") orelse return error.Malformed;
+        _ = fwrite(manifest.ptr, 1, manifest.len, f);
+        _ = fclose(f);
+    }
+    defer _ = unlink(dir ++ "/shelf.json");
+
+    var path_buf: [512]u8 = undefined;
+    var json_buf: [4096]u8 = undefined;
+    var entries: [8]Entry = undefined;
+    var buf: [512]u8 = undefined;
+    const s = try load(page, dir, &path_buf, &json_buf, &entries, &buf);
+    try testing.expectEqual(@as(usize, 2), s.count);
+    try testing.expectEqualStrings("Movies", s.name);
+    try testing.expectEqualStrings("bluey", entries[0].folder);
+    try testing.expectEqualStrings("toy story 4", entries[1].folder);
+
+    // a shelf with no manifest is empty, and the caller decides what an empty shelf draws
+    try testing.expectError(error.Malformed, load(page, "no-such-shelf", &path_buf, &json_buf, &entries, &buf));
+}

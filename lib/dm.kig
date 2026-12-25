@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Shim so the vendored pill_skin.zig (copied byte-for-byte from KidulWM
+//! src/ui/pill_skin.zig) can @import("dm").c exactly as the compositor does.
+pub const c = @import("c").c;

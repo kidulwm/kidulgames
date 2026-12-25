@@ -1,0 +1,92 @@
+//! THE GAME'S CFC — one truth point per app, and it is NOT always the screen's centre.
+//!
+//! Barticus, 2026-12-14: "we need a new 'gameCFC' setting > ALL banners & ceremonies need to use
+//! the gameCFC > the gameCFC is the 'center card' so the CFC'd card on the machine is the new CFC
+//! but ONLY for games ... when the banners arrive the eyes are actually looking for CFC but they
+//! are offset by the machine that has the focus ... so the CFC now has a few variations in its
+//! height of screen. In the pokies the CFC is DOWN off true CFC, not by much but enough to warrant
+//! an offTrueCFC so the info displays right where the user expects it."
+//!
+//! The rule this encodes, and the reason it is a module instead of a magic number:
+//!
+//!   true CFC      the DISPLAY's centre (0.5 W, 0.5 H). Chrome, system, Esc, the shell.
+//!   game CFC      the thing the app is actually looking at. For pokies that is the CENTRE CARD
+//!                 of the centre row — the card that owns the player's attention. Every banner,
+//!                 ceremony, win line and price hangs off it, never off true CFC.
+//!   offTrueCFC    game CFC minus true CFC. DERIVED from the layout, never eyeballed, so a taller
+//!                 machine or a different game moves every banner with it.
+//!
+//! The bet peek already read as correct because its band is measured from the machine's middle;
+//! the ceremonies did not, because their words sat at fractions of the SCREEN (H * 0.44,
+//! H * 0.47) while the coins flew from H * 0.54 — a 78 px disagreement inside one ceremony. That
+//! is the "looking off" he saw.
+
+const std = @import("std");
+const L = @import("vendor/layout.kig");
+
+/// A point on the glass, in design pixels at scale 1.
+pub const Pt = struct {
+    x: f64,
+    y: f64,
+
+    pub fn add(self: Pt, dx: f64, dy: f64) Pt {
+        return .{ .x = self.x + dx, .y = self.y + dy };
+    }
+};
+
+/// WHICH CFC. An app declares one; a game context declares `pokies`. Nothing guesses.
+pub const App = enum {
+    screen, // true CFC: the display's own centre
+    pokies, // the centre card of the centre row
+};
+
+pub fn of(app: App, l: L.Layout) Pt {
+    const cx = @as(f64, @floatFromInt(l.width)) * 0.5;
+    return switch (app) {
+        .screen => .{ .x = cx, .y = @as(f64, @floatFromInt(l.height)) * 0.5 },
+        .pokies => .{ .x = cx, .y = @as(f64, @floatFromInt(l.window.centreY())) },
+    };
+}
+
+/// game CFC minus true CFC: the vertical offset every game's info must be placed by. At 1080p the
+/// pokies CFC is 45 px BELOW the display's centre, which is "not by much, but enough".
+pub fn offTrue(app: App, l: L.Layout) Pt {
+    const t = of(.screen, l);
+    const g = of(app, l);
+    return .{ .x = g.x - t.x, .y = g.y - t.y };
+}
+
+/// The band between the game CFC and the controls bar — where a price or a hint belongs: the eye
+/// comes down from the cards to the number, then to the pills.
+pub fn band(app: App, l: L.Layout) struct { top: f64, btm: f64 } {
+    return .{ .top = of(app, l).y, .btm = @as(f64, @floatFromInt(l.bar.track.y)) };
+}
+
+test "the pokies CFC is the centre card, and its offset from true CFC is derived" {
+    const l = L.init(1.0);
+    const t = of(.screen, l);
+    const g = of(.pokies, l);
+    try std.testing.expectEqual(@as(f64, 960), t.x);
+    try std.testing.expectEqual(@as(f64, 540), t.y); // 1080p true CFC
+    try std.testing.expectEqual(@as(f64, 960), g.x); // the centre COLUMN never moves
+    // the centre card of the centre row: the machine's own middle
+    try std.testing.expectEqual(@as(f64, @floatFromInt(l.window.centreY())), g.y);
+    const d = offTrue(.pokies, l);
+    try std.testing.expectEqual(@as(f64, 0), d.x);
+    // NEGATIVE, AND DERIVED (2026-12-16). The machine hangs from the bar and grows upward — 786 tall,
+    // 134..896 — so its own middle (515) is 25 ABOVE the screen's (540). The old law "a game CFC is
+    // never above the true one" is retired with the geometry that made it true: the CFC is the machine's
+    // middle, and the machine is no longer a thing that fits under the centre line. What still holds,
+    // and what the law was protecting, is that the CFC is INSIDE THE CENTRE CARD and within half a cell
+    // of the machine's middle — so it is asserted off the layout, never off a remembered number.
+    try std.testing.expectEqual(@as(f64, @floatFromInt(l.window.centreY())) - 540.0, d.y);
+    try std.testing.expect(@abs(d.y) <= @as(f64, @floatFromInt(l.cell_h)) / 2.0);
+}
+
+test "the band runs from the game CFC down to the bar's top edge" {
+    const l = L.init(1.0);
+    const b = band(.pokies, l);
+    try std.testing.expectEqual(of(.pokies, l).y, b.top);
+    try std.testing.expectEqual(@as(f64, @floatFromInt(l.bar.track.y)), b.btm);
+    try std.testing.expect(b.btm > b.top);
+}

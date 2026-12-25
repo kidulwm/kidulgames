@@ -1,0 +1,33 @@
+SKIN 1 — THE UNDERWATER CAVE (accepted plate: cave-plate.png)
+
+An environment background painting, 16:9, for a calm family game screen. A deep bioluminescent
+underwater cavern: organic rock arches open on the left and right edges, hung with soft glowing
+blue-green anemones and thin pale kelp, wet stone catching a green-teal glow; the roof is a dark
+stone vault at both top corners with a faint violet-blue shimmer; the lower edge is a bed of dark
+pebbles and round coral in muted rust and deep teal. A single narrow shaft of pale light cuts down
+from the top centre, misty and diffuse. THE MIDDLE IS OPEN — deep, calm, almost black teal water,
+very low contrast, no detail — and the very bottom band is dark and simple. All richness lives at
+the edges and in the corners. BACKGROUND PAINTING ONLY: no screens, no windows, no panels, no
+frames, no borders, no controls, no buttons, no devices, no user interface, no text, no letters, no
+logos. Child safe: no teeth, no faces, no creatures, nothing threatening. Museum-quality painted
+illustration.
+
+SKIN 2 — THE JUNGLE TEMPLE (accepted plate: jungle-plate.png)
+
+An environment background painting, 16:9, for a calm family game screen. A rainforest swallowed a
+stone staircase: huge buttress roots and carved mossy blocks sit at the left and right edges, dense
+ferns and banana leaves crowd the corners, a curtain of thin vines and lianas hangs across the top
+edge with a few soft white blossoms, and warm green-gold light filters down through the leaves in
+gentle blooms. The lower edge is a wide mossy stone step, wet and dark, with small golden fireflies.
+THE MIDDLE IS OPEN — deep, calm, dark green shadow with soft haze, low contrast, nothing busy — and
+the band along the very bottom stays dark and simple. All richness lives at the edges and in the
+corners. BACKGROUND PAINTING ONLY: no screens, no windows, no panels, no frames, no borders, no
+controls, no buttons, no devices, no user interface, no text, no letters, no logos. Child safe:
+peaceful, no animals, no faces, no threat. Museum-quality painted illustration.
+
+REJECTED ROUND 1 — why
+  Both round-1 plates (cave-a, jungle-a) painted their own central black panel and a metallic
+  control bar along the bottom: the model read "slot cabinet" and drew the machine. UI baked into
+  art cannot be restyled, translated, or moved, and it sits exactly where the reels and the bar go.
+  Round 2 removed the words "slot machine" and "cabinet" from the prompt and repeated the negative
+  ("BACKGROUND PAINTING ONLY: no screens, no windows, no panels...").

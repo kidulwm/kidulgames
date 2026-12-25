@@ -1,0 +1,257 @@
+//! scores.kig — THE CABINET'S THREE SCORES (Barticus, 2026-12-17).
+//!
+//! "SO on the left will be the 24hr highest score, the moon cycle 'starting at the new moon' each moon
+//! cycle, & overall highest score on top 'as that will always be the highest score -> SO overall/ moon
+//! cycle/ & 24hr highest score on the bottom of the 3 scores".
+//!
+//! A score is the biggest single PAID spin's win in Ktokes. The balance is not a score — every cabinet
+//! is seeded at the allowance, so a balance high score would just read "144,000" for ever.
+//!
+//! THE MOON CYCLE IS THE SAME MOON THE KWIDGETS DRAW: a lunation index from the 2000-01-06 18:14 UTC
+//! reference and the 29.53058867-day synodic month, which is the arithmetic in KidulWM's
+//! `util/moon.kig` (the pair's moon). It is copied as a NUMBER with this citation, never imported:
+//! the vendored moon lives in the kwidgets module and the scores are the cabinet's own. A cycle ends
+//! at the next new moon, so "this moon's best" rolls over on its own.
+//!
+//! THE 24 HOUR SCORE IS A ROLLING WINDOW, not a calendar day: it carries the time of the win that set
+//! it, and it expires 86,400 s after that win. A calendar day would keep yesterday evening's record on
+//! the glass for the whole of the next morning.
+//!
+//! PERSISTENCE IS ONE TEXT FILE under $XDG_STATE_HOME (or ~/.local/state), kidulgames/scores.txt.
+//! Headless runs never touch it unless main asks: `load`/`save` take the path, so a test writes to a
+//! scratch file and the harnesses stay hermetic.
+
+const std = @import("std");
+
+/// Days in a synodic month — the pair's own constant (KidulWM/src/util/moon.kig:29.53058867).
+const synodic_month_days: f64 = 29.53058867;
+/// 2000-01-06 18:14 UTC as Unix seconds — the pair's reference new moon (J2000).
+const ref_new_moon_s: i64 = 947_182_440;
+const synodic_month_s: f64 = synodic_month_days * 86400.0;
+const window_s: i64 = 24 * 60 * 60;
+
+pub const Scores = struct {
+    /// The best paid spin ever, in Ktokes.
+    overall: u64 = 0,
+    /// The best paid spin since the last new moon.
+    moon: u64 = 0,
+    /// The best paid spin in the last 24 hours (rolling from `day_at`).
+    day: u64 = 0,
+    /// THE SUM OF EVERY PAYOUT THIS CABINET HAS PAID (Barticus, 2026-12-17: "the dynamic 'sum of all
+    /// payouts' from the game ... good for the local machine to add up every win/payout & present it
+    /// 'live'"). A best is one spin; this is the machine's whole life on the glass.
+    paid_total: u64 = 0,
+    /// The same sum, reset to zero at every NEW MOON — the lunation's own takings.
+    paid_moon: u64 = 0,
+};
+
+pub var cur: Scores = .{};
+
+/// The lunation the `moon` score belongs to. A change here resets it.
+var moon_id: i64 = std.math.minInt(i64);
+/// When the `day` score was set. Older than a day = expired.
+var day_at: i64 = 0;
+
+/// Which lunation `now_s` sits in: 0 = the cycle that began at the reference new moon.
+pub fn moonIdAt(now_s: i64) i64 {
+    const f = (@as(f64, @floatFromInt(now_s - ref_new_moon_s))) / synodic_month_s;
+    return @intFromFloat(@floor(f));
+}
+
+/// Expire what has aged out. Safe to call at any time; returns whether anything changed.
+pub fn expire(now_s: i64) bool {
+    var changed = false;
+    if (cur.day != 0 and now_s - day_at >= window_s) {
+        cur.day = 0;
+        changed = true;
+    }
+    const mid = moonIdAt(now_s);
+    if (moon_id != std.math.minInt(i64) and mid != moon_id) {
+        // A NEW MOON ZEROES THE LUNAR SUM AS WELL AS THE LUNAR BEST (Barticus, 2026-12-17: "the 'Lunar'
+        // that is the same as the Eternal BUT it resets ever NEW MOON to zero").
+        if (cur.moon != 0) changed = true;
+        if (cur.paid_moon != 0) changed = true;
+        cur.moon = 0;
+        cur.paid_moon = 0;
+    }
+    return changed;
+}
+
+/// Offer a spin's win to the three scores. Returns whether a record fell (so main can save).
+pub fn consider(win: u64, now_s: i64) bool {
+    var changed = expire(now_s);
+    if (win == 0) return changed;
+    // EVERY PAID SPIN IS THE MACHINE'S MONEY, not just a record (the Eternal and Lunar sums).
+    cur.paid_total +|= win;
+    cur.paid_moon +|= win;
+    changed = true;
+    if (win > cur.overall) {
+        cur.overall = win;
+        changed = true;
+    }
+    const mid = moonIdAt(now_s);
+    if (mid != moon_id) {
+        moon_id = mid;
+        if (win > cur.moon) {
+            cur.moon = win;
+            changed = true;
+        }
+    } else if (win > cur.moon) {
+        cur.moon = win;
+        changed = true;
+    }
+    if (win > cur.day) {
+        cur.day = win;
+        day_at = now_s;
+        changed = true;
+    }
+    return changed;
+}
+
+/// The score file's own line, for a boot that wants to know what it read.
+pub fn write(buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "overall {d}\nmoon {d} {d}\nday {d} {d}\npaid {d} {d}\n", .{ cur.overall, cur.moon, moon_id, cur.day, day_at, cur.paid_total, cur.paid_moon }) catch "scores";
+}
+
+/// Parse a saved file. Unknown lines are skipped; a torn file loses only the lines it lacks.
+pub fn read(text: []const u8) void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        const key = f.next() orelse continue;
+        const a = f.next() orelse continue;
+        const av = std.fmt.parseInt(u64, a, 10) catch continue;
+        if (std.mem.eql(u8, key, "overall")) {
+            cur.overall = av;
+        } else if (std.mem.eql(u8, key, "moon")) {
+            cur.moon = av;
+            if (f.next()) |b| moon_id = std.fmt.parseInt(i64, b, 10) catch moon_id;
+        } else if (std.mem.eql(u8, key, "day")) {
+            cur.day = av;
+            if (f.next()) |b| day_at = std.fmt.parseInt(i64, b, 10) catch day_at;
+        } else if (std.mem.eql(u8, key, "paid")) {
+            cur.paid_total = av;
+            if (f.next()) |b| cur.paid_moon = std.fmt.parseInt(u64, b, 10) catch cur.paid_moon;
+        }
+    }
+}
+
+/// Forget everything (a test's first line).
+pub fn reset() void {
+    cur = .{};
+    moon_id = std.math.minInt(i64);
+    day_at = 0;
+}
+
+/// The cabinet's path is resolved ONCE by main (it owns the environment map) and remembered here, so
+/// the glass and the painter never have to re-derive it.
+var self_buf: [256]u8 = undefined;
+var self_len: usize = 0;
+
+pub fn setPath(p: []const u8) void {
+    const n = @min(p.len, self_buf.len);
+    @memcpy(self_buf[0..n], p[0..n]);
+    self_len = n;
+}
+
+pub fn cabinetPath() []const u8 {
+    return self_buf[0..self_len];
+}
+
+/// $XDG_STATE_HOME/kidulgames/scores.txt, else <home>/.local/state/kidulgames/scores.txt. The two base
+/// values come from the caller's environment map — 0.17's std has no getenv.
+pub fn defaultPath(buf: []u8, state: ?[]const u8, home: []const u8) []const u8 {
+    if (state) |d| return std.fmt.bufPrint(buf, "{s}/kidulgames/scores.txt", .{d}) catch "/tmp/kidulgames-scores";
+    return std.fmt.bufPrint(buf, "{s}/.local/state/kidulgames/scores.txt", .{home}) catch "/tmp/kidulgames-scores";
+}
+
+/// Load from `path` if it exists; a missing file is an empty record, never an error.
+pub fn loadFile(io: std.Io, path: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const got = std.Io.Dir.readFile(.cwd(), io, path, &buf) catch return;
+    read(got);
+}
+
+/// Save to `path`, creating the parent directory. Returns the error so main can log it once.
+pub fn saveFile(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {},
+        else => return e,
+    };
+    var buf: [256]u8 = undefined;
+    try std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = path, .data = write(&buf) });
+}
+
+// ---------------------------------------------------------------------------
+// proofs
+// ---------------------------------------------------------------------------
+
+const t0: i64 = 1_774_000_000; // a fixed afternoon, so the proofs never depend on today
+
+test "every paid spin adds to the Eternal and Lunar sums; a new moon zeroes the Lunar" {
+    reset();
+    _ = consider(500, t0);
+    _ = consider(120, t0 + 60);
+    try std.testing.expectEqual(@as(u64, 620), cur.paid_total);
+    try std.testing.expectEqual(@as(u64, 620), cur.paid_moon);
+    // one lunation later the sum is cut back to zero, the life total is not
+    _ = consider(7, t0 + @as(i64, @intFromFloat(synodic_month_s * 1.2)));
+    try std.testing.expectEqual(@as(u64, 627), cur.paid_total);
+    try std.testing.expectEqual(@as(u64, 7), cur.paid_moon);
+}
+
+test "a bigger win raises all three; a smaller one raises nothing" {
+    reset();
+    try std.testing.expect(consider(500, t0));
+    try std.testing.expectEqual(@as(u64, 500), cur.overall);
+    try std.testing.expectEqual(@as(u64, 500), cur.moon);
+    try std.testing.expectEqual(@as(u64, 500), cur.day);
+    // a smaller win raises no RECORD — but it was still paid, so `consider` reports a change now
+    try std.testing.expect(consider(120, t0 + 60));
+    try std.testing.expectEqual(@as(u64, 500), cur.overall);
+    // the dash case: a spin that paid nothing changes no record
+    try std.testing.expect(!consider(0, t0 + 120));
+    try std.testing.expectEqual(@as(u64, 500), cur.overall);
+}
+
+test "the 24-hour best expires 86,400 s after the win that set it" {
+    reset();
+    _ = consider(900, t0);
+    try std.testing.expectEqual(@as(u64, 900), cur.day);
+    _ = expire(t0 + window_s - 1);
+    try std.testing.expectEqual(@as(u64, 900), cur.day); // still inside the window
+    _ = expire(t0 + window_s);
+    try std.testing.expectEqual(@as(u64, 0), cur.day); // the window closed: no record to claim
+    try std.testing.expectEqual(@as(u64, 900), cur.overall); // the all-time record is untouched
+}
+
+test "a new moon starts a new moon score; the overall record stands" {
+    reset();
+    _ = consider(1_000, t0);
+    const mid0 = moonIdAt(t0);
+    try std.testing.expectEqual(mid0, moonIdAt(t0 + 60 * 60)); // same lunation, an hour later
+    // the next lunation: the moon score is cleared, and a smaller win becomes THIS moon's best
+    const next = t0 + @as(i64, @intFromFloat(synodic_month_s)) + 120;
+    try std.testing.expect(moonIdAt(next) > mid0);
+    _ = consider(40, next);
+    try std.testing.expectEqual(@as(u64, 40), cur.moon);
+    try std.testing.expectEqual(@as(u64, 1_000), cur.overall);
+}
+
+test "the record survives a save and a load" {
+    reset();
+    _ = consider(7_777, t0);
+    var buf: [256]u8 = undefined;
+    const text = write(&buf);
+    reset();
+    read(text);
+    try std.testing.expectEqual(@as(u64, 7_777), cur.overall);
+    try std.testing.expectEqual(@as(u64, 7_777), cur.moon);
+    try std.testing.expectEqual(@as(u64, 7_777), cur.day);
+    // a torn file loses only the lines it lacks
+    reset();
+    read("overall 12\nmoon 3 5\n");
+    try std.testing.expectEqual(@as(u64, 12), cur.overall);
+    try std.testing.expectEqual(@as(u64, 3), cur.moon);
+    try std.testing.expectEqual(@as(u64, 0), cur.day);
+}
